@@ -1,0 +1,7 @@
+# ORBIT dependencies
+openai>=1.30.0
+requests>=2.31.0
+pyautogui>=0.9.54
+psutil>=5.9.8
+rich>=13.7.1
+python-dotenv>=1.0.1

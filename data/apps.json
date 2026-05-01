@@ -1,0 +1,282 @@
+[ 
+ {
+        "Name":  "Access",
+        "AppID":  "Microsoft.Office.MSACCESS.EXE.15"
+    },
+    {
+        "Name":  "Antigravity",
+        "AppID":  "Google.Antigravity"
+    },
+    {
+        "Name":  "Apple Devices",
+        "AppID":  "AppleInc.AppleDevices_nzyj5cx40ttqa!App"
+    },
+    {
+        "Name":  "Apple Music",
+        "AppID":  "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"
+    },
+    {
+        "Name":  "Calculator",
+        "AppID":  "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Camera",
+        "AppID":  "Microsoft.WindowsCamera_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "ChatGPT",
+        "AppID":  "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT"
+    },
+    {
+        "Name":  "Claude",
+        "AppID":  "Claude_pzs8sxrjxfjjc!Claude"
+    },
+    {
+        "Name":  "Click to Do",
+        "AppID":  "MicrosoftWindows.Client.CoreAI_cw5n1h2txyewy!ClickToDoApp"
+    },
+    {
+        "Name":  "Clock",
+        "AppID":  "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Command Prompt",
+        "AppID":  "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe"
+    },
+    {
+        "Name":  "Control Panel",
+        "AppID":  "Microsoft.Windows.ControlPanel"
+    },
+    {
+        "Name":  "Copilot",
+        "AppID":  "Microsoft.Copilot_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Crunchyroll",
+        "AppID":  "15EF7777.Crunchyroll_mgdgtskya6f22!App"
+    },
+    {
+        "Name":  "Dolby Access",
+        "AppID":  "DolbyLaboratories.DolbyAccess_rz1tebttyb220!App"
+    },
+    {
+        "Name":  "Excel",
+        "AppID":  "Microsoft.Office.EXCEL.EXE.15"
+    },
+    {
+        "Name":  "Family",
+        "AppID":  "MicrosoftCorporationII.MicrosoftFamily_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Feedback Hub",
+        "AppID":  "Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "File Explorer",
+        "AppID":  "Microsoft.Windows.Explorer"
+    },
+    {
+        "Name":  "Game Bar",
+        "AppID":  "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Get Help",
+        "AppID":  "Microsoft.GetHelp_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "GitHub Desktop",
+        "AppID":  "com.squirrel.GitHubDesktop.GitHubDesktop"
+    },
+    {
+        "Name":  "Google Chrome",
+        "AppID":  "Chrome"
+    },
+    {
+        "Name":  "HP Smart",
+        "AppID":  "AD2F1837.HPPrinterControl_v10z8vjag6ke6!AD2F1837.HPPrinterControl"
+    },
+    {
+        "Name":  "JioSaavn",
+        "AppID":  "Saavn.SaavnMusicRadio_ax02tpqam95xr!App"
+    },
+    {
+        "Name":  "Journal",
+        "AppID":  "Microsoft.MicrosoftJournal_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Lenovo Vantage",
+        "AppID":  "E046963F.LenovoCompanion_k1h2ywk1493x8!App"
+    },
+    {
+        "Name":  "Media Player",
+        "AppID":  "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"
+    },
+    {
+        "Name":  "Microsoft 365 Copilot",
+        "AppID":  "Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe!Microsoft.MicrosoftOfficeHub"
+    },
+    {
+        "Name":  "Microsoft Clipchamp",
+        "AppID":  "Clipchamp.Clipchamp_yxz26nhyzhsrt!App"
+    },
+    {
+        "Name":  "Microsoft Edge",
+        "AppID":  "MSEdge"
+    },
+    {
+        "Name":  "Microsoft Store",
+        "AppID":  "Microsoft.WindowsStore_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Microsoft Teams",
+        "AppID":  "MSTeams_8wekyb3d8bbwe!MSTeams"
+    },
+    {
+        "Name":  "Microsoft To Do",
+        "AppID":  "Microsoft.Todos_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Microsoft Whiteboard",
+        "AppID":  "Microsoft.Whiteboard_8wekyb3d8bbwe!Whiteboard"
+    },
+    {
+        "Name":  "Netflix",
+        "AppID":  "4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App"
+    },
+    {
+        "Name":  "News",
+        "AppID":  "Microsoft.BingNews_8wekyb3d8bbwe!AppexNews"
+    },
+    {
+        "Name":  "Notepad",
+        "AppID":  "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "OneDrive",
+        "AppID":  "Microsoft.SkyDrive.Desktop"
+    },
+    {
+        "Name":  "OneNote",
+        "AppID":  "Microsoft.Office.ONENOTE.EXE.15"
+    },
+    {
+        "Name":  "Opera GX Browser",
+        "AppID":  "OperaSoftware.OperaGXWebBrowser.1769706217"
+    },
+    {
+        "Name":  "Outlook",
+        "AppID":  "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+    },
+    {
+        "Name":  "Paint",
+        "AppID":  "Microsoft.Paint_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "PC Manager",
+        "AppID":  "Microsoft.MicrosoftPCManager_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Phone Link",
+        "AppID":  "Microsoft.YourPhone_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Photos",
+        "AppID":  "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Power Automate",
+        "AppID":  "Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe!PAD.Console"
+    },
+    {
+        "Name":  "Power BI Desktop",
+        "AppID":  "Microsoft.MicrosoftPowerBIDesktop_8wekyb3d8bbwe!Microsoft.MicrosoftPowerBIDesktop"
+    },
+    {
+        "Name":  "PowerPoint",
+        "AppID":  "Microsoft.Office.POWERPNT.EXE.15"
+    },
+    {
+        "Name":  "Python 3.13",
+        "AppID":  "PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0!Python"
+    },
+    {
+        "Name":  "Quick Assist",
+        "AppID":  "MicrosoftCorporationII.QuickAssist_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Remote Desktop Connection",
+        "AppID":  "Microsoft.Windows.RemoteDesktop"
+    },
+    {
+        "Name":  "Settings",
+        "AppID":  "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+    },
+    {
+        "Name":  "Snapchat",
+        "AppID":  "SnapInc.Snapchat_k1zn018256b8e!App"
+    },
+    {
+        "Name":  "Snipping Tool",
+        "AppID":  "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Solitaire & Casual Games",
+        "AppID":  "Microsoft.MicrosoftSolitaireCollection_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Sound Recorder",
+        "AppID":  "Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Spotify",
+        "AppID":  "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+    },
+    {
+        "Name":  "Sticky Notes",
+        "AppID":  "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Task Manager",
+        "AppID":  "Microsoft.AutoGenerated.{923DD477-5846-686B-A659-0FCCD73851A8}"
+    },
+    {
+        "Name":  "Terminal",
+        "AppID":  "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "TranslucentTB",
+        "AppID":  "28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB"
+    },
+    {
+        "Name":  "Unity Hub",
+        "AppID":  "com.unity3d.unityhub"
+    },
+    {
+        "Name":  "Visual Studio Code",
+        "AppID":  "Microsoft.VisualStudioCode"
+    },
+    {
+        "Name":  "Visual Studio 2022",
+        "AppID":  "VisualStudio.ecb060e1"
+    },
+    {
+        "Name":  "Visual Studio 2019",
+        "AppID":  "VisualStudio.db8d675b"
+    },
+    {
+        "Name":  "Weather",
+        "AppID":  "Microsoft.BingWeather_8wekyb3d8bbwe!App"
+    },
+    {
+        "Name":  "Windows Security",
+        "AppID":  "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"
+    },
+    {
+        "Name":  "Word",
+        "AppID":  "Microsoft.Office.WINWORD.EXE.15"
+    },
+    {
+        "Name":  "Xbox",
+        "AppID":  "Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App"
+    }
+]
