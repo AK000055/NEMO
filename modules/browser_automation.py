@@ -22,6 +22,8 @@ Design decisions:
     - The active "page" is always the last tab in focus.
     - All public methods return {"status": "success"|"error", "message": str}.
     - Safe __del__ / atexit hook ensures browser is never left as a zombie.
+    - from __future__ import annotations defers all annotation evaluation,
+      so type hints are safe even when Playwright is not installed.
 
 CLI demo:
     python modules/browser_automation.py
@@ -35,17 +37,20 @@ CLI demo:
     > status
     > quit
 """
+# ── MUST be the first statement after the module docstring ───────────────────
 from __future__ import annotations
 
 import atexit
 import sys
 import time
-from playwright.sync_api import sync_playwright
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus, urlparse
 
-
 # ── Playwright import guard ───────────────────────────────────────────────────
+# All Playwright symbols are imported inside a single try/except so that the
+# module can be imported safely even when Playwright is not installed.
+# Stub types are defined in the except branch so that the type annotations in
+# __init__ (which are strings thanks to PEP 563) never cause NameErrors.
 try:
     from playwright.sync_api import (
         Browser,
@@ -57,20 +62,28 @@ try:
     )
     _PLAYWRIGHT_AVAILABLE = True
 except ImportError:
+    # Stub names so annotations evaluate without raising NameError
+    Browser        = None   # type: ignore[assignment,misc]
+    BrowserContext = None   # type: ignore[assignment,misc]
+    Page           = None   # type: ignore[assignment,misc]
+    Playwright     = None   # type: ignore[assignment,misc]
+    PWTimeoutError = Exception
+    sync_playwright = None  # type: ignore[assignment]
     _PLAYWRIGHT_AVAILABLE = False
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result = Dict[str, Any]
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-_DEFAULT_TIMEOUT   = 30_000          # ms — page navigation timeout
-_GOOGLE_SEARCH_URL = "https://www.google.com/search?q={}"
+_DEFAULT_TIMEOUT    = 30_000   # ms — page navigation timeout
+_RETRY_ATTEMPTS     = 2        # retries on navigation failure
+_GOOGLE_SEARCH_URL  = "https://www.google.com/search?q={}"
 _YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query={}"
-_CHATGPT_URL       = "https://chat.openai.com"
-_GMAIL_URL         = "https://mail.google.com"
+_CHATGPT_URL        = "https://chat.openai.com"
+_GMAIL_URL          = "https://mail.google.com"
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# ── Module-level helpers ──────────────────────────────────────────────────────
 
 def _ok(message: str, **extra: Any) -> Result:
     return {"status": "success", "message": message, **extra}
@@ -81,7 +94,7 @@ def _err(message: str, **extra: Any) -> Result:
 
 
 def _ensure_scheme(url: str) -> str:
-    """Add https:// if the URL has no scheme."""
+    """Prepend https:// when the URL has no scheme."""
     parsed = urlparse(url)
     if not parsed.scheme:
         return "https://" + url
@@ -111,10 +124,9 @@ class BrowserAutomation:
     ) -> None:
         """
         Args:
-            headless:  Run browser without a visible window (default False).
-            slow_mo:   Add delay (ms) between Playwright actions — useful for
-                       debugging. 0 = no delay.
-            timeout:   Default navigation timeout in milliseconds.
+            headless: Run without a visible window (default False).
+            slow_mo:  Add delay (ms) between Playwright actions for debugging.
+            timeout:  Default page navigation timeout in milliseconds.
         """
         if not _PLAYWRIGHT_AVAILABLE:
             raise ImportError(
@@ -123,16 +135,19 @@ class BrowserAutomation:
                 "Then: python -m playwright install chromium"
             )
 
-        self._headless     = headless
-        self._slow_mo      = slow_mo
-        self._timeout      = timeout
+        self._headless = headless
+        self._slow_mo  = slow_mo
+        self._timeout  = timeout
 
+        # All attributes typed as Optional[<Playwright type>].
+        # With from __future__ import annotations these are evaluated lazily,
+        # so they are safe even before _ensure_session() has been called.
         self._pw:      Optional[Playwright]     = None
         self._browser: Optional[Browser]        = None
         self._context: Optional[BrowserContext] = None
         self._page:    Optional[Page]           = None  # active tab
 
-        # Register cleanup so browser never stays open as zombie
+        # Ensure cleanup on process exit — browser is never left as a zombie
         atexit.register(self._safe_close)
         print("[BROWSER] BrowserAutomation initialised. Browser launches on first action.")
 
@@ -141,9 +156,9 @@ class BrowserAutomation:
     def _ensure_session(self) -> None:
         """Launch browser + context + initial tab if not already running."""
         if self._browser is not None and self._browser.is_connected():
-            # Session already live — make sure we have a valid active page
+            # Session is live — make sure the active page is still valid
             if self._page is None or self._page.is_closed():
-                self._page = self._context.new_page()
+                self._page = self._context.new_page()  # type: ignore[union-attr]
                 print("[BROWSER] Active tab was closed — opened a new one.")
             return
 
@@ -155,7 +170,7 @@ class BrowserAutomation:
             args=["--start-maximized"],
         )
         self._context = self._browser.new_context(
-            viewport=None,              # use OS window size
+            viewport=None,
             no_viewport=True,
         )
         self._context.set_default_timeout(self._timeout)
@@ -163,16 +178,17 @@ class BrowserAutomation:
         print("[BROWSER] Browser ready.")
 
     def _active_page(self) -> Page:
-        """Return the active page, ensuring session is alive."""
+        """Return the active Playwright Page, ensuring the session is alive."""
         self._ensure_session()
-        return self._page  # type: ignore[return-value]
+        assert self._page is not None, "Page must exist after _ensure_session()"
+        return self._page
 
     def _safe_close(self) -> None:
-        """Silent cleanup — called by atexit or __del__."""
+        """Silent cleanup — called by atexit and __del__."""
         try:
-            if self._browser and self._browser.is_connected():
+            if self._browser is not None and self._browser.is_connected():
                 self._browser.close()
-            if self._pw:
+            if self._pw is not None:
                 self._pw.stop()
         except Exception:
             pass
@@ -182,26 +198,52 @@ class BrowserAutomation:
             self._page    = None
             self._pw      = None
 
-    def _go(self, url: str, label: str) -> Result:
+    # ── Navigation primitive ──────────────────────────────────────────────────
+
+    def _go(self, url: str, label: str, retries: int = _RETRY_ATTEMPTS) -> Result:
         """
-        Navigate the active tab to *url* and return a result dict.
-        Central navigation primitive used by all public methods.
+        Navigate the active tab to *url* with automatic retry.
+
+        Args:
+            url:     Fully-qualified URL (scheme already applied).
+            label:   Human-readable description for log messages.
+            retries: How many additional attempts after the first failure.
+
+        Returns:
+            Result dict with status "success" or "error".
         """
         url = _ensure_scheme(url)
-        try:
-            page = self._active_page()
-            print(f"[BROWSER] Navigating to: {url}")
-            page.goto(url, wait_until="domcontentloaded", timeout=self._timeout)
-            print(f"[BROWSER] {label} — loaded OK")
-            return _ok(label, url=url)
-        except PWTimeoutError:
-            msg = f"Page timed out after {self._timeout // 1000}s: {url}"
-            print(f"[BROWSER][TIMEOUT] {msg}")
-            return _err(msg, url=url)
-        except Exception as exc:
-            msg = f"Navigation failed: {exc}"
-            print(f"[BROWSER][ERROR] {msg}")
-            return _err(msg, url=url)
+        last_error = ""
+
+        for attempt in range(1, retries + 2):  # +1 for the initial attempt
+            try:
+                page = self._active_page()
+                if attempt > 1:
+                    print(f"[BROWSER] Retry {attempt}: Navigating to: {url}")
+                else:
+                    print(f"[BROWSER] Navigating to: {url}")
+
+                page.goto(url, wait_until="domcontentloaded", timeout=self._timeout)
+                print(f"[BROWSER] {label} — loaded OK")
+                return _ok(label, url=url)
+
+            except PWTimeoutError:
+                last_error = f"Page timed out after {self._timeout // 1000}s: {url}"
+                print(f"[BROWSER][TIMEOUT] {last_error} (attempt {attempt})")
+
+            except Exception as exc:
+                last_error = f"Navigation failed: {exc}"
+                print(f"[BROWSER][ERROR] {last_error} (attempt {attempt})")
+
+                # If the page/browser crashed, try to recover the session
+                if "Target page, context or browser has been closed" in str(exc):
+                    print("[BROWSER] Session lost — attempting recovery…")
+                    self._safe_close()
+
+            if attempt <= retries:
+                time.sleep(1.5)  # brief pause before retry
+
+        return _err(last_error, url=url)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -211,27 +253,21 @@ class BrowserAutomation:
 
         Args:
             url: Full URL or bare domain (e.g. 'github.com').
-
-        Returns:
-            success / error result dict.
         """
         if not url or not url.strip():
             return _err("URL cannot be empty.")
         url = _ensure_scheme(url.strip())
         return self._go(url, f"Opened {url}")
 
-    # Alias
+    # Alias so TaskAutomationEngine can call either name
     navigate = open_website
 
     def google_search(self, query: str) -> Result:
         """
-        Open Google and search for *query*.
+        Open Google search results for *query*.
 
         Args:
             query: Search terms, e.g. 'python asyncio tutorial'.
-
-        Returns:
-            success / error result dict.
         """
         if not query or not query.strip():
             return _err("Search query cannot be empty.")
@@ -246,9 +282,6 @@ class BrowserAutomation:
 
         Args:
             query: Search terms, e.g. 'DBMS tutorial for beginners'.
-
-        Returns:
-            success / error result dict.
         """
         if not query or not query.strip():
             return _err("Search query cannot be empty.")
@@ -272,13 +305,11 @@ class BrowserAutomation:
         Open a new browser tab, optionally navigating to *url*.
 
         Args:
-            url: Optional URL to open in the new tab.
-
-        Returns:
-            success / error result dict.
+            url: Optional URL for the new tab.
         """
         try:
             self._ensure_session()
+            assert self._context is not None
             self._page = self._context.new_page()
             print("[BROWSER] Opened new tab.")
 
@@ -293,38 +324,40 @@ class BrowserAutomation:
     def close_tab(self) -> Result:
         """
         Close the currently active tab.
-        If it was the last tab, the browser context remains open.
+        If it is the last tab the browser context remains open.
         """
         try:
             self._ensure_session()
+            assert self._context is not None
             pages = self._context.pages
 
             if not pages:
                 return _err("No open tabs to close.")
 
-            closing = self._page
-            remaining = [p for p in pages if p != closing]
+            closing   = self._page
+            remaining: List[Page] = [p for p in pages if p is not closing]
 
-            closing.close()
+            if closing is not None:
+                closing.close()
             print("[BROWSER] Closed active tab.")
 
-            # Switch focus to previous tab if one exists
             if remaining:
                 self._page = remaining[-1]
                 print(f"[BROWSER] Switched to tab: {self._page.url}")
                 return _ok(f"Tab closed. Active tab: {self._page.url}")
             else:
-                # All tabs closed — open blank tab to keep session alive
+                # Keep session alive with a blank tab
                 self._page = self._context.new_page()
                 print("[BROWSER] All tabs closed — opened blank tab to keep session.")
                 return _ok("Last tab closed. Browser session still active.")
+
         except Exception as exc:
             return _err(f"Failed to close tab: {exc}")
 
     def close_browser(self) -> Result:
         """
         Fully shut down the browser and Playwright session.
-        After this call, the next action will re-launch the browser.
+        The next action will re-launch the browser automatically.
         """
         try:
             if self._browser is None or not self._browser.is_connected():
@@ -336,7 +369,7 @@ class BrowserAutomation:
             return _err(f"Error during browser shutdown: {exc}")
 
     def status(self) -> Result:
-        """Return current session state."""
+        """Return the current browser session state."""
         if self._browser is None or not self._browser.is_connected():
             return _ok(
                 "Browser is not running.",
@@ -347,7 +380,11 @@ class BrowserAutomation:
 
         pages    = self._context.pages if self._context else []
         tab_urls = [p.url for p in pages]
-        active   = self._page.url if self._page and not self._page.is_closed() else None
+        active   = (
+            self._page.url
+            if self._page is not None and not self._page.is_closed()
+            else None
+        )
 
         return _ok(
             f"Browser running. {len(pages)} tab(s) open.",
@@ -388,7 +425,7 @@ ORBIT Browser Automation — CLI Commands
 
 
 def _run_cli() -> None:
-    """Interactive CLI for testing browser automation."""
+    """Interactive CLI for testing browser automation directly."""
     print()
     print("+--------------------------------------------------+")
     print("|   ORBIT Browser Automation -- Interactive CLI     |")
@@ -420,7 +457,6 @@ def _run_cli() -> None:
             print(_HELP)
             continue
 
-        # ── Parse command ──────────────────────────────────────────────────
         parts = raw.split(maxsplit=1)
         cmd   = parts[0].lower()
         arg   = parts[1].strip() if len(parts) > 1 else ""
@@ -465,14 +501,13 @@ def _run_cli() -> None:
             print(f"  Unknown command: {cmd!r}. Type 'help' for usage.")
             continue
 
-        # ── Print result ──────────────────────────────────────────────────
-        status  = result.get("status", "error")
-        message = result.get("message", "")
-        icon    = "[+]" if status == "success" else "[x]"
+        # Pretty-print result
+        s_status = result.get("status", "error")
+        message  = result.get("message", "")
+        icon     = "[+]" if s_status == "success" else "[x]"
         print(f"  {icon} {message}")
 
-        # Extra info for status command
-        if cmd == "status" and status == "success":
+        if cmd == "status" and s_status == "success":
             print(f"      Running   : {result.get('running')}")
             print(f"      Open tabs : {result.get('tabs')}")
             print(f"      Active URL: {result.get('active_url')}")
@@ -487,5 +522,11 @@ if __name__ == "__main__":
         print("  Run:  pip install playwright")
         print("  Then: python -m playwright install chromium")
         sys.exit(1)
+
+    # Ensure project root is on sys.path when run directly
+    import pathlib
+    _root = str(pathlib.Path(__file__).resolve().parent.parent)
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
     _run_cli()
