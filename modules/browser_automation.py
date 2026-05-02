@@ -35,12 +35,15 @@ CLI demo:
     > status
     > quit
 """
+from __future__ import annotations
 
 import atexit
 import sys
 import time
+from playwright.sync_api import sync_playwright
 from typing import Any, Dict, Optional
 from urllib.parse import quote_plus, urlparse
+
 
 # ── Playwright import guard ───────────────────────────────────────────────────
 try:
