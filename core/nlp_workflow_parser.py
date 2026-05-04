@@ -9,7 +9,8 @@ directly executable by TaskAutomationEngine (modules/task_automation.py).
 Supported intent domains
 ------------------------
   BROWSER : google_search, youtube_search, open_website,
-            open_chatgpt, open_gmail
+            open_chatgpt, open_gmail,
+            new_tab, close_tab
   SYSTEM  : open_application, shutdown, restart, sleep
   FILE    : create_folder, move_file, delete_file, list_directory
 
@@ -77,6 +78,17 @@ _INTENT_TABLE: List[Tuple[str, str, str, List[str]]] = [
     ("google_search",    "browser", "google_search",
      ["google search", "search on google", "search for", "search", "find",
       "look up", "look for", "google"]),
+
+    # ── TAB management — placed BEFORE open_website / open_application ────────
+    # Must come before generic "open" patterns to avoid being swallowed by
+    # open_application (which matches any fragment that starts with "open").
+    ("new_tab",          "browser", "new_tab",
+     ["open new tab", "new tab", "create tab", "create new tab",
+      "open another tab", "another tab", "add tab", "open tab"]),
+
+    ("close_tab",        "browser", "close_tab",
+     ["close current tab", "close tab", "remove tab", "shut tab",
+      "close this tab"]),
 
     ("open_website",     "browser", "open_website",
      ["open chrome", "open browser", "open edge", "open firefox",
@@ -344,8 +356,14 @@ class NLPWorkflowParser:
             # specific browser intents → suppress open_website
             if intent_key == "open_website" and any(
                 kw in fragment
-                for kw in ("youtube", "chatgpt", "gmail", "search", "find", "google")
+                for kw in ("youtube", "chatgpt", "gmail", "search", "find", "google",
+                           "tab")          # "tab" means it's a tab command, not a site
             ):
+                continue
+
+            # "tab" in fragment → suppress open_application and delete_file
+            # so that "new tab" / "close tab" aren't grabbed by generic open/remove
+            if intent_key in ("open_application", "delete_file") and "tab" in fragment:
                 continue
 
             score = 0.0
@@ -372,6 +390,8 @@ class NLPWorkflowParser:
             "open_website":      self._extract_website,
             "open_chatgpt":      lambda f, i: ({},                    "Open ChatGPT"),
             "open_gmail":        lambda f, i: ({},                    "Open Gmail"),
+            "new_tab":           self._extract_new_tab,
+            "close_tab":         lambda f, i: ({},                    "Close current tab"),
             "open_application":  self._extract_app_name,
             "shutdown":          lambda f, i: ({},                    "Shutdown computer"),
             "restart":           lambda f, i: ({},                    "Restart computer"),
@@ -459,6 +479,27 @@ class NLPWorkflowParser:
         app_name = cleaned or "notepad"
         return {"app_name": app_name}, f"Open {app_name.title()}"
 
+    # ── New tab (optional URL) ────────────────────────────────────────────────
+
+    def _extract_new_tab(self, fragment: str, intent_key: str) -> Tuple[dict, str]:
+        """Extract an optional URL from 'new tab [url]' style commands."""
+        # Strip leading tab-opening phrases
+        cleaned = re.sub(
+            r"^(open\s+new\s+tab|open\s+another\s+tab|open\s+tab"
+            r"|create\s+new\s+tab|create\s+tab"
+            r"|new\s+tab|another\s+tab|add\s+tab)\s*",
+            "", fragment, flags=re.IGNORECASE
+        ).strip()
+
+        # If remainder looks like a URL, pass it through
+        if cleaned and "." in cleaned:
+            from urllib.parse import urlparse
+            parsed = urlparse(cleaned)
+            url = cleaned if parsed.scheme else f"https://{cleaned}"
+            return {"url": url}, f"New tab — {url}"
+
+        return {}, "Open new tab"
+
     # ── File path ─────────────────────────────────────────────────────────────
 
     def _extract_path(self, fragment: str, intent_key: str) -> Tuple[dict, str]:
@@ -532,7 +573,12 @@ SAMPLE_COMMANDS: List[Dict[str, Any]] = [
     {"command": "open chatgpt"},
     {"command": "shutdown"},
     {"command": "move report.pdf to D:/backup"},
-    {"command": "what is the weather today"},   # → unknown / fallback
+    {"command": "new tab"},                      # → browser.new_tab
+    {"command": "open new tab"},                  # → browser.new_tab
+    {"command": "open another tab"},              # → browser.new_tab
+    {"command": "close tab"},                     # → browser.close_tab
+    {"command": "close current tab"},             # → browser.close_tab
+    {"command": "what is the weather today"},     # → unknown / fallback
 ]
 
 

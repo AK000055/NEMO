@@ -49,6 +49,12 @@ Result     = Dict[str, Any]
 StepResult = Dict[str, Any]
 Workflow   = List[Dict[str, Any]]
 
+# ── Registry import (optional — degrades gracefully if unavailable) ───────────
+try:
+    from core.tool_registry import ORBIT_REGISTRY as _REGISTRY
+except Exception:
+    _REGISTRY = None  # type: ignore[assignment]
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _ok(message: str, **extra: Any) -> Result:
@@ -88,14 +94,15 @@ class TaskAutomationEngine:
         Args:
             verbose: Print step-by-step logs to stdout (default True).
         """
-        self.verbose = verbose
+        self.verbose  = verbose
+        self.registry = _REGISTRY   # ToolRegistry singleton (may be None)
 
         # Lazy module instances — created on first use
         self._browser_instance = None   # BrowserAutomation
         self._file_instance    = None   # FileManager
         # system_control is a flat module (functions, not class) — imported on demand
 
-        # Module dispatcher table: maps module name → callable resolver
+        # Module dispatcher table: maps module name -> callable resolver
         self._resolvers: Dict[str, Callable[[str, dict], Any]] = {
             "browser": self._call_browser,
             "file":    self._call_file,
@@ -209,7 +216,14 @@ class TaskAutomationEngine:
             known = list(self._resolvers.keys())
             return _step_err(label, f"Unknown module '{module}'. Known: {known}", 0)
 
-        # ── Retry loop ─────────────────────────────────────────────────────
+        # ── Registry parameter validation (soft-warn, non-blocking) ─────────────
+        if self.registry is not None:
+            ok, errs = self.registry.validate_parameters(action, params)
+            if not ok:
+                for e in errs:
+                    self._log(f"  [REGISTRY] param warning: {e}")
+
+        # ── Retry loop ───────────────────────────────────────────────────────────
         last_error = ""
         for attempt in range(1, max_retries + 2):  # +1 for the first attempt
             try:

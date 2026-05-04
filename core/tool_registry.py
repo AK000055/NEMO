@@ -1,0 +1,622 @@
+"""
+ORBIT — core/tool_registry.py
+================================
+Centralized registry of all executable ORBIT tools.
+
+Every action that TaskAutomationEngine can dispatch is described here as a
+ToolDefinition — including its module, action name, parameter schema, risk
+level, category, aliases, and human-readable description.
+
+Architecture
+------------
+  * ToolDefinition  — immutable dataclass describing one callable tool
+  * ToolRegistry    — dict-backed registry with search, validation, listing
+  * ORBIT_REGISTRY  — module-level singleton; import and use directly
+
+Integration points
+------------------
+  TaskAutomationEngine
+    └── registry.validate_parameters(tool_name, params)  ← before execution
+
+  main.py CLI
+    tools              — list all tools grouped by category
+    tool <name>        — inspect one tool definition
+    search <query>     — find tools by keyword
+
+Future-ready for
+----------------
+  * LLM planners that enumerate available tools via registry.to_llm_schema()
+  * Autonomous agents that select tools by capability description
+  * Dynamic tool registration from plugins / external modules
+  * Voice assistant intent → tool mapping
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Enumerations
+# ══════════════════════════════════════════════════════════════════════════════
+
+class RiskLevel(str, Enum):
+    SAFE      = "SAFE"       # no side-effects or fully reversible
+    DANGEROUS = "DANGEROUS"  # irreversible local changes (delete, move)
+    CRITICAL  = "CRITICAL"   # system-level (shutdown, restart)
+
+
+class Category(str, Enum):
+    BROWSER    = "browser"
+    SYSTEM     = "system"
+    FILE       = "file"
+    AUTOMATION = "automation"
+    AI         = "ai"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Parameter schema helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass(frozen=True)
+class ParamSpec:
+    """Describes one parameter of a tool."""
+    name:        str
+    type:        str          # "str" | "int" | "float" | "bool"
+    required:    bool = True
+    default:     Any  = None
+    description: str  = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name":        self.name,
+            "type":        self.type,
+            "required":    self.required,
+            "default":     self.default,
+            "description": self.description,
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ToolDefinition
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class ToolDefinition:
+    """
+    Full specification for one ORBIT executable tool.
+
+    Fields
+    ------
+    name         Canonical tool name (must be unique in the registry).
+    module       TaskAutomationEngine module key: "browser"|"system"|"file".
+    action       Method/function name within the module.
+    description  Plain-English explanation of what the tool does.
+    category     Logical group (Category enum).
+    risk         Risk classification (RiskLevel enum).
+    params       List of ParamSpec objects defining accepted parameters.
+    aliases      Alternative names / trigger phrases for search.
+    examples     Example NL commands that map to this tool.
+    tags         Free-form keywords for fuzzy search.
+    """
+    name:        str
+    module:      str
+    action:      str
+    description: str
+    category:    Category
+    risk:        RiskLevel
+    params:      List[ParamSpec]          = field(default_factory=list)
+    aliases:     List[str]               = field(default_factory=list)
+    examples:    List[str]               = field(default_factory=list)
+    tags:        List[str]               = field(default_factory=list)
+
+    # ── Convenience ───────────────────────────────────────────────────────────
+
+    def required_params(self) -> List[ParamSpec]:
+        return [p for p in self.params if p.required]
+
+    def optional_params(self) -> List[ParamSpec]:
+        return [p for p in self.params if not p.required]
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialise to a plain dict (for LLM schema export, JSON output)."""
+        return {
+            "name":        self.name,
+            "module":      self.module,
+            "action":      self.action,
+            "description": self.description,
+            "category":    self.category.value,
+            "risk":        self.risk.value,
+            "params":      [p.to_dict() for p in self.params],
+            "aliases":     self.aliases,
+            "examples":    self.examples,
+            "tags":        self.tags,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"<ToolDefinition name={self.name!r} "
+            f"module={self.module!r} action={self.action!r} "
+            f"risk={self.risk.value}>"
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ToolRegistry
+# ══════════════════════════════════════════════════════════════════════════════
+
+class ToolRegistry:
+    """
+    Centralized registry of ORBIT executable tools.
+
+    Usage
+    -----
+        from core.tool_registry import ORBIT_REGISTRY as registry
+
+        tool = registry.get_tool("google_search")
+        results = registry.search_tools("browser search")
+        registry.list_tools(category="browser")
+        ok, errors = registry.validate_parameters("google_search", {"query": "AI"})
+    """
+
+    def __init__(self) -> None:
+        self._tools: Dict[str, ToolDefinition] = {}
+        # alias → canonical name mapping (built lazily)
+        self._alias_map: Dict[str, str] = {}
+
+    # ── Registration ──────────────────────────────────────────────────────────
+
+    def register_tool(self, tool: ToolDefinition) -> None:
+        """Add a ToolDefinition to the registry."""
+        if tool.name in self._tools:
+            raise ValueError(f"Tool {tool.name!r} is already registered.")
+        self._tools[tool.name] = tool
+        # Register canonical name as its own alias
+        self._alias_map[tool.name.lower()] = tool.name
+        for alias in tool.aliases:
+            key = alias.lower().strip()
+            if key and key not in self._alias_map:
+                self._alias_map[key] = tool.name
+
+    # ── Retrieval ─────────────────────────────────────────────────────────────
+
+    def get_tool(self, name: str) -> Optional[ToolDefinition]:
+        """
+        Return a ToolDefinition by exact name or alias.
+        Returns None if not found.
+        """
+        key = name.lower().strip()
+        canonical = self._alias_map.get(key)
+        if canonical:
+            return self._tools.get(canonical)
+        return None
+
+    # ── Search ────────────────────────────────────────────────────────────────
+
+    def search_tools(
+        self,
+        query: str,
+        category: Optional[str] = None,
+        risk: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[ToolDefinition]:
+        """
+        Fuzzy keyword search across name, description, aliases, tags, examples.
+
+        Args:
+            query:    Free-form search string.
+            category: Optional Category value to filter by.
+            risk:     Optional RiskLevel value to filter by.
+            limit:    Max results to return.
+
+        Returns:
+            List of matching ToolDefinitions, scored by relevance (best first).
+        """
+        tokens = re.findall(r"\w+", query.lower())
+        if not tokens:
+            return []
+
+        scored: List[tuple[int, ToolDefinition]] = []
+
+        for tool in self._tools.values():
+            # Apply hard filters
+            if category and tool.category.value != category.lower():
+                continue
+            if risk and tool.risk.value != risk.upper():
+                continue
+
+            score = self._score(tool, tokens)
+            if score > 0:
+                scored.append((score, tool))
+
+        scored.sort(key=lambda t: t[0], reverse=True)
+        return [t for _, t in scored[:limit]]
+
+    def _score(self, tool: ToolDefinition, tokens: List[str]) -> int:
+        """Return a relevance score for *tool* against the given query tokens."""
+        score = 0
+        searchable = " ".join([
+            tool.name,
+            tool.description,
+            tool.module,
+            tool.action,
+            tool.category.value,
+            " ".join(tool.aliases),
+            " ".join(tool.tags),
+            " ".join(tool.examples),
+        ]).lower()
+
+        for tok in tokens:
+            if tok in tool.name.lower():
+                score += 4       # name match is most important
+            if tok in tool.action.lower():
+                score += 3
+            if tok in tool.category.value.lower():
+                score += 2
+            if any(tok in alias.lower() for alias in tool.aliases):
+                score += 2
+            if any(tok in tag.lower() for tag in tool.tags):
+                score += 2
+            if tok in tool.description.lower():
+                score += 1
+            if tok in searchable:
+                score += 1       # catch-all
+        return score
+
+    # ── Listing ───────────────────────────────────────────────────────────────
+
+    def list_tools(
+        self,
+        category: Optional[str] = None,
+        risk: Optional[str] = None,
+    ) -> List[ToolDefinition]:
+        """
+        Return all registered tools, optionally filtered.
+
+        Args:
+            category: Filter by category value string.
+            risk:     Filter by risk level string.
+        """
+        tools = list(self._tools.values())
+        if category:
+            tools = [t for t in tools if t.category.value == category.lower()]
+        if risk:
+            tools = [t for t in tools if t.risk.value == risk.upper()]
+        return sorted(tools, key=lambda t: (t.category.value, t.name))
+
+    def list_categories(self) -> List[str]:
+        """Return distinct category names present in the registry."""
+        return sorted({t.category.value for t in self._tools.values()})
+
+    # ── Validation ────────────────────────────────────────────────────────────
+
+    def validate_parameters(
+        self, tool_name: str, params: Dict[str, Any]
+    ) -> tuple[bool, List[str]]:
+        """
+        Validate *params* against the tool's parameter schema.
+
+        Returns
+        -------
+        (True, [])            — all required params present and typed correctly
+        (False, [error, …])   — list of validation error messages
+        """
+        tool = self.get_tool(tool_name)
+        if tool is None:
+            return False, [f"Tool {tool_name!r} is not registered."]
+
+        errors: List[str] = []
+        _TYPE_MAP = {"str": str, "int": int, "float": float, "bool": bool}
+
+        for spec in tool.params:
+            if spec.required and spec.name not in params:
+                errors.append(f"Missing required parameter: {spec.name!r}")
+                continue
+            if spec.name in params and params[spec.name] is not None:
+                expected = _TYPE_MAP.get(spec.type)
+                if expected and not isinstance(params[spec.name], expected):
+                    errors.append(
+                        f"Parameter {spec.name!r}: expected {spec.type}, "
+                        f"got {type(params[spec.name]).__name__}"
+                    )
+
+        return len(errors) == 0, errors
+
+    # ── LLM / agent export ────────────────────────────────────────────────────
+
+    def to_llm_schema(self) -> List[Dict[str, Any]]:
+        """
+        Export all tools as a list of dicts suitable for LLM function-calling
+        schemas (OpenAI function spec style).
+        """
+        return [t.to_dict() for t in self._tools.values()]
+
+    # ── Stats ─────────────────────────────────────────────────────────────────
+
+    def stats(self) -> Dict[str, Any]:
+        """Return registry statistics."""
+        by_cat  = {}
+        by_risk = {}
+        for t in self._tools.values():
+            by_cat[t.category.value]  = by_cat.get(t.category.value, 0) + 1
+            by_risk[t.risk.value]     = by_risk.get(t.risk.value, 0) + 1
+        return {
+            "total":       len(self._tools),
+            "by_category": by_cat,
+            "by_risk":     by_risk,
+        }
+
+    def __len__(self) -> int:
+        return len(self._tools)
+
+    def __contains__(self, name: str) -> bool:
+        return self.get_tool(name) is not None
+
+    def __repr__(self) -> str:
+        return f"<ToolRegistry tools={len(self._tools)}>"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Tool definitions — all ORBIT tools
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _build_registry() -> ToolRegistry:
+    r = ToolRegistry()
+
+    # ── BROWSER tools ─────────────────────────────────────────────────────────
+
+    r.register_tool(ToolDefinition(
+        name        = "google_search",
+        module      = "browser",
+        action      = "google_search",
+        description = "Search Google for a query and open the results page.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("query", "str", required=True,
+                                 description="Search terms")],
+        aliases     = ["search", "google", "find", "look up", "web search",
+                       "search google", "search on google", "search for"],
+        examples    = ["search AI news", "google python tutorial",
+                       "find latest tech news"],
+        tags        = ["search", "google", "web", "query", "internet"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "youtube_search",
+        module      = "browser",
+        action      = "youtube_search",
+        description = "Search YouTube for a video and open the results page.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("query", "str", required=True,
+                                 description="Video search terms")],
+        aliases     = ["youtube", "yt search", "search youtube",
+                       "watch", "find video"],
+        examples    = ["search DBMS tutorial on youtube",
+                       "youtube python course"],
+        tags        = ["youtube", "video", "watch", "search", "tutorial"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "open_website",
+        module      = "browser",
+        action      = "open_website",
+        description = "Navigate the browser to any URL or website.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("url", "str", required=True,
+                                 description="Full URL or bare domain")],
+        aliases     = ["open site", "go to", "navigate to", "visit",
+                       "open url", "browse to", "open browser",
+                       "open chrome", "open edge", "open firefox"],
+        examples    = ["open github.com", "go to stackoverflow",
+                       "navigate to reddit"],
+        tags        = ["browser", "navigate", "url", "website", "open"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "open_chatgpt",
+        module      = "browser",
+        action      = "open_chatgpt",
+        description = "Open ChatGPT (chat.openai.com) in the browser.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["chatgpt", "gpt", "chat gpt", "open gpt",
+                       "launch chatgpt"],
+        examples    = ["open chatgpt", "launch gpt"],
+        tags        = ["chatgpt", "ai", "gpt", "openai", "chat"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "open_gmail",
+        module      = "browser",
+        action      = "open_gmail",
+        description = "Open Gmail (mail.google.com) in the browser.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["gmail", "email", "open mail", "check mail",
+                       "check gmail", "open email"],
+        examples    = ["open gmail", "check my email"],
+        tags        = ["gmail", "email", "mail", "google"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "new_tab",
+        module      = "browser",
+        action      = "new_tab",
+        description = "Open a new browser tab, optionally navigating to a URL.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("url", "str", required=False,
+                                 default=None,
+                                 description="Optional URL for the new tab")],
+        aliases     = ["new tab", "open tab", "tab"],
+        examples    = ["open new tab", "new tab github.com"],
+        tags        = ["tab", "browser", "new tab"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "close_tab",
+        module      = "browser",
+        action      = "close_tab",
+        description = "Close the currently active browser tab.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["close tab", "shut tab"],
+        examples    = ["close this tab", "close tab"],
+        tags        = ["tab", "browser", "close"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "close_browser",
+        module      = "browser",
+        action      = "close_browser",
+        description = "Fully close the browser and end the Playwright session.",
+        category    = Category.BROWSER,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["close browser", "quit browser", "exit browser"],
+        examples    = ["close browser", "quit chrome"],
+        tags        = ["browser", "close", "quit"],
+    ))
+
+    # ── SYSTEM tools ──────────────────────────────────────────────────────────
+
+    r.register_tool(ToolDefinition(
+        name        = "open_application",
+        module      = "system",
+        action      = "open_application",
+        description = "Launch a desktop application by name (e.g. notepad, calc).",
+        category    = Category.SYSTEM,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("app_name", "str", required=True,
+                                 description="Executable name or alias")],
+        aliases     = ["open app", "launch", "start", "run app",
+                       "open", "start app", "launch app"],
+        examples    = ["open notepad", "launch calculator",
+                       "start discord", "run vscode"],
+        tags        = ["app", "launch", "open", "desktop", "application",
+                       "exe", "program"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "shutdown",
+        module      = "system",
+        action      = "shutdown",
+        description = "Schedule a system shutdown (60-second delay).",
+        category    = Category.SYSTEM,
+        risk        = RiskLevel.CRITICAL,
+        params      = [],
+        aliases     = ["shut down", "power off", "turn off pc",
+                       "turn off computer"],
+        examples    = ["shutdown the computer", "power off"],
+        tags        = ["shutdown", "power", "off", "system"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "restart",
+        module      = "system",
+        action      = "restart",
+        description = "Schedule a system restart (60-second delay).",
+        category    = Category.SYSTEM,
+        risk        = RiskLevel.CRITICAL,
+        params      = [],
+        aliases     = ["reboot", "restart pc", "restart computer"],
+        examples    = ["restart the pc", "reboot computer"],
+        tags        = ["restart", "reboot", "system", "power"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "sleep",
+        module      = "system",
+        action      = "sleep",
+        description = "Put the computer into sleep / hibernate mode.",
+        category    = Category.SYSTEM,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [],
+        aliases     = ["hibernate", "suspend", "sleep mode",
+                       "sleep computer"],
+        examples    = ["sleep", "put computer to sleep"],
+        tags        = ["sleep", "hibernate", "suspend", "power"],
+    ))
+
+    # ── FILE tools ────────────────────────────────────────────────────────────
+
+    r.register_tool(ToolDefinition(
+        name        = "create_folder",
+        module      = "file",
+        action      = "create_folder",
+        description = "Create a new folder / directory at the given path.",
+        category    = Category.FILE,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("folder_path", "str", required=True,
+                                 description="Path for the new folder")],
+        aliases     = ["mkdir", "make folder", "new folder",
+                       "create directory", "make directory"],
+        examples    = ["create folder projects",
+                       "make folder D:/backup/reports"],
+        tags        = ["folder", "directory", "create", "mkdir", "new"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "delete_file",
+        module      = "file",
+        action      = "delete_file",
+        description = "Delete a file at the given path. Irreversible.",
+        category    = Category.FILE,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [ParamSpec("file_path", "str", required=True,
+                                 description="Path to the file to delete")],
+        aliases     = ["remove file", "erase file", "delete"],
+        examples    = ["delete temp.txt", "remove old_report.pdf"],
+        tags        = ["delete", "remove", "file", "erase"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "move_file",
+        module      = "file",
+        action      = "move_file",
+        description = "Move or rename a file from source to destination.",
+        category    = Category.FILE,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("src", "str", required=True,
+                      description="Source file path"),
+            ParamSpec("dst", "str", required=True,
+                      description="Destination path"),
+        ],
+        aliases     = ["move", "mv", "cut paste", "rename"],
+        examples    = ["move report.pdf to D:/backup",
+                       "rename old.txt to new.txt"],
+        tags        = ["move", "rename", "file", "cut", "paste"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "list_directory",
+        module      = "file",
+        action      = "list_directory",
+        description = "List files and subdirectories in a directory.",
+        category    = Category.FILE,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("path", "str", required=False,
+                                 default=".",
+                                 description="Directory path (default: '.')")],
+        aliases     = ["ls", "dir", "list files", "show files",
+                       "list folder", "show directory"],
+        examples    = ["list directory", "show files in D:/projects",
+                       "ls"],
+        tags        = ["list", "directory", "files", "ls", "dir", "show"],
+    ))
+
+    return r
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Module-level singleton — import this directly
+# ══════════════════════════════════════════════════════════════════════════════
+ORBIT_REGISTRY: ToolRegistry = _build_registry()

@@ -6,9 +6,11 @@ Unified AI assistant runtime.
 Pipeline
 --------
   User input
-    → NLPWorkflowParser.parse()        (core/nlp_workflow_parser.py)
-    → Workflow  [list of step dicts]
-    → TaskAutomationEngine.run()       (modules/task_automation.py)
+    → ContextEngine.resolve_references()  (core/context_engine.py)
+    → NLPWorkflowParser.parse()           (core/nlp_workflow_parser.py)
+    → ContextEngine.update_from_workflow()
+    → TaskAutomationEngine.run()          (modules/task_automation.py)
+    → ContextEngine.update_from_result()
     → BrowserAutomation / SystemControl / FileManager
 
 Usage
@@ -19,10 +21,11 @@ Usage
 
 Architecture notes
 ------------------
-  * Parser and engine are fully decoupled — main.py is the only glue.
+  * Parser, engine, and context are all decoupled — main.py is the glue.
   * Module instances are owned by TaskAutomationEngine (lazy, shared).
-  * Future LLM / voice front-ends only need to replace the input layer;
-    the parse → execute pipeline stays identical.
+  * ContextEngine resolves pronouns before parsing so chained commands
+    like 'search DBMS tutorial there' work seamlessly.
+  * Future LLM / voice front-ends only need to replace the input layer.
 """
 
 from __future__ import annotations
@@ -41,6 +44,9 @@ if str(_ROOT) not in sys.path:
 
 # ── ORBIT core imports ────────────────────────────────────────────────────────
 from core.nlp_workflow_parser  import NLPWorkflowParser
+from core.context_engine       import ContextEngine
+from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
+from core.agent_planner        import AgentPlanner, PlanResult
 from modules.task_automation   import TaskAutomationEngine
 
 # ── Type alias ────────────────────────────────────────────────────────────────
@@ -93,13 +99,17 @@ class ORBITRuntime:
     session alive between calls so chained commands share one browser window.
     """
 
-    VERSION = "1.0.0"
+    VERSION = "1.4.0"
 
     def __init__(self, debug: bool = False) -> None:
-        self.debug  = debug
-        self.parser = NLPWorkflowParser(verbose=debug)
-        self.engine = TaskAutomationEngine(verbose=debug)
+        self.debug    = debug
+        self.parser   = NLPWorkflowParser(verbose=debug)
+        self.engine   = TaskAutomationEngine(verbose=debug)
+        self.context  = ContextEngine(debug=debug)
+        self.registry = ORBIT_REGISTRY
+        self.planner  = AgentPlanner(registry=ORBIT_REGISTRY, verbose=debug)
         self._history: List[Dict[str, Any]] = []
+        self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -122,15 +132,42 @@ class ORBITRuntime:
                 "workflow": [],
             }
 
-        # ── Step 1: Parse ─────────────────────────────────────────────────
-        t0       = time.perf_counter()
-        workflow = self.parser.parse(command)
+        # ── Step 1: Resolve contextual references ─────────────────────────
+        resolved = self.context.resolve_references(command)
+        if resolved != command and self.debug:
+            print(dim(f"  [CONTEXT] '{command}' → '{resolved}'"))
+
+        # ── Step 2: Plan (AgentPlanner first, NLP parser fallback) ───────────
+        t0 = time.perf_counter()
+
+        plan_result = self.planner.plan(resolved, self.context.snapshot())
+        self._last_plan = plan_result
+
+        if plan_result is not None and plan_result.confidence != "LOW":
+            workflow     = plan_result.workflow
+            used_planner = True
+            if self.debug:
+                print(dim(
+                    f"  [PLANNER] confidence={plan_result.confidence} "
+                    f"score={plan_result.score:.2f} "
+                    f"tools={plan_result.tools_used}"
+                ))
+        else:
+            workflow     = self.parser.parse(resolved)
+            used_planner = False
+            if self.debug and plan_result is not None:
+                print(dim("  [PLANNER] LOW confidence — falling back to NLP parser"))
+
         parse_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         if self.debug:
-            self._log_parse(command, workflow, parse_ms)
+            src = "AgentPlanner" if used_planner else "NLPParser"
+            self._log_parse(resolved, workflow, parse_ms, source=src)
 
-        # ── Step 2: Filter unknown steps ──────────────────────────────────
+        # ── Step 3: Update context from parsed workflow ───────────────────
+        self.context.update_from_workflow(workflow)
+
+        # ── Step 4: Filter unknown steps ──────────────────────────────────
         executable = [s for s in workflow if s.get("module") != "unknown"]
         unknown    = [s for s in workflow if s.get("module") == "unknown"]
 
@@ -148,18 +185,22 @@ class ORBITRuntime:
                 "parse_ms": parse_ms,
             }
 
-        # ── Step 3: Execute ───────────────────────────────────────────────
+        # ── Step 5: Execute ───────────────────────────────────────────────
         result = self.engine.run(
             executable,
             workflow_name=command[:60] + ("…" if len(command) > 60 else ""),
         )
 
         # Augment result
-        result["command"]   = command
-        result["workflow"]  = workflow
-        result["parse_ms"]  = parse_ms
+        result["command"]          = command
+        result["resolved_command"] = resolved
+        result["workflow"]         = workflow
+        result["parse_ms"]         = parse_ms
 
-        # ── Step 4: Record history ────────────────────────────────────────
+        # ── Step 6: Update context from execution result ──────────────────
+        self.context.update_from_result(result)
+
+        # ── Step 7: Record in runtime history ────────────────────────────
         self._history.append({
             "command":  command,
             "status":   result["status"],
@@ -183,8 +224,10 @@ class ORBITRuntime:
 
     # ── Debug helpers ─────────────────────────────────────────────────────────
 
-    def _log_parse(self, command: str, workflow: Workflow, ms: float) -> None:
-        print(dim(f"\n  [DEBUG] Parsed {len(workflow)} step(s) in {ms}ms"))
+    def _log_parse(
+        self, command: str, workflow: Workflow, ms: float, source: str = "NLPParser"
+    ) -> None:
+        print(dim(f"\n  [DEBUG] [{source}] Parsed {len(workflow)} step(s) in {ms}ms"))
         for i, s in enumerate(workflow, 1):
             intent = s.get("meta", {}).get("intent", "?")
             conf   = s.get("meta", {}).get("confidence", 0)
@@ -263,6 +306,107 @@ def _print_warning(msg: str) -> None:
     print(yellow(f"  ⚠  {msg}"))
 
 
+def _print_plan_debug(
+    planner: "AgentPlanner",
+    ctx: "ContextEngine",
+    goal: str,
+) -> None:
+    """Pretty-print AgentPlanner debug output for a goal (no execution)."""
+    if not goal:
+        print(yellow("\n  Usage: plan <goal>\n"))
+        return
+
+    result = planner.plan(goal, ctx.snapshot())
+    print()
+    print(bold(cyan(f"  [PLANNER]  Goal: \"{goal}\"")))
+    print(dim("  " + "─" * 56))
+
+    if result is None:
+        print(yellow("  No plan produced — all sub-goals unrecognised."))
+        print(dim("  → NLPWorkflowParser will handle this command.\n"))
+        return
+
+    # Confidence badge colour
+    conf_col = green if result.confidence == "HIGH" else (
+        yellow if result.confidence == "MEDIUM" else red
+    )
+    print(f"  Sub-goals  :  {len(result.sub_goals)}   "
+          f"{dim(str(result.sub_goals))}")
+    print(f"  Confidence :  {conf_col(result.confidence)}  "
+          f"{dim(f'(score {result.score:.2f})')}")
+    print(f"  Tools used :  {cyan(', '.join(result.tools_used)) if result.tools_used else dim('none')}")
+    print()
+
+    # Step-by-step breakdown
+    for i, (step, tool) in enumerate(
+        zip(result.workflow, result.tools_used), start=1
+    ):
+        module = step.get("module", "?")
+        action = step.get("action", "?")
+        params = step.get("params", {})
+        icon   = {"browser": "🌐", "system": "⚙", "file": "📁"}.get(module, "▸")
+        print(f"  {bold(f'Step {i}')}  {icon}  {cyan(action)}")
+        print(f"    params  : {json.dumps(params, ensure_ascii=False)}")
+
+    # Reasoning trace
+    if result.reasoning:
+        print()
+        print(dim("  Reasoning:"))
+        for line in result.reasoning:
+            print(dim(f"    {line}"))
+
+    # Workflow JSON
+    clean = [{"module": s["module"], "action": s["action"], "params": s["params"]}
+             for s in result.workflow]
+    print()
+    print(dim("  Workflow JSON (ready for TaskAutomationEngine):"))
+    print("  " + json.dumps(clean, indent=2, ensure_ascii=False).replace("\n", "\n  "))
+
+    if result.confidence == "LOW":
+        print()
+        print(yellow("  ⚠  LOW confidence — ORBIT will use NLP parser fallback instead."))
+    print()
+
+
+def _print_context(ctx: "ContextEngine") -> None:
+    """Pretty-print the current ContextEngine snapshot."""
+    snap = ctx.snapshot()
+    searches = ctx.get_recent_searches(5)
+    history  = ctx.get_history(5)
+
+    print()
+    print(bold("  Session Context"))
+    print(dim("  " + "─" * 54))
+
+    def row(label: str, value: object) -> None:
+        val = str(value) if value is not None else dim("(none)")
+        print(f"  {cyan(label+':'):<28} {val}")
+
+    row("Last app",           snap["last_app"])
+    row("Last website",       snap["last_website"])
+    row("Last search",        snap["last_search"])
+    row("Active browser URL", snap["active_browser_url"])
+    row("Profile URL",        snap.get("profile_url"))
+    row("Commands this session", snap["history_count"])
+
+    if searches:
+        print()
+        print(dim("  Recent searches:"))
+        for q in searches:
+            print(f"    {dim('•')} {q}")
+
+    if history:
+        print()
+        print(dim("  Recent commands:"))
+        for h in history:
+            import datetime
+            ts  = datetime.datetime.fromtimestamp(h["timestamp"]).strftime("%H:%M:%S")
+            s   = h["status"]
+            col = green if s == "success" else (yellow if s == "partial" else red)
+            print(f"    {dim(ts)}  {col(f'[{s[:1].upper()}]')}  {h['command'][:46]}")
+    print()
+
+
 def _print_history(history: List[Dict[str, Any]]) -> None:
     if not history:
         print(dim("  No commands in this session yet.\n"))
@@ -282,6 +426,124 @@ def _print_history(history: List[Dict[str, Any]]) -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Tool registry helpers
+# ══════════════════════════════════════════════════════════════════════════════
+_RISK_COLOUR = {
+    "SAFE":      "92",   # green
+    "DANGEROUS": "93",   # yellow
+    "CRITICAL":  "91",   # red
+}
+_CAT_ICON = {
+    "browser":    "[B]",
+    "system":     "[S]",
+    "file":       "[F]",
+    "automation": "[A]",
+    "ai":         "[AI]",
+}
+
+
+def _risk_tag(risk: str) -> str:
+    code = _RISK_COLOUR.get(risk, "0")
+    return _c(code, f"[{risk}]")
+
+
+def _print_tools(registry: "ToolRegistry") -> None:
+    """Pretty-print all tools grouped by category."""
+    stats = registry.stats()
+    print()
+    print(bold(cyan("  ORBIT Tool Registry")))
+    print(dim("  " + "-" * 60))
+    print(dim(f"  {stats['total']} tools registered  |  "
+              f"categories: {', '.join(registry.list_categories())}"))
+    print()
+
+    current_cat = None
+    for tool in registry.list_tools():
+        if tool.category.value != current_cat:
+            current_cat = tool.category.value
+            icon = _CAT_ICON.get(current_cat, "[?]")
+            print(bold(f"  {icon}  {current_cat.upper()}"))
+            print(dim("  " + "-" * 56))
+
+        risk  = _risk_tag(tool.risk.value)
+        alias = ("  aliases: " + ", ".join(tool.aliases[:3])) if tool.aliases else ""
+        print(f"    {cyan(tool.name):<30} {risk:<22} {dim(tool.description[:42])}")
+    print()
+    print(dim("  Type  'tool <name>'  to inspect any tool."))
+    print(dim("  Type  'search tools <query>'  to search."))
+    print()
+
+
+def _print_tool_detail(registry: "ToolRegistry", name: str) -> None:
+    """Pretty-print a single tool definition."""
+    tool = registry.get_tool(name)
+    if tool is None:
+        # Try search as fallback
+        results = registry.search_tools(name, limit=3)
+        print(yellow(f"\n  Tool {name!r} not found."))
+        if results:
+            print(dim("  Did you mean:"))
+            for r in results:
+                print(dim(f"    - {r.name}"))
+        print()
+        return
+
+    print()
+    print(bold(cyan(f"  Tool: {tool.name}")))
+    print(dim("  " + "-" * 56))
+
+    def row(label: str, value: str) -> None:
+        print(f"  {cyan(label + ':'):<22} {value}")
+
+    row("Module",      tool.module)
+    row("Action",      tool.action)
+    row("Category",    tool.category.value)
+    row("Risk",        _risk_tag(tool.risk.value))
+    row("Description", tool.description)
+
+    if tool.params:
+        print()
+        print(dim("  Parameters:"))
+        for p in tool.params:
+            req = "required" if p.required else f"optional (default={p.default!r})"
+            print(f"    {cyan(p.name):<18} {p.type:<8} {req}")
+            if p.description:
+                print(dim(f"    {'':18} {p.description}"))
+    else:
+        print(dim("  Parameters:   none"))
+
+    if tool.aliases:
+        print()
+        print(dim("  Aliases:  ") + ", ".join(tool.aliases))
+
+    if tool.examples:
+        print()
+        print(dim("  Examples:"))
+        for ex in tool.examples:
+            print(dim(f"    > {ex}"))
+    print()
+
+
+def _print_tool_search(registry: "ToolRegistry", query: str) -> None:
+    """Pretty-print tool search results."""
+    if not query:
+        print(yellow("\n  Usage:  search tools <query>\n"))
+        return
+
+    results = registry.search_tools(query)
+    print()
+    print(bold(f"  Search: {query!r}  ({len(results)} result(s))"))
+    print(dim("  " + "-" * 56))
+    if not results:
+        print(dim("  No tools matched."))
+    else:
+        for tool in results:
+            risk = _risk_tag(tool.risk.value)
+            print(f"    {cyan(tool.name):<30} {risk:<22} {dim(tool.description[:42])}")
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Built-in demo workflow
 # ══════════════════════════════════════════════════════════════════════════════
 _DEMO_COMMANDS = [
@@ -293,23 +555,37 @@ _DEMO_COMMANDS = [
 
 _HELP_TEXT = """
   ORBIT Commands
-  ──────────────────────────────────────────────────
+  --------------------------------------------------
   <any English command>   Parse and execute directly
 
   help                    Show this help
   history                 Show this session's history
+  context                 Show current session context
+  context clear           Wipe session context
+  tools                   List all registered ORBIT tools
+  tool <name>             Inspect a specific tool
+  search tools <query>    Search tools by keyword
+  plan <goal>             Debug planner: show tools + reasoning (no execution)
   debug                   Toggle debug/verbose mode
   demo                    Run built-in demo commands
   quit / exit / q         Shutdown ORBIT
 
+  Contextual reference words (resolved automatically)
+  --------------------------------------------------
+  there / that site       -> last opened website
+  last app / that app     -> last opened application
+  my profile / my account -> profile page of active site
+  it                      -> last website or last app
+
   Example commands
-  ──────────────────────────────────────────────────
+  --------------------------------------------------
   open github
-  open youtube and search python tutorial
-  open chrome, search AI news, then open github
+  find AI news
+  open youtube and search lo-fi music
+  search python tutorial and open it
+  search DBMS tutorial there
   open notepad and calculator
   create folder projects then list directory
-  search machine learning on google
   move report.pdf to D:/backup
   shutdown
 """
@@ -353,6 +629,32 @@ def _run_interactive(debug: bool = False) -> None:
             _print_history(runtime.history)
             continue
 
+        if lower == "context":
+            _print_context(runtime.context)
+            continue
+
+        if lower == "context clear":
+            runtime.context.clear_context()
+            print(yellow("\n  [*] Session context cleared.\n"))
+            continue
+
+        if lower == "tools":
+            _print_tools(runtime.registry)
+            continue
+
+        if lower.startswith("tool "):
+            _print_tool_detail(runtime.registry, raw[5:].strip())
+            continue
+
+        if lower.startswith("search tools "):
+            _print_tool_search(runtime.registry, raw[13:].strip())
+            continue
+
+        if lower.startswith("plan "):
+            goal = raw[5:].strip()
+            _print_plan_debug(runtime.planner, runtime.context, goal)
+            continue
+
         if lower == "debug":
             runtime.debug          = not runtime.debug
             runtime.parser.verbose = runtime.debug
@@ -362,9 +664,9 @@ def _run_interactive(debug: bool = False) -> None:
             continue
 
         if lower == "demo":
-            print(bold(f"\n  Running {len(_DEMO_COMMANDS)} demo command(s)…\n"))
+            print(bold(f"\n  Running {len(_DEMO_COMMANDS)} demo command(s)...\n"))
             for cmd in _DEMO_COMMANDS:
-                print(bold(f"  › {cmd}"))
+                print(bold(f"  > {cmd}"))
                 workflow = runtime.parser.parse(cmd)
                 _print_workflow_preview(workflow)
                 result   = runtime.run(cmd)
