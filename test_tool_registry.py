@@ -191,7 +191,7 @@ spec = importlib.util.spec_from_file_location("main", "main.py")
 mod  = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 _check("T21: main.py imports OK",
-       hasattr(mod, "ORBITRuntime") and mod.ORBITRuntime.VERSION == "1.4.0",
+       hasattr(mod, "ORBITRuntime") and mod.ORBITRuntime.VERSION == "1.5.0",
        f"version={getattr(mod.ORBITRuntime, 'VERSION', '?')}")
 
 # ── T22: ORBITRuntime has .registry ──────────────────────────────────────────

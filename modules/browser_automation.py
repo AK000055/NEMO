@@ -3,7 +3,28 @@ ORBIT — modules/browser_automation.py
 =======================================
 Production-quality browser automation engine built on Playwright.
 
-Provides:
+Persistent Chrome profile support
+-----------------------------------
+ORBIT launches Chrome (not bare Chromium) using a *dedicated* persistent
+profile stored at:
+
+    orbit/data/chrome_profile/
+
+This means cookies, logins, extensions and bookmarks survive between ORBIT
+sessions.  The user's personal Chrome profile is never touched.
+
+On the very first launch the browser opens normally — the user can log into
+Gmail, YouTube etc. and those sessions persist permanently.
+
+Fallback behaviour
+------------------
+If Chrome is not installed, or if ``launch_persistent_context`` fails for
+any reason, ORBIT falls back gracefully to a plain Chromium session
+(temporary, no saved data).  A clear warning is printed but execution
+continues uninterrupted.
+
+Public API (unchanged from v1)
+-------------------------------
     BrowserAutomation          — main class, one instance per ORBIT session
         .open_website(url)     — navigate active tab to any URL
         .navigate(url)         — alias for open_website
@@ -16,13 +37,14 @@ Provides:
         .close_browser()       — full clean shutdown
         .status()              — return session state as dict
 
-Design decisions:
-    - Chromium is launched ONCE per BrowserAutomation instance and reused
-      across every command — no relaunch overhead between calls.
-    - The active "page" is always the last tab in focus.
-    - All public methods return {"status": "success"|"error", "message": str}.
+Design notes
+------------
+    - ``launch_persistent_context`` is used when Chrome is available.
+      It returns a *BrowserContext* directly (no separate Browser object).
+    - The active "page" is always the most recently focused tab.
+    - All public methods return {status: "success"|"error", message: str}.
     - Safe __del__ / atexit hook ensures browser is never left as a zombie.
-    - from __future__ import annotations defers all annotation evaluation,
+    - ``from __future__ import annotations`` defers annotation evaluation,
       so type hints are safe even when Playwright is not installed.
 
 CLI demo:
@@ -43,17 +65,15 @@ from __future__ import annotations
 import atexit
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus, urlparse
 
 # ── Playwright import guard ───────────────────────────────────────────────────
 # All Playwright symbols are imported inside a single try/except so that the
 # module can be imported safely even when Playwright is not installed.
-# Stub types are defined in the except branch so that the type annotations in
-# __init__ (which are strings thanks to PEP 563) never cause NameErrors.
 try:
     from playwright.sync_api import (
-        Browser,
         BrowserContext,
         Page,
         Playwright,
@@ -62,13 +82,11 @@ try:
     )
     _PLAYWRIGHT_AVAILABLE = True
 except ImportError:
-    # Stub names so annotations evaluate without raising NameError
-    Browser        = None   # type: ignore[assignment,misc]
-    BrowserContext = None   # type: ignore[assignment,misc]
-    Page           = None   # type: ignore[assignment,misc]
-    Playwright     = None   # type: ignore[assignment,misc]
-    PWTimeoutError = Exception
-    sync_playwright = None  # type: ignore[assignment]
+    BrowserContext  = None   # type: ignore[assignment,misc]
+    Page            = None   # type: ignore[assignment,misc]
+    Playwright      = None   # type: ignore[assignment,misc]
+    PWTimeoutError  = Exception
+    sync_playwright = None   # type: ignore[assignment]
     _PLAYWRIGHT_AVAILABLE = False
 
 # ── Type alias ────────────────────────────────────────────────────────────────
@@ -81,6 +99,16 @@ _GOOGLE_SEARCH_URL  = "https://www.google.com/search?q={}"
 _YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query={}"
 _CHATGPT_URL        = "https://chat.openai.com"
 _GMAIL_URL          = "https://mail.google.com"
+
+# ── Chrome executable search order (Windows) ──────────────────────────────────
+_CHROME_CANDIDATES: List[str] = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    str(Path.home() / r"AppData\Local\Google\Chrome\Application\chrome.exe"),
+]
+
+# Persistent profile directory (relative to project root, created on demand)
+_PROFILE_DIR_NAME = Path("data") / "chrome_profile"
 
 
 # ── Module-level helpers ──────────────────────────────────────────────────────
@@ -101,10 +129,30 @@ def _ensure_scheme(url: str) -> str:
     return url
 
 
+def _find_chrome() -> Optional[str]:
+    """Return the path to the installed Chrome binary, or None."""
+    for candidate in _CHROME_CANDIDATES:
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _profile_path(project_root: Path) -> Path:
+    """Return (and create) the persistent profile directory."""
+    path = project_root / _PROFILE_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 class BrowserAutomation:
     """
     Persistent Playwright browser session for ORBIT.
+
+    Uses Chrome with a dedicated persistent profile so that logins, cookies,
+    bookmarks and extensions survive between ORBIT sessions.
+
+    Falls back to a plain Chromium temporary session if Chrome is unavailable.
 
     Usage (programmatic):
         browser = BrowserAutomation()
@@ -135,47 +183,116 @@ class BrowserAutomation:
                 "Then: python -m playwright install chromium"
             )
 
-        self._headless = headless
-        self._slow_mo  = slow_mo
-        self._timeout  = timeout
+        self._headless  = headless
+        self._slow_mo   = slow_mo
+        self._timeout   = timeout
 
-        # All attributes typed as Optional[<Playwright type>].
-        # With from __future__ import annotations these are evaluated lazily,
-        # so they are safe even before _ensure_session() has been called.
-        self._pw:      Optional[Playwright]     = None
-        self._browser: Optional[Browser]        = None
-        self._context: Optional[BrowserContext] = None
-        self._page:    Optional[Page]           = None  # active tab
+        # Resolve project root (two levels up from this file)
+        self._project_root: Path = Path(__file__).resolve().parent.parent
 
-        # Ensure cleanup on process exit — browser is never left as a zombie
+        # Session state
+        self._pw:         Optional[Playwright]     = None
+        # With persistent context, _context IS the top-level handle
+        self._context:    Optional[BrowserContext] = None
+        self._page:       Optional[Page]           = None   # active tab
+        self._persistent: bool                     = False  # True = using Chrome profile
+
         atexit.register(self._safe_close)
         print("[BROWSER] BrowserAutomation initialised. Browser launches on first action.")
 
     # ── Session management ────────────────────────────────────────────────────
 
     def _ensure_session(self) -> None:
-        """Launch browser + context + initial tab if not already running."""
-        if self._browser is not None and self._browser.is_connected():
-            # Session is live — make sure the active page is still valid
-            if self._page is None or self._page.is_closed():
-                self._page = self._context.new_page()  # type: ignore[union-attr]
-                print("[BROWSER] Active tab was closed — opened a new one.")
-            return
+        """
+        Launch the browser (persistent Chrome or fallback Chromium) and open
+        an initial tab if not already running.
+        """
+        # If we already have a live context, just make sure the active page is valid
+        if self._context is not None:
+            try:
+                pages = self._context.pages
+                if self._page is None or self._page.is_closed():
+                    self._page = self._context.new_page()
+                    print("[BROWSER] Active tab was closed — opened a new one.")
+                return
+            except Exception:
+                # Context died unexpectedly — fall through to re-launch
+                self._safe_close()
 
-        print("[BROWSER] Launching Chromium…")
-        self._pw      = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(
-            headless=self._headless,
-            slow_mo=self._slow_mo,
-            args=["--start-maximized"],
-        )
-        self._context = self._browser.new_context(
-            viewport=None,
-            no_viewport=True,
-        )
-        self._context.set_default_timeout(self._timeout)
-        self._page = self._context.new_page()
-        print("[BROWSER] Browser ready.")
+        chrome_exe = _find_chrome()
+
+        if chrome_exe:
+            self._launch_persistent(chrome_exe)
+        else:
+            print("[BROWSER][WARN] Chrome not found — falling back to temporary Chromium.")
+            self._launch_temporary()
+
+    def _launch_persistent(self, chrome_exe: str) -> None:
+        """
+        Launch Chrome with a dedicated persistent user data directory so that
+        cookies, logins and extensions persist across ORBIT sessions.
+        """
+        profile = _profile_path(self._project_root)
+        print(f"[BROWSER] Using persistent Chrome profile")
+        print(f"[BROWSER] Profile path: {profile}")
+        print(f"[BROWSER] Chrome binary: {chrome_exe}")
+
+        try:
+            self._pw = sync_playwright().start()
+            self._context = self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile),
+                executable_path=chrome_exe,
+                headless=self._headless,
+                slow_mo=self._slow_mo,
+                args=[
+                    "--start-maximized",
+                    "--no-default-browser-check",
+                    "--no-first-run",
+                    "--disable-default-apps",
+                ],
+                no_viewport=True,
+                ignore_https_errors=False,
+            )
+            self._context.set_default_timeout(self._timeout)
+            self._persistent = True
+
+            # Reuse existing tab if the profile remembered one, else open fresh
+            pages = self._context.pages
+            if pages:
+                self._page = pages[-1]
+                print(f"[BROWSER] Reusing existing tab: {self._page.url}")
+            else:
+                self._page = self._context.new_page()
+
+            print("[BROWSER] Persistent Chrome session ready.")
+
+        except Exception as exc:
+            print(f"[BROWSER][WARN] Persistent context failed ({exc}) — falling back to Chromium.")
+            self._safe_close()
+            self._launch_temporary()
+
+    def _launch_temporary(self) -> None:
+        """
+        Launch a plain headless/headed Chromium with a temporary profile.
+        This is the fallback path when Chrome is unavailable or persistence fails.
+        """
+        print("[BROWSER] Launching temporary Chromium session (no persistent profile)…")
+        try:
+            if self._pw is None:
+                self._pw = sync_playwright().start()
+            browser = self._pw.chromium.launch(
+                headless=self._headless,
+                slow_mo=self._slow_mo,
+                args=["--start-maximized"],
+            )
+            # Store context the same way so the rest of the class is identical
+            self._context = browser.new_context(viewport=None, no_viewport=True)
+            self._context.set_default_timeout(self._timeout)
+            self._page = self._context.new_page()
+            self._persistent = False
+            print("[BROWSER] Temporary Chromium session ready.")
+        except Exception as exc:
+            raise RuntimeError(f"[BROWSER] Could not launch any browser: {exc}") from exc
 
     def _active_page(self) -> Page:
         """Return the active Playwright Page, ensuring the session is alive."""
@@ -186,17 +303,20 @@ class BrowserAutomation:
     def _safe_close(self) -> None:
         """Silent cleanup — called by atexit and __del__."""
         try:
-            if self._browser is not None and self._browser.is_connected():
-                self._browser.close()
+            if self._context is not None:
+                self._context.close()
+        except Exception:
+            pass
+        try:
             if self._pw is not None:
                 self._pw.stop()
         except Exception:
             pass
         finally:
-            self._browser = None
-            self._context = None
-            self._page    = None
-            self._pw      = None
+            self._context   = None
+            self._page      = None
+            self._pw        = None
+            self._persistent = False
 
     # ── Navigation primitive ──────────────────────────────────────────────────
 
@@ -324,7 +444,7 @@ class BrowserAutomation:
     def close_tab(self) -> Result:
         """
         Close the currently active tab.
-        If it is the last tab the browser context remains open.
+        If it is the last tab the browser context remains open with a blank tab.
         """
         try:
             self._ensure_session()
@@ -346,7 +466,7 @@ class BrowserAutomation:
                 print(f"[BROWSER] Switched to tab: {self._page.url}")
                 return _ok(f"Tab closed. Active tab: {self._page.url}")
             else:
-                # Keep session alive with a blank tab
+                # Keep session alive — open a blank tab to preserve context
                 self._page = self._context.new_page()
                 print("[BROWSER] All tabs closed — opened blank tab to keep session.")
                 return _ok("Last tab closed. Browser session still active.")
@@ -360,25 +480,27 @@ class BrowserAutomation:
         The next action will re-launch the browser automatically.
         """
         try:
-            if self._browser is None or not self._browser.is_connected():
+            if self._context is None:
                 return _ok("Browser was not running.")
+            mode = "persistent Chrome" if self._persistent else "temporary Chromium"
             self._safe_close()
-            print("[BROWSER] Browser closed.")
+            print(f"[BROWSER] {mode} session closed.")
             return _ok("Browser closed successfully.")
         except Exception as exc:
             return _err(f"Error during browser shutdown: {exc}")
 
     def status(self) -> Result:
         """Return the current browser session state."""
-        if self._browser is None or not self._browser.is_connected():
+        if self._context is None:
             return _ok(
                 "Browser is not running.",
                 running=False,
+                persistent=False,
                 tabs=0,
                 active_url=None,
             )
 
-        pages    = self._context.pages if self._context else []
+        pages    = self._context.pages
         tab_urls = [p.url for p in pages]
         active   = (
             self._page.url
@@ -386,9 +508,11 @@ class BrowserAutomation:
             else None
         )
 
+        mode = "persistent Chrome" if self._persistent else "temporary Chromium"
         return _ok(
-            f"Browser running. {len(pages)} tab(s) open.",
+            f"Browser running ({mode}). {len(pages)} tab(s) open.",
             running=True,
+            persistent=self._persistent,
             tabs=len(pages),
             active_url=active,
             all_tabs=tab_urls,
@@ -400,9 +524,10 @@ class BrowserAutomation:
         self._safe_close()
 
     def __repr__(self) -> str:
-        running = self._browser is not None and self._browser.is_connected()
+        running = self._context is not None
         tabs    = len(self._context.pages) if running and self._context else 0
-        return f"<BrowserAutomation running={running} tabs={tabs}>"
+        mode    = "persistent" if self._persistent else "temporary"
+        return f"<BrowserAutomation running={running} mode={mode} tabs={tabs}>"
 
 
 # ── Interactive CLI ───────────────────────────────────────────────────────────
@@ -493,6 +618,16 @@ def _run_cli() -> None:
 
         elif cmd == "status":
             result = bot.status()
+            # Pretty-print extra fields
+            s_status = result.get("status", "error")
+            icon     = "[+]" if s_status == "success" else "[x]"
+            print(f"  {icon} {result.get('message', '')}")
+            print(f"      Running    : {result.get('running')}")
+            print(f"      Mode       : {'persistent Chrome' if result.get('persistent') else 'temporary Chromium'}")
+            print(f"      Open tabs  : {result.get('tabs')}")
+            print(f"      Active URL : {result.get('active_url')}")
+            print()
+            continue
 
         elif cmd in ("close", "closebrowser"):
             result = bot.close_browser()
@@ -506,11 +641,6 @@ def _run_cli() -> None:
         message  = result.get("message", "")
         icon     = "[+]" if s_status == "success" else "[x]"
         print(f"  {icon} {message}")
-
-        if cmd == "status" and s_status == "success":
-            print(f"      Running   : {result.get('running')}")
-            print(f"      Open tabs : {result.get('tabs')}")
-            print(f"      Active URL: {result.get('active_url')}")
         print()
 
 

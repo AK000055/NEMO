@@ -47,6 +47,8 @@ from core.nlp_workflow_parser  import NLPWorkflowParser
 from core.context_engine       import ContextEngine
 from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
 from core.agent_planner        import AgentPlanner, PlanResult
+from core.llm_engine           import LLMEngine
+from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 
 # ── Type alias ────────────────────────────────────────────────────────────────
@@ -99,7 +101,7 @@ class ORBITRuntime:
     session alive between calls so chained commands share one browser window.
     """
 
-    VERSION = "1.4.0"
+    VERSION = "1.5.0"
 
     def __init__(self, debug: bool = False) -> None:
         self.debug    = debug
@@ -107,9 +109,15 @@ class ORBITRuntime:
         self.engine   = TaskAutomationEngine(verbose=debug)
         self.context  = ContextEngine(debug=debug)
         self.registry = ORBIT_REGISTRY
-        self.planner  = AgentPlanner(registry=ORBIT_REGISTRY, verbose=debug)
+        self.planner   = AgentPlanner(registry=ORBIT_REGISTRY, verbose=debug)
+        self.llm       = LLMEngine(verbose=debug)
+        self.discovery = DISCOVERY   # ApplicationDiscovery singleton
         self._history: List[Dict[str, Any]] = []
         self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
+
+        if debug:
+            status = "ready" if self.llm.is_available() else "unavailable (no key / not installed)"
+            print(dim(f"  [LLM] {status}"))
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -137,10 +145,14 @@ class ORBITRuntime:
         if resolved != command and self.debug:
             print(dim(f"  [CONTEXT] '{command}' → '{resolved}'"))
 
+        # ── Step 1b: LLM refinement (optional — skipped if unavailable) ───
+        refined = self.llm.refine_goal(resolved)
+        goal    = refined if refined else resolved
+
         # ── Step 2: Plan (AgentPlanner first, NLP parser fallback) ───────────
         t0 = time.perf_counter()
 
-        plan_result = self.planner.plan(resolved, self.context.snapshot())
+        plan_result = self.planner.plan(goal, self.context.snapshot())
         self._last_plan = plan_result
 
         if plan_result is not None and plan_result.confidence != "LOW":
@@ -153,7 +165,7 @@ class ORBITRuntime:
                     f"tools={plan_result.tools_used}"
                 ))
         else:
-            workflow     = self.parser.parse(resolved)
+            workflow     = self.parser.parse(goal)
             used_planner = False
             if self.debug and plan_result is not None:
                 print(dim("  [PLANNER] LOW confidence — falling back to NLP parser"))
@@ -162,7 +174,7 @@ class ORBITRuntime:
 
         if self.debug:
             src = "AgentPlanner" if used_planner else "NLPParser"
-            self._log_parse(resolved, workflow, parse_ms, source=src)
+            self._log_parse(goal, workflow, parse_ms, source=src)
 
         # ── Step 3: Update context from parsed workflow ───────────────────
         self.context.update_from_workflow(workflow)
@@ -543,6 +555,56 @@ def _print_tool_search(registry: "ToolRegistry", query: str) -> None:
     print()
 
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# App discovery print helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _print_apps(discovery: "ApplicationDiscovery", type_filter: Optional[str] = None) -> None:  # type: ignore[name-defined]
+    """Pretty-print the application registry."""
+    items = discovery.list_apps(type_filter=type_filter, limit=200)
+    stats = discovery.stats()
+
+    flt_label = f" (filter: {type_filter})" if type_filter else ""
+    print()
+    print(bold(cyan(f"  ORBIT App Registry{flt_label}")))
+    print(dim("  " + "-" * 60))
+    print(dim(f"  {stats['total']} total  |  "
+              + "  ".join(f"{t}: {n}" for t, n in sorted(stats["by_type"].items()))))
+    print()
+
+    _TYPE_ICON = {"exe": "⚙", "uwp": "📦", "lnk": "🔗"}
+    for key, entry in items:
+        icon    = _TYPE_ICON.get(entry.get("type", ""), "▸")
+        display = entry.get("display", key)
+        detail  = entry.get("path") or entry.get("appid") or ""
+        print(f"  {icon}  {cyan(display):<32} {dim(detail[:52])}")
+    print()
+
+
+def _print_app_search(discovery: "ApplicationDiscovery", query: str) -> None:  # type: ignore[name-defined]
+    """Pretty-print a fuzzy app search result."""
+    if not query:
+        print(yellow("\n  Usage: find app <name>\n"))
+        return
+
+    entry = discovery.search_app(query)
+    print()
+    if entry is None:
+        print(yellow(f"  No app found matching {query!r}."))
+        print(dim("  Tip: run 'refresh apps' to rescan your installed apps."))
+    else:
+        _TYPE_ICON = {"exe": "⚙", "uwp": "📦", "lnk": "🔗"}
+        icon    = _TYPE_ICON.get(entry.get("type", ""), "▸")
+        display = entry.get("display", entry.get("key", query))
+        print(bold(f"  {icon}  {display}"))
+        print(dim("  " + "-" * 44))
+        for k, v in entry.items():
+            if k not in ("display",):
+                print(f"  {cyan(k+':'):<14} {v}")
+    print()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Built-in demo workflow
 # ══════════════════════════════════════════════════════════════════════════════
@@ -552,6 +614,7 @@ _DEMO_COMMANDS = [
     "open notepad and calculator",
     "create folder orbit_test",
 ]
+
 
 _HELP_TEXT = """
   ORBIT Commands
@@ -570,6 +633,14 @@ _HELP_TEXT = """
   demo                    Run built-in demo commands
   quit / exit / q         Shutdown ORBIT
 
+  App Discovery
+  --------------------------------------------------
+  list apps               Show all discovered applications
+  list apps exe           Show only EXE apps
+  list apps uwp           Show only UWP/Store apps
+  refresh apps            Force rescan and update registry
+  find app <name>         Fuzzy-search for an app by name
+
   Contextual reference words (resolved automatically)
   --------------------------------------------------
   there / that site       -> last opened website
@@ -585,6 +656,8 @@ _HELP_TEXT = """
   search python tutorial and open it
   search DBMS tutorial there
   open notepad and calculator
+  open apple music
+  open spotify
   create folder projects then list directory
   move report.pdf to D:/backup
   shutdown
@@ -653,6 +726,27 @@ def _run_interactive(debug: bool = False) -> None:
         if lower.startswith("plan "):
             goal = raw[5:].strip()
             _print_plan_debug(runtime.planner, runtime.context, goal)
+            continue
+
+        if lower == "list apps" or lower.startswith("list apps "):
+            parts   = lower.split(maxsplit=2)
+            tf      = parts[2] if len(parts) > 2 else None
+            _print_apps(runtime.discovery, type_filter=tf)
+            continue
+
+        if lower == "refresh apps":
+            print()
+            runtime.discovery.refresh_registry()
+            s = runtime.discovery.stats()
+            print(cyan(f"  [APPS] Registry refreshed — {s['total']} apps total"))
+            for t, n in sorted(s['by_type'].items()):
+                print(dim(f"    {t:<6} {n} apps"))
+            print()
+            continue
+
+        if lower.startswith("find app "):
+            query = raw[9:].strip()
+            _print_app_search(runtime.discovery, query)
             continue
 
         if lower == "debug":
