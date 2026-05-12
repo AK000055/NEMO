@@ -42,12 +42,20 @@ _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+# ── Load .env (OPENAI_API_KEY etc.) before ORBIT imports ─────────────────────
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=_ROOT / ".env", override=False)
+except ImportError:
+    pass  # python-dotenv not installed — env vars must be set manually
+
 # ── ORBIT core imports ────────────────────────────────────────────────────────
 from core.nlp_workflow_parser  import NLPWorkflowParser
 from core.context_engine       import ContextEngine
 from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
 from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
+from core.memory_engine        import MemoryEngine
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 
@@ -101,7 +109,7 @@ class ORBITRuntime:
     session alive between calls so chained commands share one browser window.
     """
 
-    VERSION = "1.5.0"
+    VERSION = "1.6.0"
 
     def __init__(self, debug: bool = False) -> None:
         self.debug    = debug
@@ -109,7 +117,12 @@ class ORBITRuntime:
         self.engine   = TaskAutomationEngine(verbose=debug)
         self.context  = ContextEngine(debug=debug)
         self.registry = ORBIT_REGISTRY
-        self.planner   = AgentPlanner(registry=ORBIT_REGISTRY, verbose=debug)
+        self.memory   = MemoryEngine(verbose=debug)
+        self.planner  = AgentPlanner(
+            registry=ORBIT_REGISTRY,
+            verbose=debug,
+            memory=self.memory,
+        )
         self.llm       = LLMEngine(verbose=debug)
         self.discovery = DISCOVERY   # ApplicationDiscovery singleton
         self._history: List[Dict[str, Any]] = []
@@ -118,6 +131,7 @@ class ORBITRuntime:
         if debug:
             status = "ready" if self.llm.is_available() else "unavailable (no key / not installed)"
             print(dim(f"  [LLM] {status}"))
+            print(dim(f"  [MEMORY] {self.memory}"))
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -140,41 +154,74 @@ class ORBITRuntime:
                 "workflow": [],
             }
 
+        # ── Step 0: Try long-term memory NLP extraction ──────────────────────
+        memory_result = self.memory.extract_and_store(command)
+        if memory_result is not None:
+            success, msg = memory_result
+            return {
+                "status":  "success" if success else "error",
+                "message": msg,
+                "command": command,
+                "workflow": [],
+                "parse_ms": 0,
+                "steps_passed": 0, "steps_failed": 0, "steps_skipped": 0,
+            }
+
         # ── Step 1: Resolve contextual references ─────────────────────────
         resolved = self.context.resolve_references(command)
         if resolved != command and self.debug:
             print(dim(f"  [CONTEXT] '{command}' → '{resolved}'"))
 
-        # ── Step 1b: LLM refinement (optional — skipped if unavailable) ───
-        refined = self.llm.refine_goal(resolved)
-        goal    = refined if refined else resolved
-
-        # ── Step 2: Plan (AgentPlanner first, NLP parser fallback) ───────────
         t0 = time.perf_counter()
+        used_planner = False
+        llm_planned  = False
 
-        plan_result = self.planner.plan(goal, self.context.snapshot())
-        self._last_plan = plan_result
-
-        if plan_result is not None and plan_result.confidence != "LOW":
-            workflow     = plan_result.workflow
-            used_planner = True
+        # ── Step 1b: LLM workflow planning (PRIMARY — full structured plan) ──
+        llm_workflow = self.llm.plan_workflow(resolved, self.registry)
+        if llm_workflow is not None:
+            workflow    = llm_workflow
+            goal        = resolved
+            llm_planned = True
             if self.debug:
-                print(dim(
-                    f"  [PLANNER] confidence={plan_result.confidence} "
-                    f"score={plan_result.score:.2f} "
-                    f"tools={plan_result.tools_used}"
-                ))
+                tools = [s.get("action") for s in workflow]
+                print(dim(f"  [LLM] Workflow: {len(workflow)} step(s) → {tools}"))
         else:
-            workflow     = self.parser.parse(goal)
-            used_planner = False
-            if self.debug and plan_result is not None:
-                print(dim("  [PLANNER] LOW confidence — falling back to NLP parser"))
+            # ── Step 1c: LLM goal refinement (secondary — text → text) ────────
+            refined = self.llm.refine_goal(resolved)
+            goal    = refined if refined else resolved
+            if refined and self.debug:
+                print(dim(f"  [LLM] Refined: '{refined}'"))
+
+            # ── Step 2: AgentPlanner (rule-based, registry-aware) ─────────────
+            plan_result = self.planner.plan(goal, self.context.snapshot())
+            self._last_plan = plan_result
+
+            if plan_result is not None and plan_result.confidence != "LOW":
+                workflow     = plan_result.workflow
+                used_planner = True
+                if self.debug:
+                    print(dim(
+                        f"  [PLANNER] confidence={plan_result.confidence} "
+                        f"score={plan_result.score:.2f} "
+                        f"tools={plan_result.tools_used}"
+                    ))
+            else:
+                # ── Step 3: NLP parser (last-resort fallback) ─────────────────
+                workflow = self.parser.parse(goal)
+                if self.debug and plan_result is not None:
+                    print(dim("  [PLANNER] LOW confidence — falling back to NLP parser"))
 
         parse_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         if self.debug:
-            src = "AgentPlanner" if used_planner else "NLPParser"
-            self._log_parse(goal, workflow, parse_ms, source=src)
+            if llm_planned:
+                src = "LLM"
+            elif used_planner:
+                src = "AgentPlanner"
+            else:
+                src = "NLPParser"
+            self._log_parse(goal if not llm_planned else resolved, workflow, parse_ms, source=src)
+
 
         # ── Step 3: Update context from parsed workflow ───────────────────
         self.context.update_from_workflow(workflow)
@@ -219,6 +266,27 @@ class ORBITRuntime:
             "steps":    len(executable),
             "elapsed":  result.get("elapsed_s", 0),
         })
+
+        # ── Step 8: Record behavioral events in long-term memory ──────────
+        if result["status"] in ("success", "partial"):
+            for step in executable:
+                action = step.get("action", "")
+                params = step.get("params", {})
+                if action == "open_application":
+                    self.memory.record_behavior({
+                        "type": "app_launch",
+                        "name": params.get("app_name", ""),
+                    })
+                elif action in ("open_website", "navigate"):
+                    self.memory.record_behavior({
+                        "type": "site_visit",
+                        "url":  params.get("url", ""),
+                    })
+                elif action in ("google_search", "youtube_search"):
+                    self.memory.record_behavior({
+                        "type":  "search",
+                        "query": params.get("query", ""),
+                    })
 
         return result
 
@@ -606,6 +674,70 @@ def _print_app_search(discovery: "ApplicationDiscovery", query: str) -> None:  #
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Memory print helper
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _print_memories(memory: "MemoryEngine") -> None:
+    """Pretty-print all long-term memories grouped by category."""
+    data = memory.list_memories()
+
+    print()
+    print(bold(cyan("  ORBIT Long-Term Memory")))
+    print(dim("  " + "─" * 56))
+
+    _CAT_ICONS = {
+        "preferences": "⚙ ",
+        "locations":   "📁",
+        "aliases":     "🔗",
+        "custom":      "📝",
+    }
+
+    any_stored = False
+    for cat in ("preferences", "locations", "aliases", "custom"):
+        items = data.get(cat, {})
+        if not items:
+            continue
+        any_stored = True
+        icon = _CAT_ICONS.get(cat, "▸ ")
+        print(bold(f"\n  {icon}  {cat.upper()}"))
+        print(dim("  " + "─" * 44))
+        for k, v in items.items():
+            print(f"    {cyan(k):<28} {v}")
+
+    # Behavioral stats
+    behavior = data.get("behavior", {})
+    top_apps  = memory.top_apps(5)
+    top_sites = memory.top_sites(5)
+    searches  = memory.recent_searches(5)
+
+    if top_apps or top_sites or searches:
+        any_stored = True
+        print(bold(f"\n  📊  BEHAVIOR"))
+        print(dim("  " + "─" * 44))
+        if top_apps:
+            print(dim("  Most launched apps:"))
+            for name, cnt in top_apps:
+                print(f"    {cyan(name):<28} {cnt}x")
+        if top_sites:
+            print(dim("  Most visited sites:"))
+            for domain, cnt in top_sites:
+                print(f"    {cyan(domain):<28} {cnt}x")
+        if searches:
+            print(dim("  Recent searches:"))
+            for q in searches:
+                print(f"    {dim('•')} {q}")
+
+    if not any_stored:
+        print(dim("\n  No memories stored yet."))
+        print(dim("  Try: 'my editor is vscode'  or  'remember that my coding folder is D:/Projects'\n"))
+    else:
+        print()
+        print(dim("  Use 'forget <key>' to remove a memory."))
+
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Built-in demo workflow
 # ══════════════════════════════════════════════════════════════════════════════
 _DEMO_COMMANDS = [
@@ -633,6 +765,23 @@ _HELP_TEXT = """
   demo                    Run built-in demo commands
   quit / exit / q         Shutdown ORBIT
 
+  Long-Term Memory
+  --------------------------------------------------
+  memories                Show all stored long-term memories
+  remember <text>         Teach ORBIT something (NLP extracted)
+  forget <key>            Delete a stored memory by key
+
+  Memory examples (natural language)
+  --------------------------------------------------
+  remember that my coding folder is D:/Projects
+  my editor is vscode
+  remember vscode is my editor
+  use chrome for browsing
+  set favorite_browser to firefox
+  my music app is spotify
+  forget favorite_browser
+  memories
+
   App Discovery
   --------------------------------------------------
   list apps               Show all discovered applications
@@ -647,6 +796,7 @@ _HELP_TEXT = """
   last app / that app     -> last opened application
   my profile / my account -> profile page of active site
   it                      -> last website or last app
+  my coding folder        -> resolved from long-term memory
 
   Example commands
   --------------------------------------------------
@@ -656,8 +806,8 @@ _HELP_TEXT = """
   search python tutorial and open it
   search DBMS tutorial there
   open notepad and calculator
-  open apple music
-  open spotify
+  open my coding folder
+  open browser
   create folder projects then list directory
   move report.pdf to D:/backup
   shutdown
@@ -766,6 +916,32 @@ def _run_interactive(debug: bool = False) -> None:
                 result   = runtime.run(cmd)
                 _print_result(result)
                 time.sleep(0.5)
+            continue
+
+        # ── Memory commands ────────────────────────────────────────────────
+        if lower == "memories":
+            _print_memories(runtime.memory)
+            continue
+
+        if lower.startswith("remember "):
+            # Pass the FULL raw text including "remember" so that NLP patterns
+            # like "remember vscode is my editor" match correctly.
+            result = runtime.memory.extract_and_store(raw)
+            if result is None:
+                print(yellow(f"\n  Could not parse memory pattern — try:\n"
+                             f"  'remember that my X is Y'  or  'my X is Y'\n"
+                             f"  'remember vscode is my editor'\n"))
+            else:
+                _, msg = result
+                print(f"\n  {green('✔') if 'Stored' in msg else red('✘')}  {msg}\n")
+            continue
+
+
+        if lower.startswith("forget "):
+            key = raw[7:].strip()
+            found, msg = runtime.memory.forget(key)
+            icon = green("✔") if found else yellow("~")
+            print(f"\n  {icon}  {msg}\n")
             continue
 
         # ── Natural language command ───────────────────────────────────────

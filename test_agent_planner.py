@@ -355,8 +355,8 @@ spec.loader.exec_module(mod)
 _check("G01: main.py imports OK",
        hasattr(mod, "ORBITRuntime"),
        "ORBITRuntime not found")
-_check("G02: ORBITRuntime.VERSION == '1.5.0'",
-       getattr(mod.ORBITRuntime, "VERSION", None) == "1.5.0",
+_check("G02: ORBITRuntime.VERSION == '1.6.0'",
+       getattr(mod.ORBITRuntime, "VERSION", None) == "1.6.0",
        f"got {getattr(mod.ORBITRuntime, 'VERSION', '?')}")
 
 rt = mod.ORBITRuntime(debug=False)

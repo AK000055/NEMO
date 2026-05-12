@@ -158,6 +158,7 @@ class TaskAutomationEngine:
     def _call_system(self, action: str, params: dict) -> Any:
         """Route to system_control module functions."""
         import modules.system_control as sc
+
         fn = getattr(sc, action, None)
         if fn is None:
             raise AttributeError(
@@ -165,7 +166,29 @@ class TaskAutomationEngine:
                 f"Available: open_application, shutdown, restart, sleep, "
                 f"cancel_shutdown, get_running_processes"
             )
+
+        # ── CRITICAL-risk confirmation gate ───────────────────────────────
+        # shutdown and restart are CRITICAL — require explicit user confirmation
+        # unless ORBIT_SKIP_CONFIRM env var is set (used in tests / CI).
+        _CRITICAL_ACTIONS = {"shutdown", "restart"}
+        if action in _CRITICAL_ACTIONS:
+            import os
+            if not os.environ.get("ORBIT_SKIP_CONFIRM"):
+                try:
+                    answer = input(
+                        f"\n  [ORBIT] ⚠  This will {action} your computer. "
+                        f"Confirm? [y/N] "
+                    ).strip().lower()
+                except (EOFError, OSError):
+                    answer = ""
+                if answer not in ("y", "yes"):
+                    return {
+                        "status": "cancelled",
+                        "message": f"{action.capitalize()} cancelled by user.",
+                    }
+
         return fn(**params)
+
 
     # ── Core execution ────────────────────────────────────────────────────────
 

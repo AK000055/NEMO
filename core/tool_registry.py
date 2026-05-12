@@ -314,13 +314,21 @@ class ToolRegistry:
             if spec.required and spec.name not in params:
                 errors.append(f"Missing required parameter: {spec.name!r}")
                 continue
-            if spec.name in params and params[spec.name] is not None:
-                expected = _TYPE_MAP.get(spec.type)
-                if expected and not isinstance(params[spec.name], expected):
-                    errors.append(
-                        f"Parameter {spec.name!r}: expected {spec.type}, "
-                        f"got {type(params[spec.name]).__name__}"
-                    )
+            if spec.name in params:
+                val = params[spec.name]
+                if val is None:
+                    if spec.required:
+                        # None is never a valid value for a required parameter
+                        errors.append(
+                            f"Parameter {spec.name!r}: expected {spec.type}, got None"
+                        )
+                else:
+                    expected = _TYPE_MAP.get(spec.type)
+                    if expected and not isinstance(val, expected):
+                        errors.append(
+                            f"Parameter {spec.name!r}: expected {spec.type}, "
+                            f"got {type(val).__name__}"
+                        )
 
         return len(errors) == 0, errors
 

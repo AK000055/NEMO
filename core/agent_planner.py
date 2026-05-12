@@ -38,10 +38,14 @@ Integration (main.py)
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from core.memory_engine import MemoryEngine
 
 # ── Type aliases ──────────────────────────────────────────────────────────────
 Step     = Dict[str, Any]
@@ -110,12 +114,28 @@ _SITE_MAP: List[Tuple[str, str]] = [
 ]
 
 _APP_ALIASES: Dict[str, str] = {
+    # Multi-word aliases (must come before single-word entries for longest-match)
     "visual studio code": "code",
     "github desktop":     "github",
     "command prompt":     "cmd",
     "file explorer":      "explorer",
     "task manager":       "taskmgr",
     "google chrome":      "chrome",
+    "microsoft edge":     "msedge",
+    "windows terminal":   "wt",
+    "windows media player": "wmplayer",
+    "vlc media player":   "vlc",
+    "apple music":        "Apple Music",
+    "groove music":       "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+    "amazon music":       "Amazon Music",
+    "youtube music":      "YouTube Music",
+    "microsoft teams":    "teams",
+    "github copilot":     "github",
+    "epic games":         "epicgames",
+    "davinci resolve":    "resolve",
+    "after effects":      "afterfx",
+    "intellij idea":      "idea",
+    # Single-word aliases
     "vs code":            "code",
     "calculator":         "calc",
     "powershell":         "powershell",
@@ -140,6 +160,19 @@ _APP_ALIASES: Dict[str, str] = {
     "calc":               "calc",
     "cmd":                "cmd",
     "git":                "git",
+    "steam":              "steam",
+    "itunes":             "itunes",
+    "outlook":            "outlook",
+    "skype":              "skype",
+    "gimp":               "gimp",
+    "blender":            "blender",
+    "postman":            "postman",
+    "figma":              "figma",
+    "obsidian":           "obsidian",
+    "notion":             "notion",
+    "docker":             "docker",
+    "winrar":             "winrar",
+    "photoshop":          "photoshop",
 }
 
 _TAB_OPEN_PHRASES = (
@@ -186,6 +219,44 @@ _SPLIT_RE = re.compile(
 )
 
 
+# ── Filesystem path detector ──────────────────────────────────────────────────
+_FS_PATH_RE = re.compile(
+    r"(?:"
+    r"[a-zA-Z]:[/\\]"   # Windows drive   D:/ or D:\
+    r"|^[/\\]{2}"        # UNC path        //server or \\\\server
+    r"|^~[/\\]"          # Tilde home      ~/projects
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_fs_path(text: str) -> bool:
+    """
+    Return True if *text* looks like a filesystem path rather than a URL or
+    app name. Checks:
+      1. Windows drive letter  (D:/ or D:\\)
+      2. UNC path              (//server or \\\\server)
+      3. Tilde home path       (~/...)
+      4. os.path.exists()      (catches relative paths that happen to exist)
+    """
+    if not text:
+        return False
+    text = text.strip()
+
+    # Must not look like a URL
+    if re.match(r"https?://", text, re.IGNORECASE):
+        return False
+
+    if _FS_PATH_RE.search(text):
+        return True
+
+    # Last resort: does the path actually exist on disk?
+    try:
+        return os.path.exists(text)
+    except (ValueError, OSError):
+        return False
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # AgentPlanner
 # ══════════════════════════════════════════════════════════════════════════════
@@ -210,9 +281,15 @@ class AgentPlanner:
     _HIGH_THRESHOLD   = 0.75
     _MEDIUM_THRESHOLD = 0.40
 
-    def __init__(self, registry: Any, verbose: bool = False) -> None:
+    def __init__(
+        self,
+        registry: Any,
+        verbose: bool = False,
+        memory: Optional["MemoryEngine"] = None,
+    ) -> None:
         self.registry = registry
         self.verbose  = verbose
+        self.memory   = memory   # optional MemoryEngine for preference injection
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -236,13 +313,31 @@ class AgentPlanner:
         scores:    List[float] = []
         tools_used: List[str] = []
 
+        # ── Inject long-term preferences into context snapshot ─────────────
+        if self.memory is not None:
+            self.memory.inject_into_context(context)
+            reasoning.append("[MEMORY] Preferences injected into context.")
+
         sub_goals = self._decompose(norm)
         reasoning.append(
             f"Decomposed into {len(sub_goals)} sub-goal(s): {sub_goals}"
         )
 
         for sg in sub_goals:
-            step, score, tool_name, notes = self._plan_sub_goal(sg, context)
+            # ── Resolve aliases from long-term memory ─────────────────────────
+            memory_type: Optional[str] = None
+            if self.memory is not None:
+                resolved_sg, memory_type = self.memory.resolve_alias(sg)
+                if resolved_sg != sg:
+                    reasoning.append(
+                        f"  [MEMORY] Resolved alias: {sg!r} → {resolved_sg!r}  "
+                        f"(type: {memory_type})"
+                    )
+                    sg = resolved_sg
+
+            step, score, tool_name, notes = self._plan_sub_goal(
+                sg, context, memory_type=memory_type
+            )
             reasoning.extend(notes)
             if step is not None:
                 steps.append(step)
@@ -314,9 +409,16 @@ class AgentPlanner:
     # ── Sub-goal router ───────────────────────────────────────────────────────
 
     def _plan_sub_goal(
-        self, sg: str, context: Dict[str, Any]
+        self, sg: str, context: Dict[str, Any],
+        memory_type: Optional[str] = None,
     ) -> Tuple[Optional[Step], float, str, List[str]]:
         notes: List[str] = []
+
+        # ── Semantic memory short-circuit (HIGHEST priority) ─────────────────
+        # When memory resolution supplies a semantic type, we skip the full
+        # intent-classification tree and route directly to the correct tool.
+        if memory_type is not None and memory_type != "string":
+            return self._plan_via_memory_type(sg, memory_type, notes)
 
         # Tab close (checked before tab open because "close" is unambiguous)
         if any(sg == p or sg.startswith(p) for p in _TAB_CLOSE_PHRASES):
@@ -345,6 +447,102 @@ class AgentPlanner:
 
         # UNKNOWN — last-resort registry lookup
         return self._plan_via_registry(sg, notes)
+
+    # ── Semantic memory short-circuit router ───────────────────────────────
+
+    def _plan_via_memory_type(
+        self, sg: str, memory_type: str, notes: List[str]
+    ) -> Tuple[Optional[Step], float, str, List[str]]:
+        """
+        Route a sub-goal whose target was resolved from long-term memory,
+        bypassing the normal intent-classification tree.
+
+        The ``sg`` string at this point already has the alias substituted, e.g.
+        "open apple music" (not "open my music app").
+        """
+        # Strip the open-verb prefix so we get the raw target value
+        target = _OPEN_VERB_RE.sub("", sg).strip()
+        if not target:
+            target = sg   # keep original if stripping removed everything
+
+        notes.append(
+            f"  [MEMORY] Resolved {target!r} / Type: {memory_type}"
+        )
+
+        # ── application / editor / browser → open_application ───────────────
+        if memory_type in ("application", "editor"):
+            # Try _APP_ALIASES for a canonical executable name first
+            app_cmd = self._resolve_app_name(target)
+            notes.append(
+                f"  [PLANNER] Routing to open_application({app_cmd!r}) "
+                f"[memory type={memory_type}]"
+            )
+            step = self._make_step(
+                "system", "open_application",
+                {"app_name": app_cmd},
+                f"Open {target.title()} (from memory)",
+            )
+            return step, 0.97, "open_application", notes
+
+        if memory_type == "browser":
+            app_cmd = self._resolve_app_name(target)
+            notes.append(
+                f"  [PLANNER] Routing to open_application({app_cmd!r}) "
+                f"[memory type=browser]"
+            )
+            step = self._make_step(
+                "system", "open_application",
+                {"app_name": app_cmd},
+                f"Open {target.title()} browser (from memory)",
+            )
+            return step, 0.97, "open_application", notes
+
+        # ── filesystem_path / folder → open_folder ─────────────────────────
+        if memory_type in ("filesystem_path", "folder"):
+            notes.append(
+                f"  [PLANNER] Routing to open_folder({target!r}) "
+                f"[memory type={memory_type}]"
+            )
+            step = self._make_step(
+                "system", "open_folder",
+                {"path": target},
+                f"Open folder: {target} (from memory)",
+            )
+            return step, 0.97, "open_folder", notes
+
+        # ── website / search_engine → open_website ────────────────────────
+        if memory_type in ("website", "search_engine"):
+            url = target if re.match(r"https?://", target) else f"https://{target}"
+            notes.append(
+                f"  [PLANNER] Routing to open_website({url!r}) "
+                f"[memory type={memory_type}]"
+            )
+            step = self._make_step(
+                "browser", "open_website",
+                {"url": url},
+                f"Open {target} (from memory)",
+            )
+            return step, 0.97, "open_website", notes
+
+        # ── Unknown semantic type → fall through to normal planning ─────────
+        notes.append(
+            f"  [MEMORY] Unknown type {memory_type!r} — delegating to normal planner"
+        )
+        return self._plan_sub_goal(sg, {}, memory_type=None)
+
+    def _resolve_app_name(self, target: str) -> str:
+        """
+        Resolve an app name to its canonical launch command.
+
+        Tries _APP_ALIASES (longest match first) then falls back to the
+        raw target string (works for many apps that are on PATH or in the
+        Windows App registry).
+        """
+        t_lower = target.strip().lower()
+        for alias in sorted(_APP_ALIASES, key=len, reverse=True):
+            if alias in t_lower:
+                return _APP_ALIASES[alias]
+        return target   # pass raw name — system module does fuzzy launch
 
     # ── Intent planners ───────────────────────────────────────────────────────
 
@@ -379,6 +577,15 @@ class AgentPlanner:
         self, sg: str, context: Dict[str, Any], notes: List[str]
     ) -> Tuple[Optional[Step], float, str, List[str]]:
         target = _OPEN_VERB_RE.sub("", sg).strip()
+
+        # ── Memory: "open browser" → use stored favorite_browser ──────────
+        if target in ("browser", "web browser", "my browser", "the browser"):
+            fav = context.get("favorite_browser") or context.get("browser")
+            if fav:
+                target = fav.strip().lower()
+                notes.append(
+                    f"  [MEMORY] favorite_browser → routing to {target!r}"
+                )
 
         # Context reference
         if _CTX_REF_RE.match(target):
@@ -437,6 +644,20 @@ class AgentPlanner:
                 )
                 return step, 0.95, "open_application", notes
 
+        # ── Filesystem path check (must run BEFORE website guess) ─────────
+        if _is_fs_path(target):
+            step = self._make_step(
+                "system", "open_folder",
+                {"path": target},
+                f"Open folder: {target}",
+            )
+            notes.append(
+                f"  [MEMORY] Detected filesystem path: {target!r}\n"
+                f"  [PLANNER] Routing to filesystem opener"
+            )
+            notes.append(f"  ✓ OPEN/folder → open_folder(path={target!r})")
+            return step, 0.97, "open_folder", notes
+
         # Guess as website
         if target:
             url = f"https://{target}"
@@ -447,6 +668,7 @@ class AgentPlanner:
 
         notes.append(f"  ✗ OPEN: no target extracted from '{sg}'")
         return None, 0.0, "", notes
+
 
     def _plan_system(
         self, sg: str, notes: List[str]

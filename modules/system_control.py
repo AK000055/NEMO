@@ -245,6 +245,51 @@ def _launch_uri(uri: str, display: str) -> Result:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Filesystem folder opener
+# ══════════════════════════════════════════════════════════════════════════════
+
+def open_folder(path: str) -> Result:
+    """
+    Open a filesystem folder in Windows Explorer.
+
+    Args:
+        path: Absolute or relative filesystem path (e.g. "D:/Projects").
+
+    Returns:
+        Result dict with status and message.
+    """
+    import os
+    from pathlib import Path as _Path
+
+    if not path or not path.strip():
+        return _err("path cannot be empty.")
+
+    clean = _Path(path.strip()).expanduser()
+
+    # Resolve forward-slashes on Windows
+    clean_str = str(clean).replace("/", "\\")
+
+    print(f"[PLANNER] Routing to filesystem opener")
+    print(f"[MEMORY] Detected filesystem path: {clean_str}")
+
+    if not clean.exists():
+        # Path doesn't exist — still open Explorer at it (user may create it)
+        print(f"[SYSTEM] open_folder: path does not exist yet: {clean_str}")
+
+    try:
+        subprocess.Popen(["explorer", clean_str], shell=False)
+        print(f"[SYSTEM] Opened folder: {clean_str}")
+        return _ok(f"Opened folder: {clean_str}", path=clean_str, type="folder")
+    except Exception as exc:
+        # Fallback: os.startfile
+        try:
+            os.startfile(str(clean))  # type: ignore[attr-defined]
+            return _ok(f"Opened folder (startfile): {clean_str}", path=clean_str)
+        except Exception as exc2:
+            return _err(f"Failed to open folder '{clean_str}': {exc} / {exc2}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Power management
 # ══════════════════════════════════════════════════════════════════════════════
 
