@@ -56,6 +56,7 @@ from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
 from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
 from core.memory_engine        import MemoryEngine
+from core.routine_engine       import RoutineEngine
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 
@@ -109,7 +110,7 @@ class ORBITRuntime:
     session alive between calls so chained commands share one browser window.
     """
 
-    VERSION = "1.6.0"
+    VERSION = "1.7.0"
 
     def __init__(self, debug: bool = False) -> None:
         self.debug    = debug
@@ -125,13 +126,31 @@ class ORBITRuntime:
         )
         self.llm       = LLMEngine(verbose=debug)
         self.discovery = DISCOVERY   # ApplicationDiscovery singleton
+        self.routine   = RoutineEngine(verbose=debug)
         self._history: List[Dict[str, Any]] = []
         self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
+
+        # ── Startup tool validation ───────────────────────────────────────────
+        # Always run silently; in debug mode print each [TOOL VALIDATION] line.
+        vr = self.registry.validate_registry(silent=not debug)
+        if not vr["ok"]:
+            import logging as _logging
+            _logging.getLogger("orbit.tool_validation").warning(
+                "[TOOL VALIDATION] %d broken tool(s): %s",
+                len(vr["errors"]), ", ".join(vr["errors"]),
+            )
+            if not debug:
+                # Print a compact warning even in normal mode so the user sees it
+                print(yellow(
+                    f"  ⚠  [TOOL VALIDATION] {len(vr['errors'])} broken tool(s): "
+                    + ", ".join(vr["errors"])
+                ))
 
         if debug:
             status = "ready" if self.llm.is_available() else "unavailable (no key / not installed)"
             print(dim(f"  [LLM] {status}"))
             print(dim(f"  [MEMORY] {self.memory}"))
+            print(dim(f"  [ROUTINE] {self.routine}"))
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -287,6 +306,9 @@ class ORBITRuntime:
                         "type":  "search",
                         "query": params.get("query", ""),
                     })
+
+        # ── Step 9: Record to RoutineEngine (behavioral log + recording mode) ─
+        self.routine.record_action(command, executable, result)
 
         return result
 
@@ -737,6 +759,65 @@ def _print_memories(memory: "MemoryEngine") -> None:
     print()
 
 
+def _normalise_routine_name(name: str) -> str:
+    """'Morning Routine' → 'morning_routine'  (mirrors RoutineEngine internal logic)."""
+    import re as _re
+    return _re.sub(r"[\s\-]+", "_", name.strip().lower())
+
+
+def _print_routines(routine) -> None:
+    """Pretty-print all saved routines with stats."""
+    from core.routine_engine import RoutineEngine
+    routines = routine.list_routines()
+
+    print()
+    print(bold(cyan("  ORBIT Saved Routines")))
+    print(dim("  " + "─" * 56))
+
+    if not routines:
+        print(dim("  No routines saved yet."))
+        print(dim("  Try: 'create routine morning'  then run commands,  then 'stop recording'"))
+    else:
+        for info in routines:
+            last = info.last_run[:10] if info.last_run else "never"
+            print(
+                f"  {cyan(info.name):<36}"
+                f"  {info.step_count} step(s)  "
+                f"  run {info.run_count}×  "
+                f"  last: {last}"
+            )
+            if info.description:
+                print(dim(f"      {info.description}"))
+
+    # Show analytics inline
+    top_apps  = routine.top_apps(3)
+    top_sites = routine.top_sites(3)
+    log_count = len(routine.get_action_log(limit=9999))
+
+    if log_count > 0:
+        print(bold(f"\n  📊  BEHAVIORAL ANALYTICS  ({log_count} actions logged)"))
+        print(dim("  " + "─" * 44))
+        if top_apps:
+            print(dim("  Top apps:"))
+            for app, cnt in top_apps:
+                print(f"    {cyan(app):<28} {cnt}×")
+        if top_sites:
+            print(dim("  Top sites:"))
+            for site, cnt in top_sites:
+                print(f"    {cyan(site):<28} {cnt}×")
+
+    if routine.is_recording():
+        rname = routine.get_recording_name()
+        steps = len(routine._recording_steps)
+        print(f"\n  🔴  {yellow(f'Recording: {rname!r}  ({steps} step(s) captured so far)')}")
+        print(dim("  Type 'stop recording' to save.\n"))
+    else:
+        print()
+
+    print(dim("  Commands: 'create routine <name>'  |  'run <name>'  |  'delete routine <name>'"))
+    print()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Built-in demo workflow
 # ══════════════════════════════════════════════════════════════════════════════
@@ -771,16 +852,25 @@ _HELP_TEXT = """
   remember <text>         Teach ORBIT something (NLP extracted)
   forget <key>            Delete a stored memory by key
 
-  Memory examples (natural language)
+  Routines & Proactive Intelligence
   --------------------------------------------------
-  remember that my coding folder is D:/Projects
-  my editor is vscode
-  remember vscode is my editor
-  use chrome for browsing
-  set favorite_browser to firefox
-  my music app is spotify
-  forget favorite_browser
-  memories
+  routines                List saved routines + behavioral analytics
+  create routine <name>   Start recording commands into a named routine
+  stop recording          Save the recorded commands as a routine
+  run <name>              Execute a saved routine
+  delete routine <name>   Remove a saved routine
+  suggest                 Show proactive suggestions based on your habits
+
+  Routine examples
+  --------------------------------------------------
+  create routine morning
+  open gmail
+  open github
+  open vscode
+  stop recording
+  run morning routine
+  routines
+  delete routine morning
 
   App Discovery
   --------------------------------------------------
@@ -790,26 +880,13 @@ _HELP_TEXT = """
   refresh apps            Force rescan and update registry
   find app <name>         Fuzzy-search for an app by name
 
-  Contextual reference words (resolved automatically)
-  --------------------------------------------------
-  there / that site       -> last opened website
-  last app / that app     -> last opened application
-  my profile / my account -> profile page of active site
-  it                      -> last website or last app
-  my coding folder        -> resolved from long-term memory
-
   Example commands
   --------------------------------------------------
   open github
   find AI news
   open youtube and search lo-fi music
-  search python tutorial and open it
-  search DBMS tutorial there
-  open notepad and calculator
   open my coding folder
   open browser
-  create folder projects then list directory
-  move report.pdf to D:/backup
   shutdown
 """
 
@@ -943,6 +1020,57 @@ def _run_interactive(debug: bool = False) -> None:
             icon = green("✔") if found else yellow("~")
             print(f"\n  {icon}  {msg}\n")
             continue
+
+        # ── Routine commands ───────────────────────────────────────────────
+        if lower == "routines":
+            _print_routines(runtime.routine)
+            continue
+
+        if lower == "suggest" or lower == "suggestions":
+            hints = runtime.routine.suggest_routines()
+            if hints:
+                print(cyan("\n  ✦ Proactive suggestions:\n"))
+                for i, h in enumerate(hints, 1):
+                    print(f"    {dim(str(i))}  {h}")
+                print()
+            else:
+                print(yellow("\n  No suggestions yet — run more commands to build history.\n"))
+            continue
+
+        if lower.startswith("create routine "):
+            rname = raw[15:].strip()
+            if not rname:
+                print(yellow("\n  Usage: create routine <name>\n"))
+            else:
+                msg = runtime.routine.start_recording(rname)
+                rec_icon = "🔴" if _ANSI else "[REC]"
+                print(f"\n  {rec_icon}  {cyan(msg)}\n")
+            continue
+
+        if lower == "stop recording":
+            ok, msg = runtime.routine.stop_recording()
+            icon = green("✔") if ok else red("✘")
+            print(f"\n  {icon}  {msg}\n")
+            continue
+
+        if lower.startswith("delete routine "):
+            rname = raw[15:].strip()
+            ok, msg = runtime.routine.delete_routine(rname)
+            icon = green("✔") if ok else yellow("~")
+            print(f"\n  {icon}  {msg}\n")
+            continue
+
+        # ── run <routine-name>  (must come BEFORE the NL fallback) ─────────
+        # Only intercept if the token after "run" is a known routine name.
+        if lower.startswith("run "):
+            candidate = _normalise_routine_name(raw[4:].strip())
+            known = {r.name for r in runtime.routine.list_routines()}
+            if candidate in known:
+                print(cyan(f"\n  ▶  Running routine '{candidate}'…\n"))
+                r = runtime.routine.run_routine(candidate, runtime.engine)
+                _print_result(r)
+                continue
+            # else fall through to NLP handler below
 
         # ── Natural language command ───────────────────────────────────────
         print()

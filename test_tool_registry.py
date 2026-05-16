@@ -94,9 +94,10 @@ file_tools = ORBIT_REGISTRY.list_tools(category="file")
 _check("T09: list_tools(category='file') only file tools",
        all(t.category == Category.FILE for t in file_tools),
        f"got: {[t.category for t in file_tools]}")
-_check("T09b: file category has create_folder, delete_file, move_file, list_directory",
+_check("T09b: file category has all 7 expected tools",
        {t.name for t in file_tools} >= {"create_folder", "delete_file",
-                                         "move_file", "list_directory"})
+                                         "move_file", "list_directory",
+                                         "read_file", "write_file", "copy_file"})
 
 # ── T10: list_tools with risk filter ─────────────────────────────────────────
 critical = ORBIT_REGISTRY.list_tools(risk="CRITICAL")
@@ -191,7 +192,7 @@ spec = importlib.util.spec_from_file_location("main", "main.py")
 mod  = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 _check("T21: main.py imports OK",
-       hasattr(mod, "ORBITRuntime") and mod.ORBITRuntime.VERSION == "1.5.0",
+       hasattr(mod, "ORBITRuntime") and mod.ORBITRuntime.VERSION == "1.7.0",
        f"version={getattr(mod.ORBITRuntime, 'VERSION', '?')}")
 
 # ── T22: ORBITRuntime has .registry ──────────────────────────────────────────
@@ -220,6 +221,24 @@ _check("T25: 'google_search' in registry",
        "google_search" in ORBIT_REGISTRY)
 _check("T25b: 'fake_xyz' not in registry",
        "fake_xyz" not in ORBIT_REGISTRY)
+
+# ── T26: validate_registry() ──────────────────────────────────────────────────
+print()
+print("T26: validate_registry() — startup handler check")
+print("-" * 64)
+vr = ORBIT_REGISTRY.validate_registry(silent=False)
+print("-" * 64)
+_check("T26: validate_registry returns dict with 'ok', 'verified', 'errors'",
+       isinstance(vr, dict) and all(k in vr for k in ("ok", "verified", "errors")))
+_check("T26b: validate_registry 'ok' is True (no missing handlers)",
+       vr["ok"] is True,
+       f"errors: {vr.get('errors', [])}")
+_check("T26c: create_folder is in verified list",
+       "create_folder" in vr["verified"],
+       f"verified: {vr['verified']}")
+_check("T26d: errors list is empty",
+       vr["errors"] == [],
+       f"unexpected errors: {vr['errors']}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 print()

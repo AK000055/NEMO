@@ -127,33 +127,33 @@ class TaskAutomationEngine:
         return method(**params)
 
     def _call_file(self, action: str, params: dict) -> Any:
-        """Route to FileManager."""
-        if self._file_instance is None:
-            # Try the production file_manager first (functional API), fall
-            # back to the class-based stub if functions aren't present.
-            try:
-                import modules.file_manager as fm_mod
-                if hasattr(fm_mod, action):
-                    # Functional API (production version)
-                    fn = getattr(fm_mod, action)
-                    return fn(**params)
-            except Exception:
-                pass
-            # Class-based stub fallback
-            from modules.file_manager import FileManager
-            from config import Config
-            self._file_instance = FileManager(Config())
+        """Route to modules/file_manager module-level functions.
 
-        if self._file_instance is not None:
-            method = getattr(self._file_instance, action, None)
-            if method is None:
-                raise AttributeError(
-                    f"FileManager has no method '{action}'. "
-                    f"Available: read_file, write_file, delete_file, copy, move, list_dir"
-                )
-            return method(**params)
+        All file operations are implemented as top-level functions in
+        modules/file_manager.py.  The class-based FileManager delegates to
+        those same functions, so we always prefer the functional API.
+        """
+        _VALID = {
+            # Primary tool actions (must match ToolRegistry entries)
+            "create_folder", "delete_file", "move_file",
+            "list_directory", "read_file", "write_file", "copy",
+            # Backward-compat aliases (old names used in tests / planner)
+            "move", "list_dir",
+        }
 
-        raise RuntimeError("Could not initialise FileManager.")
+        if action not in _VALID:
+            raise AttributeError(
+                f"FileManager has no action '{action}'. "
+                f"Available: {', '.join(sorted(_VALID))}"
+            )
+
+        import modules.file_manager as fm_mod
+        fn = getattr(fm_mod, action, None)
+        if fn is None:
+            raise AttributeError(
+                f"modules.file_manager is missing function '{action}'."
+            )
+        return fn(**params)
 
     def _call_system(self, action: str, params: dict) -> Any:
         """Route to system_control module functions."""

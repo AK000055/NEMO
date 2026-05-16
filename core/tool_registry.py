@@ -32,10 +32,14 @@ Future-ready for
 """
 from __future__ import annotations
 
+import importlib
+import logging
 import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+_val_log = logging.getLogger("orbit.tool_validation")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -341,6 +345,99 @@ class ToolRegistry:
         """
         return [t.to_dict() for t in self._tools.values()]
 
+    # ── Startup validation ────────────────────────────────────────────────────
+
+    def validate_registry(
+        self,
+        *,
+        raise_on_error: bool = False,
+        silent: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Validate that every registered tool maps to a real, callable handler.
+
+        For each tool, the method:
+          1. Resolves the handler module (e.g. ``modules.file_manager`` for
+             module=``"file"``).
+          2. Checks that ``getattr(module, action)`` is callable.
+          3. Logs ``[TOOL VALIDATION] Verified: <name>``  on success, or
+             ``[TOOL VALIDATION][ERROR] Missing handler: <name>`` on failure.
+
+        Args:
+            raise_on_error:  If True, raise ``RuntimeError`` when any tool
+                             fails validation (useful at startup).
+            silent:          If True, suppress all print output (logging still
+                             happens at DEBUG / WARNING level).
+
+        Returns:
+            ``{"ok": bool, "verified": [str], "errors": [str]}``
+        """
+        # Module key → Python module path
+        _MODULE_MAP: Dict[str, str] = {
+            "browser":  "modules.browser_automation",
+            "file":     "modules.file_manager",
+            "system":   "modules.system_control",
+        }
+
+        verified: List[str] = []
+        errors:   List[str] = []
+
+        for tool in self._tools.values():
+            mod_path = _MODULE_MAP.get(tool.module)
+            label    = f"{tool.module}.{tool.action}  ({tool.name})"
+
+            if mod_path is None:
+                # Unknown module — skip callable check but warn
+                msg = f"[TOOL VALIDATION][WARN]  Unknown module key '{tool.module}': {tool.name}"
+                _val_log.warning(msg)
+                if not silent:
+                    print(msg)
+                continue
+
+            try:
+                mod = importlib.import_module(mod_path)
+            except Exception as exc:
+                msg = (
+                    f"[TOOL VALIDATION][ERROR] Cannot import '{mod_path}' "
+                    f"for tool '{tool.name}': {exc}"
+                )
+                _val_log.warning(msg)
+                if not silent:
+                    print(msg)
+                errors.append(tool.name)
+                continue
+
+            handler = getattr(mod, tool.action, None)
+
+            # For class-based modules, also try the class instance
+            if handler is None:
+                # Try locating the action on a class (e.g. BrowserAutomation)
+                for attr in vars(mod).values():
+                    if isinstance(attr, type) and hasattr(attr, tool.action):
+                        handler = getattr(attr, tool.action, None)
+                        break
+
+            if handler is not None and callable(handler):
+                msg = f"[TOOL VALIDATION] Verified: {label}"
+                _val_log.debug(msg)
+                if not silent:
+                    print(msg)
+                verified.append(tool.name)
+            else:
+                msg = f"[TOOL VALIDATION][ERROR] Missing handler: {label}"
+                _val_log.warning(msg)
+                if not silent:
+                    print(msg)
+                errors.append(tool.name)
+
+        ok = len(errors) == 0
+        if not ok and raise_on_error:
+            raise RuntimeError(
+                f"ToolRegistry validation failed — {len(errors)} broken tool(s): "
+                + ", ".join(errors)
+            )
+        return {"ok": ok, "verified": verified, "errors": errors}
+
     # ── Stats ─────────────────────────────────────────────────────────────────
 
     def stats(self) -> Dict[str, Any]:
@@ -619,6 +716,56 @@ def _build_registry() -> ToolRegistry:
         examples    = ["list directory", "show files in D:/projects",
                        "ls"],
         tags        = ["list", "directory", "files", "ls", "dir", "show"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "read_file",
+        module      = "file",
+        action      = "read_file",
+        description = "Read and return the text contents of a file.",
+        category    = Category.FILE,
+        risk        = RiskLevel.SAFE,
+        params      = [ParamSpec("path", "str", required=True,
+                                 description="Path to the file to read")],
+        aliases     = ["read", "open file", "show file", "cat"],
+        examples    = ["read file notes.txt", "show file D:/log.txt"],
+        tags        = ["read", "file", "open", "text", "content"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "write_file",
+        module      = "file",
+        action      = "write_file",
+        description = "Write text content to a file (creates file and parent dirs if needed).",
+        category    = Category.FILE,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("path",    "str", required=True,
+                      description="Destination file path"),
+            ParamSpec("content", "str", required=True,
+                      description="Text content to write"),
+        ],
+        aliases     = ["write", "save file", "create file"],
+        examples    = ["write file notes.txt with content Hello"],
+        tags        = ["write", "file", "save", "create", "text"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "copy_file",
+        module      = "file",
+        action      = "copy",
+        description = "Copy a file from source to destination.",
+        category    = Category.FILE,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("src", "str", required=True,
+                      description="Source file path"),
+            ParamSpec("dst", "str", required=True,
+                      description="Destination path"),
+        ],
+        aliases     = ["copy", "cp", "duplicate file"],
+        examples    = ["copy report.pdf to D:/backup"],
+        tags        = ["copy", "duplicate", "file", "backup"],
     ))
 
     return r
