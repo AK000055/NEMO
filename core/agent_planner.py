@@ -587,16 +587,28 @@ class AgentPlanner:
                     f"  [MEMORY] favorite_browser → routing to {target!r}"
                 )
 
-        # Context reference
-        if _CTX_REF_RE.match(target):
-            url = context.get("last_website") or context.get("active_browser_url")
-            if url:
-                step = self._make_step("browser", "open_website", {"url": url},
-                                       f"Open {url}")
-                notes.append(f"  ✓ OPEN/ctx-ref → open_website(url={url!r})")
-                return step, 0.85, "open_website", notes
-            notes.append("  ✗ OPEN: ctx ref found but no last_website in context")
-            return None, 0.0, "", notes
+        # ── Memory: "open editor" → use stored favorite_editor ───────────────
+        if target in ("editor", "my editor", "the editor", "text editor",
+                      "code editor", "my code editor", "ide", "my ide"):
+            fav = (context.get("favorite_editor")
+                   or context.get("editor")
+                   or "notepad")
+            target = fav.strip().lower()
+            notes.append(f"  [MEMORY] favorite_editor → routing to {target!r}")
+
+        # ── Semantic: "open coding folder" → open_folder ────────────────────
+        if target in ("my coding folder", "coding folder", "work folder",
+                      "my work folder", "projects folder", "my projects",
+                      "project folder", "dev folder", "my dev folder"):
+            path = (context.get("coding_folder")
+                    or context.get("work_folder")
+                    or ".")
+            step = self._make_step(
+                "system", "open_folder", {"path": path},
+                f"Open coding folder: {path}"
+            )
+            notes.append(f"  [MEMORY] coding folder → open_folder(path={path!r})")
+            return step, 0.92, "open_folder", notes
 
         # ChatGPT / Gmail shortcuts
         if "chatgpt" in target or target in ("gpt", "chat gpt"):
@@ -608,6 +620,17 @@ class AgentPlanner:
             step = self._make_step("browser", "open_gmail", {}, "Open Gmail")
             notes.append("  ✓ OPEN/Gmail → open_gmail")
             return step, 1.0, "open_gmail", notes
+
+        # Context reference
+        if _CTX_REF_RE.match(target):
+            url = context.get("last_website") or context.get("active_browser_url")
+            if url:
+                step = self._make_step("browser", "open_website", {"url": url},
+                                       f"Open {url}")
+                notes.append(f"  ✓ OPEN/ctx-ref → open_website(url={url!r})")
+                return step, 0.85, "open_website", notes
+            notes.append("  ✗ OPEN: ctx ref found but no last_website in context")
+            return None, 0.0, "", notes
 
         # Named site map
         for site, url in _SITE_MAP:
@@ -643,6 +666,17 @@ class AgentPlanner:
                     f"  ✓ OPEN/app → open_application(app_name={app_cmd!r})"
                 )
                 return step, 0.95, "open_application", notes
+
+        # Reverse lookup: target IS a known app command value (e.g. "code", "calc")
+        app_cmd_values = set(_APP_ALIASES.values())
+        if target in app_cmd_values or target.lower() in app_cmd_values:
+            step = self._make_step("system", "open_application",
+                                   {"app_name": target},
+                                   f"Open {target.title()}")
+            notes.append(
+                f"  ✓ OPEN/app-cmd → open_application(app_name={target!r})"
+            )
+            return step, 0.93, "open_application", notes
 
         # ── Filesystem path check (must run BEFORE website guess) ─────────
         if _is_fs_path(target):

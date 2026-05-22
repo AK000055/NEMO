@@ -57,6 +57,7 @@ from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
 from core.memory_engine        import MemoryEngine
 from core.routine_engine       import RoutineEngine
+from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 
@@ -127,6 +128,15 @@ class ORBITRuntime:
         self.llm       = LLMEngine(verbose=debug)
         self.discovery = DISCOVERY   # ApplicationDiscovery singleton
         self.routine   = RoutineEngine(verbose=debug)
+        self.task_planner = TaskPlanner(
+            registry     = ORBIT_REGISTRY,
+            engine       = self.engine,
+            memory       = self.memory,
+            routine      = self.routine,
+            agent_planner= self.planner,
+            nlp_parser   = self.parser,
+            verbose      = debug,
+        )
         self._history: List[Dict[str, Any]] = []
         self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
 
@@ -412,8 +422,9 @@ def _print_plan_debug(
     planner: "AgentPlanner",
     ctx: "ContextEngine",
     goal: str,
+    task_planner: Optional["TaskPlanner"] = None,
 ) -> None:
-    """Pretty-print AgentPlanner debug output for a goal (no execution)."""
+    """Pretty-print AgentPlanner debug output, with TaskPlanner fallback."""
     if not goal:
         print(yellow("\n  Usage: plan <goal>\n"))
         return
@@ -423,9 +434,18 @@ def _print_plan_debug(
     print(bold(cyan(f"  [PLANNER]  Goal: \"{goal}\"")))
     print(dim("  " + "─" * 56))
 
-    if result is None:
-        print(yellow("  No plan produced — all sub-goals unrecognised."))
-        print(dim("  → NLPWorkflowParser will handle this command.\n"))
+    if result is None or result.confidence == "LOW":
+        if result is None:
+            print(yellow("  AgentPlanner: no sub-goals recognised — trying TaskPlanner…"))
+        else:
+            print(yellow(f"  AgentPlanner: LOW confidence ({result.score:.2f}) — trying TaskPlanner…"))
+        print()
+
+        # Fall through to TaskPlanner if available
+        if task_planner is not None:
+            _print_task_plan_debug(task_planner, goal, ctx)
+        else:
+            print(dim("  → NLPWorkflowParser will handle this command.\n"))
         return
 
     # Confidence badge colour
@@ -817,6 +837,174 @@ def _print_routines(routine) -> None:
     print(dim("  Commands: 'create routine <name>'  |  'run <name>'  |  'delete routine <name>'"))
     print()
 
+# ══════════════════════════════════════════════════════════════════════════════
+# TaskPlanner CLI helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _print_task_plan_debug(
+    tp: "TaskPlanner",
+    goal: str,
+    ctx: "ContextEngine",
+) -> None:
+    """Dry-run TaskPlanner: show full analysis + generated plan without executing."""
+    if not goal:
+        print(yellow("\n  Usage: tplan <goal>\n"))
+        return
+
+    print()
+    print(bold(cyan(f"  [TASK PLANNER]  Goal: \"{goal}\"")))
+    print(dim("  " + "─" * 60))
+
+    # Analyze
+    analysis = tp.analyze_goal(goal)
+    comp_col = green if analysis.complexity.value == "SIMPLE" else (
+        yellow if analysis.complexity.value == "COMPOUND" else red
+    )
+    print(f"  Complexity  :  {comp_col(analysis.complexity.value)}")
+    print(f"  Sub-goals   :  {len(analysis.sub_goals)}   {dim(str(analysis.sub_goals))}")
+    print(f"  Intents     :  {cyan(', '.join(analysis.intent_tags)) if analysis.intent_tags else dim('none')}")
+
+    if analysis.routine_match:
+        print(f"  Routine     :  {green(analysis.routine_match)}  {dim('(matched saved routine)')}")
+
+    if analysis.memory_hints:
+        print()
+        print(dim("  Memory hints:"))
+        for k, v in analysis.memory_hints.items():
+            print(f"    {cyan(k):<28} {v}")
+
+    if analysis.has_destructive:
+        print()
+        for flag in analysis.safety_flags:
+            print(f"  {red('⚠')}  {flag}")
+
+    # Generate + optimize
+    steps, plan_source = tp.generate_plan(goal, ctx.snapshot(), analysis)
+    steps              = tp.optimize_plan(steps, analysis)
+    ok, warnings       = tp.validate_plan(steps)
+
+    print()
+    src_col = green if plan_source in ("routine", "memory") else yellow
+    print(f"  Plan source :  {src_col(plan_source)}")
+    print(f"  Steps       :  {len(steps)}")
+    print(f"  Validation  :  {green('PASS') if ok else red('BLOCKED')}")
+
+    if warnings:
+        for w in warnings:
+            print(dim(f"    ⚠ {w}"))
+
+    if steps:
+        print()
+        print(dim("  ┌─ Generated Workflow ─────────────────────────────────────"))
+        for s in steps:
+            ws     = s.workflow_step
+            icon   = {"browser": "🌐", "system": "⚙", "file": "📁"}.get(ws.get("module", ""), "▸")
+            crit   = "" if s.is_critical else dim("  [non-critical]")
+            fb     = dim("  [has fallback]") if s.fallback_step else ""
+            print(dim(f"  │  {s.index+1}. {icon}  {s.description}{crit}{fb}"))
+            print(dim(f"  │     {ws.get('module')}.{ws.get('action')}  "
+                      f"{json.dumps(ws.get('params', {}), ensure_ascii=False)}"))
+        print(dim("  └────────────────────────────────────────────────────────"))
+
+    if not ok:
+        print()
+        print(red("  ⚠  Plan is BLOCKED by safety validation. Use 'execute' only after review."))
+    elif not steps:
+        print()
+        print(yellow("  No executable steps could be generated."))
+
+    print()
+
+
+def _run_task_planner(
+    tp: "TaskPlanner",
+    goal: str,
+    ctx: "ContextEngine",
+) -> None:
+    """Run TaskPlanner full autonomous execution and pretty-print the result."""
+    print()
+    print(cyan(f"  [PLANNER] ► Executing goal: \"{goal}\""))
+    print(dim("  " + "─" * 60))
+
+    result = tp.execute_plan(goal, context_snapshot=ctx.snapshot())
+
+    status_col = green if result.status == PlanStatus.SUCCESS else (
+        yellow if result.status == PlanStatus.PARTIAL else red
+    )
+    src_col = green if result.plan_source in ("routine", "memory") else yellow
+
+    print(f"\n  {status_col(f'[{result.status.value.upper()}]')}  {result.message}")
+    print(dim(f"  Source: {result.plan_source}  │  "
+              f"Steps: {len(result.steps)}  │  "
+              f"Elapsed: {result.elapsed_s:.2f}s"))
+
+    if result.steps:
+        print()
+        for s in result.steps:
+            if s.status == StepStatus.DONE:
+                tag = green("✔")
+            elif s.status == StepStatus.FAILED:
+                tag = red("✘")
+            elif s.status == StepStatus.SKIPPED:
+                tag = dim("–")
+            else:
+                tag = yellow("~")
+            retry_note = f"  {dim(f'({s.retry_count} retries)')}" if s.retry_count else ""
+            print(f"     [{tag}] {s.description}{retry_note}")
+
+    if result.analysis.memory_hints:
+        print()
+        print(dim("  Memory applied:"))
+        for k, v in result.analysis.memory_hints.items():
+            print(dim(f"    {k} = {v}"))
+
+    print()
+
+
+def _print_plans(tp: "TaskPlanner") -> None:
+    """Pretty-print stored TaskPlanner plan history."""
+    plans = tp.load_plans(limit=20)
+    stats = tp.plan_stats()
+
+    print()
+    print(bold(cyan("  ORBIT Plan History")))
+    print(dim("  " + "─" * 60))
+
+    if stats.get("total", 0) > 0:
+        by_status = stats.get("by_status", {})
+        print(dim(
+            f"  Total: {stats['total']}  │  "
+            f"success={by_status.get('success', 0)}  "
+            f"partial={by_status.get('partial', 0)}  "
+            f"failed={by_status.get('failed', 0)}  "
+            f"│  avg {stats.get('avg_elapsed', 0):.2f}s"
+        ))
+        print()
+
+    if not plans:
+        print(dim("  No plans stored yet."))
+        print(dim("  Try: 'execute setup coding workspace'  or  'execute research AI news'\n"))
+        return
+
+    for p in plans:
+        s = p.get("status", "?")
+        col = green if s == "success" else (yellow if s == "partial" else red)
+        ts  = p.get("timestamp", "")[:16]
+        src = dim(f"[{p.get('plan_source', '?')}]")
+        steps_info = dim(
+            f"{p.get('steps_passed', 0)}/{p.get('steps_total', 0)} steps"
+        )
+        print(
+            f"  {col(f'[{s[:1].upper()}]')}  "
+            f"{dim(ts)}  "
+            f"{p.get('goal', '')[:46]:<46}  "
+            f"{src}  {steps_info}"
+        )
+
+    print()
+    print(dim("  Use 'execute <goal>' to run a new autonomous plan."))
+    print()
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Built-in demo workflow
@@ -842,6 +1030,9 @@ _HELP_TEXT = """
   tool <name>             Inspect a specific tool
   search tools <query>    Search tools by keyword
   plan <goal>             Debug planner: show tools + reasoning (no execution)
+  tplan <goal>            TaskPlanner dry-run: full analysis + generated steps
+  execute <goal>          Autonomous multi-step goal execution (TaskPlanner)
+  plans                   Show TaskPlanner history from data/plans.json
   debug                   Toggle debug/verbose mode
   demo                    Run built-in demo commands
   quit / exit / q         Shutdown ORBIT
@@ -879,6 +1070,14 @@ _HELP_TEXT = """
   list apps uwp           Show only UWP/Store apps
   refresh apps            Force rescan and update registry
   find app <name>         Fuzzy-search for an app by name
+
+  TaskPlanner Autonomous Execution
+  --------------------------------------------------
+  tplan setup coding workspace
+  tplan research latest AI news
+  execute setup coding workspace
+  execute research latest AI news
+  plans
 
   Example commands
   --------------------------------------------------
@@ -952,7 +1151,28 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower.startswith("plan "):
             goal = raw[5:].strip()
-            _print_plan_debug(runtime.planner, runtime.context, goal)
+            _print_plan_debug(runtime.planner, runtime.context, goal,
+                              task_planner=runtime.task_planner)
+            continue
+
+        # ── TaskPlanner dry-run ────────────────────────────────────────────
+        if lower.startswith("tplan "):
+            goal = raw[6:].strip()
+            _print_task_plan_debug(runtime.task_planner, goal, runtime.context)
+            continue
+
+        # ── TaskPlanner autonomous execution ──────────────────────────────
+        if lower.startswith("execute "):
+            goal = raw[8:].strip()
+            if not goal:
+                print(yellow("\n  Usage: execute <goal>\n"))
+            else:
+                _run_task_planner(runtime.task_planner, goal, runtime.context)
+            continue
+
+        # ── TaskPlanner plan history ───────────────────────────────────────
+        if lower == "plans":
+            _print_plans(runtime.task_planner)
             continue
 
         if lower == "list apps" or lower.startswith("list apps "):
