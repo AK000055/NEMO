@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -60,6 +61,7 @@ from core.routine_engine       import RoutineEngine
 from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
+from core.voice_engine         import VoiceEngine
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -1016,6 +1018,26 @@ _DEMO_COMMANDS = [
     "create folder orbit_test",
 ]
 
+# ══════════════════════════════════════════════════════════════════════════════
+# SYSTEM_COMMANDS  — voice commands that bypass NLP / planner entirely
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Format: { command_prefix : description }
+# These are matched BEFORE any NLP or planner pass.
+# Adding a new voice command here documents it for 'help' and for static analysis.
+#
+SYSTEM_COMMANDS: Dict[str, str] = {
+    "speak":          "Speak <text> aloud via TTS  (Usage: speak <text>)",
+    "voices":         "List all installed Windows SAPI voices",
+    "set voice":      "Switch TTS voice by partial name  (Usage: set voice <name>)",
+    "voice on":       "Start voice engine (wake-word: 'hey orbit')",
+    "voice off":      "Stop voice engine",
+    "voice status":   "Show voice engine state + active voice",
+    "voice mode":     "Switch TTS backend: offline | neural  (Usage: voice mode offline)",
+    "listen":         "One-shot listen without wake-word",
+    "stop listening": "Stop active one-shot listen / interrupt TTS",
+}
+
 
 _HELP_TEXT = """
   ORBIT Commands
@@ -1079,8 +1101,25 @@ _HELP_TEXT = """
   execute research latest AI news
   plans
 
+  Voice Interface
+  --------------------------------------------------
+  speak <text>            Speak text directly via TTS (bypasses NLP pipeline)
+  voice on                Start voice engine (wake-word: 'hey orbit')
+  voice off               Stop voice engine
+  voice status            Show voice engine state + active voice
+  voice mode offline      Switch TTS to pyttsx3 (offline, default)
+  voice mode neural       Switch TTS to edge-tts (neural, needs internet)
+  voices                  List all installed Windows SAPI voices
+  set voice <name>        Switch voice by partial name (e.g. 'set voice zira')
+  listen                  One-shot listen without wake-word
+  stop listening          Stop active one-shot listen
+
   Example commands
   --------------------------------------------------
+  speak hello from orbit
+  speak the weather is great today
+  voices
+  set voice zira
   open github
   find AI news
   open youtube and search lo-fi music
@@ -1093,19 +1132,169 @@ _HELP_TEXT = """
 # ══════════════════════════════════════════════════════════════════════════════
 # Interactive CLI
 # ══════════════════════════════════════════════════════════════════════════════
+def _print_voice_status(voice: Optional["VoiceEngine"]) -> None:
+    """Pretty-print VoiceEngine status (v2 — includes state machine + active voice)."""
+    print()
+    if voice is None:
+        print(yellow("  [VOICE] Not started — type 'voice on' to activate."))
+        print()
+        return
+    s = voice.status()
+    print(bold(cyan("  ORBIT Voice Engine  v2")))
+    print(dim("  " + "─" * 52))
+
+    def row(label: str, value: object) -> None:
+        val = str(value) if value is not None else dim("(none)")
+        print(f"  {cyan(label + ':'):<28} {val}")
+
+    state_col = {
+        "idle": dim, "listening": cyan, "processing": yellow,
+        "speaking": green, "executing": bold,
+    }.get(s["state"], str)
+
+    row("Running",       green("yes") if s["running"] else red("no"))
+    row("State",         state_col(s["state"]))
+    row("Is speaking",   yellow("yes") if s["is_speaking"] else dim("no"))
+    row("Mic available", green("yes") if s["mic_available"] else yellow("no (CLI mode)"))
+    row("VOICE_MODE",    bold(s["voice_mode"]))
+    row("Active voice",  cyan(s["active_voice"]))
+    row("TTS engine",    s["tts_engine"])
+    row("STT engine",    s["stt_engine"])
+    row("Wake words",    ", ".join(s["wake_words"]))
+    row("Cooldown",      f"{s['cooldown_s']}s")
+    row("Interrupted",   yellow("yes") if s["interrupted"] else dim("no"))
+    print(dim("\n  Say 'hey orbit <command>' or type 'listen' for one-shot input."))
+    print()
+
+
+def _print_voices(voice: Optional["VoiceEngine"]) -> None:
+    """Pretty-print all installed Windows SAPI voices."""
+    print()
+    if voice is None:
+        # Enumerate without a running engine
+        try:
+            from core.voice_engine import _Pyttsx3TTS
+            voices = _Pyttsx3TTS.enumerate_voices()
+        except Exception:
+            voices = []
+    else:
+        voices = voice.list_voices()
+
+    active_id = None
+    if voice is not None:
+        active_id = voice.settings.get("tts", {}).get("offline", {}).get("voice_id")
+
+    print(bold(cyan("  Installed Windows SAPI Voices")))
+    print(dim("  " + "─" * 60))
+    if not voices:
+        print(yellow("  No voices found."))
+        print()
+        return
+
+    _GENDER_COL = {"female": green, "male": cyan, "unknown": dim}
+    for i, v in enumerate(voices, 1):
+        gender_fn = _GENDER_COL.get(v["gender"], str)
+        active    = " ◀ active" if v["id"] == active_id else ""
+        print(
+            f"  {dim(str(i)+'.'+''):5}"
+            f" {cyan(v['name']):<36}"
+            f" {gender_fn(f'[{v["gender"]}]'):<18}"
+            f"{green(active)}"
+        )
+    print()
+    print(dim("  Use 'set voice <name>' to switch voice."))
+    print(dim("  Example: set voice zira"))
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Direct-speak helper  — routes 'speak <text>' without starting full engine
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _speak_direct(text: str, voice_engine: Optional["VoiceEngine"]) -> None:
+    """
+    Speak *text* via TTS, bypassing NLP/planner completely.
+
+    Strategy
+    --------
+    * If VoiceEngine is running: reuse its TTS thread (thread-safe).
+      FIX 2 (revised): Uses Queue.join() for a race-free synchronous wait.
+      Queue.join() blocks until every item queued via put() has a matching
+      task_done(), which the TTS worker calls exactly after tts.say() returns.
+      A daemon thread enforces a 30-second timeout so the CLI never hangs.
+    * Otherwise: spin up a temporary pyttsx3 instance directly (blocking).
+      This means 'speak' works even before 'voice on' is called.
+    """
+    if voice_engine is not None and voice_engine.is_running:
+        print(cyan("  [VOICE] Queueing speech…"))
+        voice_engine.speak(text, priority=False)
+
+        # FIX 2 (revised): Queue.join() is the canonical race-free wait.
+        # It blocks until ALL items in _tts_queue have been task_done()'d,
+        # which the TTS worker does after each tts.say() completes.
+        # We run it in a daemon thread so we can impose a hard 30-second timeout.
+        _done = threading.Event()
+
+        def _queue_join():
+            voice_engine._tts_queue.join()
+            _done.set()
+
+        _jt = threading.Thread(target=_queue_join, daemon=True, name="orbit-speak-wait")
+        _jt.start()
+
+        # Poll with drain_print_queue() so [VOICE] logs appear in real time
+        remaining = 30.0
+        while not _done.wait(timeout=0.1):
+            voice_engine.drain_print_queue()
+            remaining -= 0.1
+            if remaining <= 0:
+                print(yellow("  [VOICE] Speech wait timed out (30 s)."))
+                break
+
+        voice_engine.drain_print_queue()
+        print(dim("  [VOICE] Speech complete."))
+        return
+
+    # Standalone TTS (no full engine needed)
+    print(cyan("  [VOICE] Speaking requested text (standalone TTS)…"))
+    try:
+        from core.voice_engine import _Pyttsx3TTS
+        tts = _Pyttsx3TTS()           # auto-selects female voice
+        tts.say(text)
+        print(dim("  [VOICE] Done."))
+    except Exception as exc:
+        print(red(f"  [VOICE] TTS error: {exc}"))
+        print(yellow("  [VOICE] Tip: run 'voice on' first if pyttsx3 is unavailable."))
+
+
 def _run_interactive(debug: bool = False) -> None:
     _print_banner()
 
     runtime = ORBITRuntime(debug=debug)
 
+    # Voice engine — lazily initialised when user types 'voice on'
+    _voice: Optional[VoiceEngine] = None
+
     if debug:
         print(yellow("  [DEBUG MODE ON]\n"))
 
     while True:
+        # FIX 5: drain background voice print queue before blocking on input()
+        if _voice is not None:
+            _voice.drain_print_queue()
+            # FIX 5: thread watchdog check (silent unless threads are dead)
+            if _voice.is_running:
+                health = _voice.check_thread_health()
+                if not health["all_healthy"]:
+                    print(red(f"  [WATCHDOG] Dead voice threads: {health['dead_threads']}"))
+                    print(yellow("  [WATCHDOG] Type 'voice off' then 'voice on' to restart."))
+
         try:
             raw = input(bold(cyan("  ORBIT")) + " › ").strip()
         except (KeyboardInterrupt, EOFError):
             print(f"\n{dim('  Shutting down ORBIT…')}")
+            if _voice is not None:
+                _voice.stop()
             runtime.shutdown()
             break
 
@@ -1117,8 +1306,125 @@ def _run_interactive(debug: bool = False) -> None:
         # ── Meta commands ──────────────────────────────────────────────────
         if lower in ("quit", "exit", "q"):
             print(dim("\n  Closing browser and shutting down ORBIT. Goodbye!\n"))
+            if _voice is not None:
+                _voice.stop()
             runtime.shutdown()
             break
+
+        # ── Voice commands ─────────────────────────────────────────────────
+        if lower == "voice on":
+            if _voice is not None and _voice.is_running:
+                print(yellow("\n  [VOICE] Already running. Type 'voice status' for details.\n"))
+            else:
+                print(dim("\n  [VOICE] Starting voice engine…"))
+                _voice = VoiceEngine(runtime=runtime)
+                ok = _voice.start()
+                if ok:
+                    print(green("  [VOICE] Voice engine started. Say 'hey orbit' to activate.\n"))
+                else:
+                    print(red("  [VOICE] Failed to start voice engine. Check logs above.\n"))
+            continue
+
+        if lower == "voice off":
+            if _voice is None or not _voice.is_running:
+                print(yellow("\n  [VOICE] Voice engine is not running.\n"))
+            else:
+                _voice.stop()
+                print(green("  [VOICE] Voice engine stopped.\n"))
+            continue
+
+        if lower == "voice status":
+            _print_voice_status(_voice)
+            continue
+
+        if lower == "voices":
+            _print_voices(_voice)
+            continue
+
+        if lower.startswith("set voice "):
+            vname = raw[10:].strip()
+            if not vname:
+                print(yellow("\n  Usage: set voice <name>  (e.g. set voice zira)\n"))
+            elif _voice is None:
+                # Apply to settings without a running engine
+                try:
+                    from core.voice_engine import _Pyttsx3TTS, _SETTINGS
+                    import json
+                    voices = _Pyttsx3TTS.enumerate_voices()
+                    match  = next(
+                        (v for v in voices if vname.lower() in v["name"].lower()),
+                        None,
+                    )
+                    if match:
+                        _SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+                        data = json.loads(_SETTINGS.read_text()) if _SETTINGS.exists() else {}
+                        data.setdefault("tts", {}).setdefault("offline", {})["voice_id"] = match["id"]
+                        _SETTINGS.write_text(json.dumps(data, indent=2))
+                        print(green(f"  [VOICE] Voice set to {match['name']!r} — will apply on 'voice on'.\n"))
+                    else:
+                        print(yellow(f"  [VOICE] Voice {vname!r} not found. Type 'voices' to list.\n"))
+                except Exception as exc:
+                    print(red(f"  [VOICE] Error: {exc}\n"))
+            else:
+                ok, msg = _voice.set_voice(vname)
+                icon = green("✔") if ok else red("✘")
+                print(f"\n  {icon}  {msg}\n")
+            continue
+
+        if lower == "voice mode offline":
+            if _voice is None:
+                print(yellow("\n  [VOICE] Start voice engine first ('voice on').\n"))
+            else:
+                _voice.set_voice_mode("offline")
+                print(green("  [VOICE] Switched to offline (pyttsx3) TTS.\n"))
+            continue
+
+        if lower == "voice mode neural":
+            if _voice is None:
+                print(yellow("\n  [VOICE] Start voice engine first ('voice on').\n"))
+            else:
+                _voice.set_voice_mode("neural")
+                print(green("  [VOICE] Switched to neural (edge-tts) TTS.\n"))
+            continue
+
+        if lower == "listen":
+            if _voice is None:
+                print(yellow("\n  [VOICE] Start voice engine first ('voice on').\n"))
+            else:
+                print(dim("\n  [VOICE] One-shot listen — speak now…"))
+                text = _voice.listen_once(timeout=8.0)
+                if text:
+                    print(cyan(f"  [VOICE] Heard: {text!r}  — executing…\n"))
+                    workflow = runtime.parser.parse(text)
+                    _print_workflow_preview(workflow)
+                    result = runtime.run(text)
+                    _print_result(result)
+                else:
+                    print(yellow("  [VOICE] Nothing heard. Try again.\n"))
+            continue
+
+        if lower == "stop listening":
+            if _voice is not None:
+                _voice.interrupt()
+                print(yellow("  [VOICE] Listening interrupted.\n"))
+            continue
+
+        # ── speak <text>  — SYSTEM COMMAND, bypasses NLP/planner ──────────
+        if lower.startswith("speak "):
+            speech_text = raw[6:].strip()
+            if not speech_text:
+                print(yellow("\n  Usage: speak <text>"))
+                print(dim("  Example: speak hello from orbit\n"))
+            else:
+                _speak_direct(speech_text, _voice)
+                print()
+            continue
+
+        # bare 'speak' with no argument → usage hint
+        if lower == "speak":
+            print(yellow("\n  Usage: speak <text>"))
+            print(dim("  Example: speak hello from orbit\n"))
+            continue
 
         if lower == "help":
             print(_HELP_TEXT)

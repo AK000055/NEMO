@@ -5,3 +5,23 @@ pyautogui>=0.9.54
 psutil>=5.9.8
 rich>=13.7.1
 python-dotenv>=1.0.1
+
+# ── Voice Engine (core/voice_engine.py) ───────────────────────────────────────
+# STT: faster-whisper (primary, offline) + SpeechRecognition (fallback)
+faster-whisper>=1.0.0
+SpeechRecognition>=3.10.0
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# TTS: pyttsx3 (primary, offline) + edge-tts (optional neural upgrade)
+pyttsx3>=2.90
+edge-tts>=6.1.9
+
+# Audio capture (required by SpeechRecognition and sounddevice)
+pyaudio>=0.2.14
+
+# Audio playback for edge-tts MP3 output
+# Note: playsound has build issues on some Windows setups.
+# The VoiceEngine falls back to: os.system('start "" /WAIT "<file>.mp3')
+# To enable higher-quality playback, install pygame separately:
+#   pip install pygame

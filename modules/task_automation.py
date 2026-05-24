@@ -254,7 +254,9 @@ class TaskAutomationEngine:
                     f"  [{step_num}/{total}]  {label}"
                     + (f" (attempt {attempt})" if attempt > 1 else "")
                 )
+                self._log(f"  [EXEC] Dispatching tool: {module}.{action}  params={params}")
                 result = resolver(action, params)
+                self._log(f"  [EXEC] {module}.{action} -> completed successfully")
                 self._log(f"             -> OK")
 
                 if delay_after > 0:
@@ -265,6 +267,10 @@ class TaskAutomationEngine:
 
             except Exception as exc:
                 last_error = str(exc)
+                full_tb = traceback.format_exc()
+                self._log(f"  [EXEC] {module}.{action} -> FAILED (attempt {attempt})")
+                self._log(f"  [EXEC] Error: {last_error}")
+                self._log(f"  [EXEC] Traceback:\n{full_tb}")
                 self._log(f"             -> FAILED (attempt {attempt}): {last_error}")
                 if attempt <= max_retries:
                     time.sleep(min(2 ** (attempt - 1), 8))  # exponential back-off, cap 8s
