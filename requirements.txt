@@ -25,3 +25,10 @@ pyaudio>=0.2.14
 # The VoiceEngine falls back to: os.system('start "" /WAIT "<file>.mp3')
 # To enable higher-quality playback, install pygame separately:
 #   pip install pygame
+
+# ── Vision V1 (modules/vision.py) ─────────────────────────────────────────────
+mss>=9.0.1               # fast cross-platform screen capture
+Pillow>=10.0.0           # image I/O and manipulation
+easyocr>=1.7.0           # offline OCR engine
+pygetwindow>=0.0.9       # window enumeration (Windows/macOS/Linux)
+opencv-python>=4.8.0     # image preprocessing for OCR

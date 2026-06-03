@@ -1114,6 +1114,30 @@ _HELP_TEXT = """
   listen                  One-shot listen without wake-word
   stop listening          Stop active one-shot listen
 
+  Vision Interface (Vision V1.1)
+  --------------------------------------------------
+  screenshot              Capture the current screen and save as PNG
+  what is on screen       Summarize screen content (contextual — window title + OCR)
+  read screen             OCR the screen and list all detected text
+  read this error         OCR the screen (alias for read screen)
+  list windows            Enumerate all visible desktop windows
+  list open windows       Same as 'list windows'
+  find text <query>       Locate text on screen (active-window-first OCR)
+  click text <label>      Click text on screen (DANGEROUS — terminal-safe)
+  vision debug            Capture annotated OCR screenshot (all regions labelled)
+  vision debug <query>    Same, with query matches highlighted in blue
+
+  Vision examples
+  --------------------------------------------------
+  screenshot
+  what is on screen
+  list open windows
+  find text github
+  click text Search
+  read this error
+  vision debug
+  vision debug search bar
+
   Example commands
   --------------------------------------------------
   speak hello from orbit
@@ -1275,6 +1299,9 @@ def _run_interactive(debug: bool = False) -> None:
     # Voice engine — lazily initialised when user types 'voice on'
     _voice: Optional[VoiceEngine] = None
 
+    # Vision system — lazily initialised on first vision command
+    _vision_sys = None
+
     if debug:
         print(yellow("  [DEBUG MODE ON]\n"))
 
@@ -1424,6 +1451,138 @@ def _run_interactive(debug: bool = False) -> None:
         if lower == "speak":
             print(yellow("\n  Usage: speak <text>"))
             print(dim("  Example: speak hello from orbit\n"))
+            continue
+
+        # ── VISION commands — bypass NLP, route directly to VisionSystem ────
+        # Lazy singleton: created on first vision command, reused after.
+        def _get_vision():
+            nonlocal _vision_sys
+            if _vision_sys is None:
+                try:
+                    from modules.vision import VisionSystem
+                    _vision_sys = VisionSystem()
+                except ImportError as _ie:
+                    print(red(f"\n  [VISION] Missing dependency: {_ie}"))
+                    print(yellow("  Install vision deps: pip install mss Pillow easyocr pygetwindow opencv-python\n"))
+            return _vision_sys
+
+        if lower in ("screenshot", "capture screen", "take screenshot"):
+            vs = _get_vision()
+            if vs:
+                try:
+                    _, path = vs.capture_screen()
+                    print(cyan(f"\n  [VISION] Screenshot saved → {path}\n"))
+                except Exception as e:
+                    print(red(f"\n  [VISION] Screenshot failed: {e}\n"))
+            continue
+
+        if lower in ("what is on screen", "what's on screen",
+                     "summarize screen", "describe screen",
+                     "describe what you see", "what do you see",
+                     "what can you see"):
+            vs = _get_vision()
+            if vs:
+                try:
+                    result = vs.summarize_screen()
+                    print(cyan(f"\n  [VISION] Screen type: {result['content_type']}"))
+                    print(bold(f"  {result['summary']}"))
+                    if result.get("visible_text"):
+                        print(dim("\n  Visible text (top matches):"))
+                        for t in result["visible_text"][:8]:
+                            print(dim(f"    · {t}"))
+                    print()
+                except Exception as e:
+                    print(red(f"\n  [VISION] Summarize failed: {e}\n"))
+            continue
+
+        if lower in ("read screen", "read the screen", "read this error",
+                     "extract text", "ocr screen"):
+            vs = _get_vision()
+            if vs:
+                try:
+                    regions = vs.extract_text()
+                    print(cyan(f"\n  [VISION] OCR detected {len(regions)} text regions:"))
+                    for r in regions[:20]:
+                        bar = "█" * int(r.confidence * 10)
+                        print(f"    [{bar:<10}] {r.confidence:.0%}  {r.text!r}")
+                    print()
+                except Exception as e:
+                    print(red(f"\n  [VISION] OCR failed: {e}\n"))
+            continue
+
+        if lower in ("list windows", "list open windows",
+                     "what windows are open", "show windows"):
+            vs = _get_vision()
+            if vs:
+                try:
+                    windows = vs.list_windows()
+                    if not windows:
+                        print(yellow("\n  [VISION] No visible windows found.\n"))
+                    else:
+                        print(cyan(f"\n  [VISION] {len(windows)} window(s) open:"))
+                        for w in windows:
+                            flag = bold(" ← ACTIVE") if w.is_active else ""
+                            print(f"    · {w.title!r}  ({w.width}×{w.height}){flag}")
+                        print()
+                except Exception as e:
+                    print(red(f"\n  [VISION] Window list failed: {e}\n"))
+            continue
+
+        if lower.startswith("find text "):
+            query = raw[10:].strip()
+            vs = _get_vision()
+            if vs and query:
+                try:
+                    matches = vs.find_text_on_screen(query)
+                    if not matches:
+                        print(yellow(f"\n  [VISION] Text {query!r} not found on screen.\n"))
+                    else:
+                        print(cyan(f"\n  [VISION] Found {len(matches)} match(es) for {query!r}:"))
+                        for m in matches[:5]:
+                            print(f"    · {m.text!r}  conf={m.confidence:.0%}  center={m.center}")
+                        print()
+                except Exception as e:
+                    print(red(f"\n  [VISION] Find text failed: {e}\n"))
+            elif not query:
+                print(yellow("\n  Usage: find text <query>\n"))
+            continue
+
+        if lower.startswith("click text "):
+            query = raw[11:].strip()
+            vs = _get_vision()
+            if vs and query:
+                try:
+                    result = vs.click_text(query)
+                    status = result.get("status", "?")
+                    msg    = result.get("message", "")
+                    if status == "success":
+                        coords = result.get("coordinates", [])
+                        print(cyan(f"\n  [VISION] Clicked {query!r} at {coords}\n"))
+                    else:
+                        print(yellow(f"\n  [VISION] Click {status}: {msg}\n"))
+                except Exception as e:
+                    print(red(f"\n  [VISION] Click failed: {e}\n"))
+            elif not query:
+                print(yellow("\n  Usage: click text <label>\n"))
+            continue
+
+        # ── vision debug [<query>] ─────────────────────────────────────────
+        if lower == "vision debug" or lower.startswith("vision debug "):
+            dbq = raw[12:].strip() if lower.startswith("vision debug ") else None
+            vs  = _get_vision()
+            if vs:
+                try:
+                    result = vs.debug_screen(query=dbq)
+                    if result["status"] == "success":
+                        print(cyan(f"\n  [VISION] Debug screenshot saved:"))
+                        print(bold(f"  {result['debug_image']}"))
+                        print(dim(f"  {result['ocr_regions']} regions annotated"
+                                  + (f", {result['matches']} match(es) for {dbq!r}"
+                                     if dbq else "") + "\n"))
+                    else:
+                        print(red(f"\n  [VISION] Debug failed: {result.get('message')}\n"))
+                except Exception as e:
+                    print(red(f"\n  [VISION] Debug failed: {e}\n"))
             continue
 
         if lower == "help":

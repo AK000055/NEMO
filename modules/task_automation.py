@@ -100,6 +100,7 @@ class TaskAutomationEngine:
         # Lazy module instances — created on first use
         self._browser_instance = None   # BrowserAutomation
         self._file_instance    = None   # FileManager
+        self._vision_instance  = None   # VisionSystem
         # system_control is a flat module (functions, not class) — imported on demand
 
         # Module dispatcher table: maps module name -> callable resolver
@@ -107,6 +108,7 @@ class TaskAutomationEngine:
             "browser": self._call_browser,
             "file":    self._call_file,
             "system":  self._call_system,
+            "vision":  self._call_vision,
         }
 
     # ── Module dispatchers ────────────────────────────────────────────────────
@@ -188,6 +190,21 @@ class TaskAutomationEngine:
                     }
 
         return fn(**params)
+
+    def _call_vision(self, action: str, params: dict) -> Any:
+        """Route to VisionSystem. Instance reused across all calls."""
+        if self._vision_instance is None:
+            from modules.vision import VisionSystem
+            self._vision_instance = VisionSystem()
+        vs = self._vision_instance
+        method = getattr(vs, action, None)
+        if method is None:
+            raise AttributeError(
+                f"VisionSystem has no method '{action}'. "
+                f"Available: capture_screen, extract_text, list_windows, "
+                f"find_text_on_screen, click_text, summarize_screen"
+            )
+        return method(**params)
 
 
     # ── Core execution ────────────────────────────────────────────────────────

@@ -108,6 +108,34 @@ _INTENT_TABLE: List[Tuple[str, str, str, List[str]]] = [
     ("open_application", "system",  "open_application",
      ["open", "launch", "start", "run"]),
 
+    # ── VISION — placed BEFORE open_application so 'find'/'click' aren't swallowed ──
+    ("vision_summarize", "vision", "summarize_screen",
+     ["what is on screen", "what's on screen", "summarize screen",
+      "describe screen", "describe what you see", "what do you see",
+      "describe the screen", "what can you see"]),
+
+    ("vision_ocr",       "vision", "extract_text",
+     ["read this error", "read the screen", "read the text",
+      "extract text", "what does it say", "ocr the screen", "read text"]),
+
+    ("vision_windows",   "vision", "list_windows",
+     ["list open windows", "list windows", "what windows are open",
+      "show open apps", "show windows"]),
+
+    ("vision_find",      "vision", "find_text_on_screen",
+     ["find text", "find on screen", "locate text", "where is the",
+      "locate the", "find the button"]),
+
+    ("vision_click",     "vision", "click_text",
+     ["click the", "click on", "press the", "click text", "click button"]),
+
+    ("vision_capture",   "vision", "capture_screen",
+     ["take screenshot", "screenshot", "capture screen", "snap screen"]),
+
+    ("vision_debug",     "vision", "debug_screen",
+     ["vision debug", "debug screen", "debug vision", "annotate screen",
+      "show ocr boxes", "show ocr regions", "annotate ocr"]),
+
     # ── FILE ──────────────────────────────────────────────────────────────────
     ("create_folder",    "file",    "create_folder",
      ["create folder", "make folder", "new folder", "mkdir",
@@ -400,6 +428,14 @@ class NLPWorkflowParser:
             "delete_file":       self._extract_path,
             "move_file":         self._extract_move_paths,
             "list_directory":    self._extract_path,
+            # Vision intents
+            "vision_summarize":  lambda f, i: ({},                    "Summarize screen"),
+            "vision_ocr":        lambda f, i: ({},                    "Read screen text (OCR)"),
+            "vision_windows":    lambda f, i: ({},                    "List open windows"),
+            "vision_capture":    lambda f, i: ({},                    "Capture screenshot"),
+            "vision_debug":      self._extract_vision_query,
+            "vision_find":       self._extract_vision_query,
+            "vision_click":      self._extract_vision_query,
         }
         handler = dispatch.get(intent_key)
         if handler:
@@ -533,6 +569,26 @@ class NLPWorkflowParser:
             src   = parts[0] if parts else "source"
             dst   = parts[1] if len(parts) > 1 else "destination"
         return {"src": src, "dst": dst}, f"Move '{src}' → '{dst}'"
+
+    # ── Vision query (find / click target) ───────────────────────────────────
+
+    def _extract_vision_query(self, fragment: str, intent_key: str) -> Tuple[dict, str]:
+        """Extract the search query from 'find text <query>' / 'click the <label>'."""
+        # Strip leading vision verb phrases
+        cleaned = re.sub(
+            r"^(find\s+text|find\s+on\s+screen|find\s+the|locate\s+text"
+            r"|locate\s+the|where\s+is\s+the|where\s+is"
+            r"|click\s+the|click\s+on|click\s+text|press\s+the|click)\s*",
+            "", fragment, flags=re.IGNORECASE
+        ).strip()
+
+        query = self._remove_noise(cleaned) or fragment
+
+        if intent_key == "vision_find":
+            return {"query": query}, f"Find text: '{query}'"
+        elif intent_key == "vision_click":
+            return {"query": query}, f"Click: '{query}'"
+        return {"query": query}, f"Vision: '{query}'"
 
     # ── Fallback ──────────────────────────────────────────────────────────────
 

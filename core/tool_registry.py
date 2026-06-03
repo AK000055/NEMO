@@ -58,6 +58,7 @@ class Category(str, Enum):
     FILE       = "file"
     AUTOMATION = "automation"
     AI         = "ai"
+    VISION     = "vision"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -766,6 +767,114 @@ def _build_registry() -> ToolRegistry:
         aliases     = ["copy", "cp", "duplicate file"],
         examples    = ["copy report.pdf to D:/backup"],
         tags        = ["copy", "duplicate", "file", "backup"],
+    ))
+
+    # ── VISION tools ──────────────────────────────────────────────────────────
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_capture",
+        module      = "vision",
+        action      = "capture_screen",
+        description = "Capture the current desktop screenshot and save it to a temp file.",
+        category    = Category.VISION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("monitor", "int", required=False, default=1,
+                      description="Monitor index (1=primary, 0=all)"),
+        ],
+        aliases     = ["screenshot", "capture screen", "take screenshot",
+                       "snap screen", "screen capture"],
+        examples    = ["take a screenshot", "capture the screen"],
+        tags        = ["screenshot", "capture", "screen", "image", "vision"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_ocr",
+        module      = "vision",
+        action      = "extract_text",
+        description = "Run OCR on the current screen and return all detected text blocks with confidence scores.",
+        category    = Category.VISION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("min_confidence", "float", required=False, default=0.3,
+                      description="Minimum OCR confidence to keep (0.0–1.0)"),
+        ],
+        aliases     = ["ocr", "read screen", "read this error", "extract text",
+                       "what does it say", "read the screen", "read text"],
+        examples    = ["read this error", "extract text from screen", "ocr the screen"],
+        tags        = ["ocr", "text", "read", "extract", "vision", "screen"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_windows",
+        module      = "vision",
+        action      = "list_windows",
+        description = "List all currently visible desktop windows with titles and dimensions.",
+        category    = Category.VISION,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["list windows", "list open windows", "what windows are open",
+                       "show windows", "show open apps", "open windows"],
+        examples    = ["list open windows", "what windows are open", "show windows"],
+        tags        = ["windows", "list", "apps", "open", "desktop", "vision"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_find",
+        module      = "vision",
+        action      = "find_text_on_screen",
+        description = "Search the screen via OCR for a specific text string and return its location.",
+        category    = Category.VISION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("query", "str", required=True,
+                      description="Text string to locate on screen"),
+            ParamSpec("case_sensitive", "bool", required=False, default=False,
+                      description="Case-sensitive matching"),
+        ],
+        aliases     = ["find text", "find on screen", "locate text", "where is",
+                       "find the", "locate"],
+        examples    = ["find text github", "locate the search bar",
+                       "where is the download button"],
+        tags        = ["find", "locate", "text", "search", "screen", "vision"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_click",
+        module      = "vision",
+        action      = "click_text",
+        description = (
+            "[DANGEROUS] Locate text on screen via OCR and move the mouse to click it. "
+            "Enforces confidence threshold, ambiguity checks, and click cooldown."
+        ),
+        category    = Category.VISION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("query", "str", required=True,
+                      description="Text to locate and click"),
+            ParamSpec("force", "bool", required=False, default=False,
+                      description="If True, click first match even if multiple exist"),
+        ],
+        aliases     = ["click", "click on", "press the", "click the",
+                       "click text", "click button"],
+        examples    = ["click the search bar", "click search", "press OK"],
+        tags        = ["click", "press", "interact", "ui", "mouse", "vision"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "vision_summarize",
+        module      = "vision",
+        action      = "summarize_screen",
+        description = "Capture and OCR the current screen, then produce a heuristic summary of visible content.",
+        category    = Category.VISION,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["what is on screen", "what's on screen", "summarize screen",
+                       "what do you see", "describe screen", "describe what you see",
+                       "describe the screen", "what can you see"],
+        examples    = ["what is on screen", "summarize this page",
+                       "describe what you see"],
+        tags        = ["summarize", "describe", "screen", "vision", "what"],
     ))
 
     return r
