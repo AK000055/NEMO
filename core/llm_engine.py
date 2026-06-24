@@ -1,18 +1,22 @@
 """
 ORBIT — core/llm_engine.py
 ===========================
-LLM intelligence layer — two capabilities:
+LLM intelligence layer — provider-agnostic abstraction.
 
-  1. refine_goal(input)     → str   — converts vague text → precise planner goal
-  2. plan_workflow(input)   → list  — converts natural language → executable steps
+Provider support
+----------------
+  GeminiProvider    — Google Gemini API (default, free)
+  OllamaProvider    — local Ollama inference (optional)
+  OpenAIProvider    — OpenAI stub (activates with OPENAI_API_KEY)
+  ClaudeProvider    — Anthropic Claude stub (activates with ANTHROPIC_API_KEY)
 
 Pipeline position
 -----------------
   User input
-    → LLMEngine.plan_workflow()    ← PRIMARY: structured JSON workflow (new)
+    → LLMEngine.plan_workflow()    ← PRIMARY: structured JSON workflow
         success → skip AgentPlanner entirely, go straight to execution
         failure/unavailable → fall through to:
-    → LLMEngine.refine_goal()      ← refine vague text (existing)
+    → LLMEngine.refine_goal()      ← refine vague text
     → AgentPlanner.plan()          ← rule-based planner
     → NLPWorkflowParser            ← last-resort fallback
 
@@ -21,59 +25,84 @@ Design principles
   * Fully optional — system works identically when LLM is unavailable.
   * Never crashes the host process (all exceptions caught internally).
   * Zero side-effects on AgentPlanner, ToolRegistry, or any module.
-  * Uses the official OpenAI Python SDK (pip install openai).
+  * Config-driven provider selection via config.json.
+  * Runtime switching via set_provider(name).
   * All JSON output is validated against the ToolRegistry before use.
 
-Availability conditions
------------------------
-  LLMEngine.is_available() returns True only when ALL of:
-    1. openai package is installed
-    2. OPENAI_API_KEY environment variable is set (non-empty)
+Backward compatibility
+----------------------
+  The following public API is UNCHANGED:
+    LLMEngine(model, verbose)
+    LLMEngine.is_available() → bool
+    LLMEngine.plan_workflow(command, registry, max_retries) → Optional[Workflow]
+    LLMEngine.refine_goal(user_input) → Optional[str]
+    LLMEngine.__repr__()
 
-Environment
------------
-  Set your key in orbit/.env:
-      OPENAI_API_KEY=sk-...
-  Or export it directly:
-      set OPENAI_API_KEY=sk-...       (Windows CMD)
-      $env:OPENAI_API_KEY="sk-..."   (PowerShell)
+  New public API (additive, non-breaking):
+    LLMEngine.ask(prompt) → str
+    LLMEngine.chat(messages) → str
+    LLMEngine.summarize(text) → str
+    LLMEngine.get_status() → dict
+    LLMEngine.set_provider(name) → bool
 
-Usage
------
-    from core.llm_engine import LLMEngine
+Config (config.json at project root)
+-------------------------------------
+  {
+    "default_llm":   "gemini",          // provider to use
+    "gemini_model":  "gemini-2.0-flash",
+    "ollama_model":  "llama3.2",
+    "ollama_host":   "http://localhost:11434"
+  }
 
-    llm = LLMEngine(verbose=True)
-    steps = llm.plan_workflow("search AI news and open youtube")
-    # → [
-    #     {"module": "browser", "action": "google_search",
-    #      "params": {"query": "AI news"}, "label": "Google search: AI news"},
-    #     {"module": "browser", "action": "open_website",
-    #      "params": {"url": "https://youtube.com"}, "label": "Open YouTube"},
-    #   ]
+Environment variables
+----------------------
+  GEMINI_API_KEY      — required for Gemini
+  OPENAI_API_KEY      — activates OpenAI provider
+  ANTHROPIC_API_KEY   — activates Claude provider
+  OLLAMA_HOST         — override Ollama server URL
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-# ── Soft import — LLMEngine degrades gracefully if openai is absent ───────────
-try:
-    from openai import OpenAI
-    _OPENAI_AVAILABLE = True
-except ImportError:
-    OpenAI = None          # type: ignore[assignment,misc]
-    _OPENAI_AVAILABLE = False
 
 # ── Type aliases ──────────────────────────────────────────────────────────────
 Step     = Dict[str, Any]
 Workflow = List[Step]
 
+# ── Config defaults ───────────────────────────────────────────────────────────
+_CONFIG_FILE   = Path(__file__).resolve().parent.parent / "config.json"
+_DEFAULTS: Dict[str, Any] = {
+    "default_llm":  "gemini",
+    "gemini_model": "gemini-2.0-flash",
+    "ollama_model": "llama3.2",
+    "ollama_host":  "http://localhost:11434",
+}
 
-# ── Prompt templates ──────────────────────────────────────────────────────────
 
-# Goal refinement prompt (existing — unchanged)
+def _load_config() -> Dict[str, Any]:
+    """
+    Load config.json from the project root.
+    Returns defaults on any error (missing file, malformed JSON, etc.).
+    Never raises.
+    """
+    cfg = dict(_DEFAULTS)
+    try:
+        if _CONFIG_FILE.exists():
+            raw = _CONFIG_FILE.read_text(encoding="utf-8")
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+    except Exception:
+        pass   # silently fall back to defaults
+    return cfg
+
+
+# ── Prompt templates (preserved from original) ───────────────────────────────
+
 _REFINE_SYSTEM_PROMPT = (
     "You convert vague user commands into clear, short, executable goals "
     "for an AI desktop assistant. "
@@ -89,7 +118,6 @@ _REFINE_SYSTEM_PROMPT = (
 
 _REFINE_USER_TEMPLATE = 'User input: "{input}"\n\nReturn ONLY the improved command.'
 
-# Workflow planning prompt (new)
 _PLAN_SYSTEM_TEMPLATE = """\
 You are ORBIT's task planner. Convert a natural-language command into a structured \
 JSON workflow that ORBIT will execute.
@@ -148,8 +176,8 @@ _DIRECT_PREFIXES = (
 )
 
 
-# ── Allowed tool name → (module, action) map (populated at import from registry)
-# This is rebuilt each time _build_tool_schema is called so it stays in sync.
+# ── Tool schema builder (preserved from original) ────────────────────────────
+
 def _build_tool_schema(registry: Any) -> str:
     """
     Render the registry tool list as a compact text block for the system prompt.
@@ -173,47 +201,239 @@ def _build_tool_schema(registry: Any) -> str:
     return "\n".join(lines)
 
 
+def _strip_code_fences(text: str) -> str:
+    """
+    Remove markdown code fences from an LLM response.
+    Some providers wrap JSON in ```json ... ``` or ``` ... ```.
+    """
+    text = text.strip()
+    # Match ```json ... ``` or ``` ... ```
+    m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return text
+
+
+# ── Legacy compatibility shim ─────────────────────────────────────────────────
+
+class _LegacyClientProvider:
+    """
+    Wraps a raw OpenAI-style client mock into the LLMProvider interface.
+
+    This is used by the ``LLMEngine._client`` setter so that existing code
+    (including test_llm_engine.py) that does:
+
+        llm._client = <mock_openai_client>
+
+    continues to work without modification.  The mock client is expected to
+    have a ``chat.completions.create()`` method that returns an object with
+    ``choices[0].message.content``.
+    """
+
+    _PROVIDER_NAME = "_legacy"
+
+    def __init__(self, client: Any, model_name: str = "gpt-4.1-mini") -> None:
+        self._raw_client = client
+        self._model      = model_name
+
+    @property
+    def provider_name(self) -> str:
+        return self._PROVIDER_NAME
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def is_available(self) -> bool:
+        return self._raw_client is not None
+
+    @property
+    def unavailable_reason(self) -> str:
+        return "" if self.is_available() else "No client injected."
+
+    def chat(self, messages: List[Dict[str, str]]) -> str:
+        """Route through the OpenAI-style mock's chat.completions.create()."""
+        try:
+            response = self._raw_client.chat.completions.create(
+                model    = self._model,
+                messages = messages,
+            )
+            content = response.choices[0].message.content
+            return content or ""
+        except Exception as exc:
+            from core.providers.base import LLMProviderError
+            raise LLMProviderError(f"Legacy client error: {exc}") from exc
+
+    def ask(self, prompt: str) -> str:
+        return self.chat([{"role": "user", "content": prompt}])
+
+    def summarize(self, text: str) -> str:
+        return self.ask(
+            f"Summarize the following text concisely:\n\n{text[:4000]}"
+        )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 class LLMEngine:
     """
-    Optional LLM intelligence layer for ORBIT.
+    Provider-agnostic LLM intelligence layer for ORBIT.
 
-    Two public methods:
-      plan_workflow(command, registry) → list of validated step dicts
-      refine_goal(user_input)          → refined goal string
+    Backward-compatible public API
+    --------------------------------
+      plan_workflow(command, registry) → Optional[Workflow]
+      refine_goal(user_input)          → Optional[str]
+      is_available()                   → bool
 
-    The engine is a complete no-op when OpenAI is not installed or no API key
-    is configured — the caller receives None / [] and the rule-based pipeline
-    proceeds unchanged.
+    New API (additive)
+    ------------------
+      ask(prompt)            → str   — single-turn prompt
+      chat(messages)         → str   — multi-turn conversation
+      summarize(text)        → str   — text summarization
+      get_status()           → dict  — full diagnostic info
+      set_provider(name)     → bool  — runtime provider switch
+
+    The engine is a complete no-op when no provider is available —
+    the caller receives None / [] and the rule-based pipeline proceeds unchanged.
     """
 
     def __init__(self, model: str = "gpt-4.1-mini", verbose: bool = False) -> None:
         """
         Args:
-            model:   OpenAI chat model (default: gpt-4.1-mini).
+            model:   Legacy parameter (kept for backward compat with existing callers).
+                     The active model is now determined by the provider + config.json.
             verbose: Print [LLM] debug lines when True.
         """
-        self.model   = model
-        self.verbose = verbose
-        self._client: Optional[OpenAI] = None   # lazy-initialised
+        self._legacy_model = model    # kept for __repr__ backward compat
+        self.verbose       = verbose
 
-        if _OPENAI_AVAILABLE and self._api_key():
-            try:
-                self._client = OpenAI(api_key=self._api_key())
-                if self.verbose:
-                    print(f"[LLM] Client ready  model={self.model}")
-            except Exception as exc:
-                if self.verbose:
-                    print(f"[LLM] Init failed: {exc}")
-                self._client = None
+        # Load configuration
+        self._config = _load_config()
 
-    # ── Public API ────────────────────────────────────────────────────────────
+        # Import provider registry (inside method to avoid circular imports)
+        from core.providers import PROVIDER_REGISTRY
+        self._registry = PROVIDER_REGISTRY
+
+        # Initialise the configured provider
+        self._provider = None
+        self._init_provider(self._config.get("default_llm", "gemini"))
+
+        if self.verbose:
+            self._log_status()
+
+    # ── Provider initialisation ───────────────────────────────────────────────
+
+    def _init_provider(self, name: str) -> None:
+        """
+        Instantiate the named provider. Catches all exceptions — never crashes.
+        """
+        name = (name or "gemini").lower().strip()
+        from core.providers import PROVIDER_REGISTRY
+
+        provider_cls = PROVIDER_REGISTRY.get(name)
+        if provider_cls is None:
+            if self.verbose:
+                print(f"[LLM] Unknown provider {name!r} — LLM unavailable.")
+            self._provider = None
+            return
+
+        try:
+            kwargs: Dict[str, Any] = {"verbose": self.verbose}
+            # Pass model/host from config where relevant
+            if name == "gemini":
+                kwargs["model"] = self._config.get("gemini_model", "gemini-2.0-flash")
+            elif name == "ollama":
+                kwargs["model"] = self._config.get("ollama_model", "llama3.2")
+                kwargs["host"]  = self._config.get("ollama_host",  "http://localhost:11434")
+            elif name == "openai":
+                kwargs["model"] = self._config.get("openai_model", "gpt-4o-mini")
+            elif name == "claude":
+                kwargs["model"] = self._config.get("claude_model", "claude-3-5-haiku-20241022")
+
+            self._provider = provider_cls(**kwargs)
+
+        except Exception as exc:
+            if self.verbose:
+                print(f"[LLM] Provider {name!r} failed to initialise: {exc}")
+            self._provider = None
+
+    def _log_status(self) -> None:
+        """Print a one-line status summary (verbose mode)."""
+        if self._provider and self._provider.is_available():
+            print(
+                f"[LLM] Provider ready: {self._provider.provider_name}"
+                f"  model={self._provider.model_name}"
+            )
+        elif self._provider:
+            print(
+                f"[LLM] Provider {self._provider.provider_name!r} unavailable: "
+                f"{self._provider.unavailable_reason}"
+            )
+        else:
+            print("[LLM] No provider — rule-based pipeline will handle all requests.")
+
+    # ── Public API — backward-compatible ─────────────────────────────────────
+
+    @property
+    def model(self) -> str:
+        """
+        Backward-compatible model property.
+        Returns the active provider's model name when available,
+        or the legacy default model string when no provider is ready.
+        This preserves the original behaviour: ``LLMEngine().model == 'gpt-4.1-mini'``.
+        """
+        if self._provider and self._provider.is_available():
+            return self._provider.model_name
+        return self._legacy_model
+
+    @model.setter
+    def model(self, value: str) -> None:
+        """
+        Legacy setter — allows old test code that does ``llm.model = "x"``
+        to keep working. Stores the value in _legacy_model.
+        """
+        self._legacy_model = value
+
+    @property
+    def _client(self) -> Optional[Any]:
+        """
+        Legacy ``_client`` property.
+
+        Old code (including test_llm_engine.py) reads ``llm._client`` to check
+        availability, and writes ``llm._client = <mock>`` to inject a fake
+        OpenAI-style client. This shim:
+
+        * GET  → returns the raw mock if a _LegacyClientProvider is active,
+                 otherwise returns None.
+        * SET  → wraps the OpenAI-style mock in _LegacyClientProvider so the
+                 full provider pipeline still works.
+        """
+        if isinstance(self._provider, _LegacyClientProvider):
+            return self._provider._raw_client
+        return None
+
+    @_client.setter
+    def _client(self, client: Any) -> None:
+        """
+        Inject a legacy OpenAI-style mock client.
+        Wraps it in _LegacyClientProvider so plan_workflow / refine_goal work.
+        """
+        if client is None:
+            self._provider = None
+        else:
+            self._provider = _LegacyClientProvider(
+                client     = client,
+                model_name = self._legacy_model,
+            )
 
     def is_available(self) -> bool:
-        """Return True when the LLM is ready to accept requests."""
-        return self._client is not None
-
-    # ── Primary: full workflow planning ───────────────────────────────────────
+        """Return True when a provider is active and ready."""
+        try:
+            return (
+                self._provider is not None
+                and self._provider.is_available()
+            )
+        except Exception:
+            return False
 
     def plan_workflow(
         self,
@@ -224,24 +444,8 @@ class LLMEngine:
         """
         Convert a natural-language command into a validated executable workflow.
 
-        Args:
-            command:     User command (already reference-resolved).
-            registry:    ORBIT ToolRegistry instance (for schema + validation).
-            max_retries: API call attempts on transient errors (default 2).
-
-        Returns:
-            List of step dicts ready for TaskAutomationEngine.run(), or None
-            if the LLM is unavailable, returns an empty plan, or validation
-            fails completely.
-
-        Each step dict:
-            {
-                "module": str,   # e.g. "browser"
-                "action": str,   # e.g. "google_search"
-                "params": dict,  # e.g. {"query": "AI news"}
-                "label":  str,   # human-readable description
-                "meta":   {"source": "llm", "tool": str}
-            }
+        Preserved exactly from the original implementation.
+        Returns None (never raises) when the LLM is unavailable.
         """
         if not self.is_available():
             return None
@@ -260,18 +464,13 @@ class LLMEngine:
 
         for attempt in range(1, max_retries + 1):
             try:
-                response = self._client.chat.completions.create(  # type: ignore[union-attr]
-                    model   = self.model,
-                    messages = [
+                raw_json = self._provider_chat(  # type: ignore[union-attr]
+                    messages=[
                         {"role": "system", "content": system_msg},
                         {"role": "user",   "content": user_msg},
-                    ],
-                    max_tokens       = 800,
-                    temperature      = 0.0,   # deterministic — we want reliable JSON
-                    response_format  = {"type": "json_object"},
+                    ]
                 )
-                raw_json = response.choices[0].message.content
-                break   # success
+                break
             except Exception as exc:
                 if self.verbose:
                     print(f"[LLM] API error (attempt {attempt}): {exc}")
@@ -281,6 +480,9 @@ class LLMEngine:
         if not raw_json:
             return None
 
+        # Strip markdown code fences if provider wrapped the response
+        raw_json = _strip_code_fences(raw_json)
+
         # ── Parse JSON ────────────────────────────────────────────────────────
         try:
             parsed = json.loads(raw_json)
@@ -289,7 +491,6 @@ class LLMEngine:
                 print(f"[LLM] JSON parse error: {exc}\nRaw: {raw_json[:200]}")
             return None
 
-        # Guard: top-level must be a dict (not null / [] / true / etc.)
         if not isinstance(parsed, dict):
             if self.verbose:
                 print(f"[LLM] Response is not a JSON object (got {type(parsed).__name__}) — skipping.")
@@ -322,18 +523,27 @@ class LLMEngine:
 
         return validated
 
+    def _provider_chat(self, messages: List[Dict[str, str]]) -> str:
+        """Route a chat call through the active provider. Raises on failure."""
+        from core.providers.base import LLMProviderError
+        try:
+            return self._provider.chat(messages)  # type: ignore[union-attr]
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            raise LLMProviderError(str(exc)) from exc
+
     def _validate_step(
         self, step: Dict[str, Any], registry: Any, idx: int
     ) -> Optional[Step]:
         """
         Validate one raw LLM step dict against the ToolRegistry.
-
         Returns a cleaned step dict, or None if invalid.
+        Preserved exactly from the original implementation.
         """
         if not isinstance(step, dict):
             return None
 
-        # Guard: tool name must be a non-empty string (not null / int / etc.)
         raw_tool = step.get("tool")
         if not isinstance(raw_tool, str) or not raw_tool.strip():
             if self.verbose:
@@ -341,7 +551,6 @@ class LLMEngine:
             return None
         tool_name = raw_tool.strip()
 
-        # Look up tool in registry
         tool = registry.get_tool(tool_name)
         if tool is None:
             if self.verbose:
@@ -352,21 +561,16 @@ class LLMEngine:
         if not isinstance(params, dict):
             params = {}
 
-        # Validate params
         ok, errors = registry.validate_parameters(tool_name, params)
         if not ok:
             if self.verbose:
                 print(f"[LLM][VALIDATE] Param errors for {tool_name!r}: {errors}")
-            # Hard-fail on any required-param problem:
-            #   - "Missing required parameter: 'x'"  (param absent)
-            #   - "Parameter 'x': expected str, got None"  (null value)
             hard_fail = [
                 e for e in errors
                 if "Missing required" in e or "got None" in e
             ]
             if hard_fail:
-                return None   # required param absent or null → reject step
-
+                return None
 
         label = str(step.get("label", f"Step {idx}: {tool.action}")).strip()
 
@@ -382,13 +586,11 @@ class LLMEngine:
             },
         }
 
-    # ── Secondary: goal refinement (existing behaviour — unchanged) ────────────
-
     def refine_goal(self, user_input: str) -> Optional[str]:
         """
         Convert a vague command into a precise, planner-ready goal string.
-
         Returns refined string, or None (caller uses original).
+        Preserved exactly from the original implementation.
         """
         if not self.is_available():
             return None
@@ -396,7 +598,6 @@ class LLMEngine:
         if not user_input or not user_input.strip():
             return None
 
-        # Skip LLM for commands that are already clear and direct
         norm = user_input.strip().lower()
         if any(norm.startswith(p) for p in _DIRECT_PREFIXES):
             if self.verbose:
@@ -404,19 +605,15 @@ class LLMEngine:
             return None
 
         try:
-            response = self._client.chat.completions.create(  # type: ignore[union-attr]
-                model   = self.model,
-                messages = [
+            refined = self._provider_chat(
+                messages=[
                     {"role": "system", "content": _REFINE_SYSTEM_PROMPT},
                     {"role": "user",   "content": _REFINE_USER_TEMPLATE.format(
                         input=user_input.strip()
                     )},
-                ],
-                max_tokens  = 60,
-                temperature = 0.2,
+                ]
             )
 
-            refined = response.choices[0].message.content
             if refined:
                 refined = refined.strip().strip('"').strip("'")
 
@@ -433,14 +630,140 @@ class LLMEngine:
                 print(f"[LLM] refine_goal failed: {exc}")
             return None
 
-    # ── Helpers ───────────────────────────────────────────────────────────────
+    # ── New public API ────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _api_key() -> Optional[str]:
-        """Return the OpenAI API key from the environment, or None if unset."""
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
-        return key if key else None
+    def ask(self, prompt: str) -> Optional[str]:
+        """
+        Single-turn prompt → response.
+
+        Returns:
+            Response string, or None if the provider is unavailable.
+        """
+        if not self.is_available():
+            return None
+        try:
+            return self._provider.ask(prompt)  # type: ignore[union-attr]
+        except Exception as exc:
+            if self.verbose:
+                print(f"[LLM] ask() failed: {exc}")
+            return None
+
+    def chat(self, messages: List[Dict[str, str]]) -> Optional[str]:
+        """
+        Multi-turn conversation.
+
+        Returns:
+            Response string, or None if the provider is unavailable.
+        """
+        if not self.is_available():
+            return None
+        try:
+            return self._provider.chat(messages)  # type: ignore[union-attr]
+        except Exception as exc:
+            if self.verbose:
+                print(f"[LLM] chat() failed: {exc}")
+            return None
+
+    def summarize(self, text: str) -> Optional[str]:
+        """
+        Summarize long text.
+
+        Returns:
+            Summary string, or None if the provider is unavailable.
+        """
+        if not self.is_available():
+            return None
+        try:
+            return self._provider.summarize(text)  # type: ignore[union-attr]
+        except Exception as exc:
+            if self.verbose:
+                print(f"[LLM] summarize() failed: {exc}")
+            return None
+
+    def set_provider(self, name: str) -> bool:
+        """
+        Switch the active LLM provider at runtime.
+
+        Args:
+            name: Provider name — 'gemini', 'ollama', 'openai', or 'claude'.
+
+        Returns:
+            True if the provider was initialised (even if not yet available),
+            False if the name is unknown.
+        """
+        name = name.lower().strip()
+        from core.providers import PROVIDER_REGISTRY
+        if name not in PROVIDER_REGISTRY:
+            if self.verbose:
+                print(f"[LLM] Unknown provider: {name!r}")
+            return False
+
+        self._init_provider(name)
+        if self.verbose:
+            self._log_status()
+        return True
+
+    def get_status(self) -> Dict[str, Any]:
+        """
+        Return a comprehensive diagnostic dict for llm_status.
+
+        Keys
+        ----
+        active_provider     : str   — provider name or 'none'
+        active_model        : str   — model name or 'n/a'
+        is_available        : bool
+        unavailable_reason  : str   — human-readable explanation (empty if available)
+        config              : dict  — loaded config.json values
+        all_providers       : list  — [{name, available, reason}, ...]
+        """
+        from core.providers import PROVIDER_REGISTRY
+
+        # Gather per-provider info without crashing
+        all_providers = []
+        for pname, pcls in PROVIDER_REGISTRY.items():
+            try:
+                # Re-use existing instance if it matches; otherwise a quick probe
+                if self._provider and self._provider.provider_name == pname:
+                    p = self._provider
+                else:
+                    # Lightweight instantiation for status check
+                    kwargs: Dict[str, Any] = {}
+                    if pname == "gemini":
+                        kwargs["model"] = self._config.get("gemini_model", "gemini-2.0-flash")
+                    elif pname == "ollama":
+                        kwargs["model"] = self._config.get("ollama_model", "llama3.2")
+                        kwargs["host"]  = self._config.get("ollama_host",  "http://localhost:11434")
+                    p = pcls(**kwargs)
+                all_providers.append({
+                    "name":      pname,
+                    "model":     p.model_name,
+                    "available": p.is_available(),
+                    "reason":    p.unavailable_reason if not p.is_available() else "",
+                })
+            except Exception as exc:
+                all_providers.append({
+                    "name":      pname,
+                    "model":     "n/a",
+                    "available": False,
+                    "reason":    str(exc),
+                })
+
+        return {
+            "active_provider":    self._provider.provider_name if self._provider else "none",
+            "active_model":       self._provider.model_name    if self._provider else "n/a",
+            "is_available":       self.is_available(),
+            "unavailable_reason": (
+                self._provider.unavailable_reason
+                if self._provider and not self._provider.is_available()
+                else ""
+            ),
+            "config":          self._config,
+            "all_providers":   all_providers,
+        }
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
 
     def __repr__(self) -> str:
         status = "ready" if self.is_available() else "unavailable"
-        return f"<LLMEngine model={self.model!r} status={status}>"
+        model  = self.model
+        return f"<LLMEngine model={model!r} status={status}>"

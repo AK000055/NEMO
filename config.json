@@ -1,0 +1,6 @@
+{
+  "default_llm": "gemini",
+  "gemini_model": "gemini-2.0-flash",
+  "ollama_model": "llama3.2",
+  "ollama_host": "http://localhost:11434"
+}

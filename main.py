@@ -197,7 +197,13 @@ class ORBITRuntime:
                 ))
 
         if debug:
-            status = "ready" if self.llm.is_available() else "unavailable (no key / not installed)"
+            if self.llm.is_available():
+                status = f"ready  provider={self.llm._provider.provider_name}  model={self.llm.model}"
+            else:
+                reason = ""
+                if self.llm._provider:
+                    reason = f" — {self.llm._provider.unavailable_reason}"
+                status = f"unavailable{reason}"
             print(dim(f"  [LLM] {status}"))
             print(dim(f"  [MEMORY] {self.memory}"))
             print(dim(f"  [ROUTINE] {self.routine}"))
@@ -1556,6 +1562,14 @@ _HELP_TEXT = """
   listen                  One-shot listen without wake-word
   stop listening          Stop active one-shot listen
 
+  LLM Provider
+  --------------------------------------------------
+  llm_status              Show active provider, model, and availability
+  set llm gemini          Switch to Google Gemini (free, needs GEMINI_API_KEY)
+  set llm ollama          Switch to local Ollama (free, needs ollama serve)
+  set llm openai          Switch to OpenAI (needs OPENAI_API_KEY)
+  set llm claude          Switch to Anthropic Claude (needs ANTHROPIC_API_KEY)
+
   Vision Interface (Vision V1.1)
   --------------------------------------------------
   screenshot              Capture the current screen and save as PNG
@@ -1595,10 +1609,54 @@ _HELP_TEXT = """
 """
 
 
+def _print_llm_status(llm: "LLMEngine") -> None:
+    """Pretty-print the LLM provider status panel."""
+    try:
+        st = llm.get_status()
+    except Exception as exc:
+        print(red(f"\n  [LLM] Could not retrieve status: {exc}\n"))
+        return
+
+    print()
+    print(bold(cyan("  ┌─ ORBIT LLM Status ──────────────────────────────────────┐")))
+
+    # Active provider
+    pname  = st.get("active_provider", "none")
+    pmodel = st.get("active_model",    "n/a")
+    avail  = st.get("is_available",    False)
+    reason = st.get("unavailable_reason", "")
+    icon   = green("✔") if avail else yellow("⚠")
+    print(f"  │  Active provider : {bold(pname)}")
+    print(f"  │  Model           : {pmodel}")
+    print(f"  │  Status          : {icon}  {'ready' if avail else 'unavailable'}")
+    if reason:
+        print(yellow(f"  │  Why unavailable : {reason}"))
+
+    # Config
+    cfg = st.get("config", {})
+    print(dim("  │"))
+    print(dim(f"  │  config.json     : default_llm={cfg.get('default_llm','?')}"))
+
+    # All providers
+    print(dim("  │"))
+    print(dim("  │  Provider availability:"))
+    for p in st.get("all_providers", []):
+        p_icon   = green("✔") if p["available"] else red("✘")
+        p_detail = p["reason"] if not p["available"] else f"model={p['model']}"
+        print(f"  │    {p_icon} {p['name']:<10} {dim(p_detail)}")
+
+    print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
+    if not avail:
+        print(yellow("  ℹ  LLM features disabled — rule-based pipeline active."))
+        print(dim("     Set a provider key in orbit/.env and restart ORBIT."))
+    print()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Interactive CLI
 # ══════════════════════════════════════════════════════════════════════════════
 def _print_voice_status(voice: Optional["VoiceEngine"]) -> None:
+
     """Pretty-print VoiceEngine status (v2 — includes state machine + active voice)."""
     print()
     if voice is None:
@@ -2332,7 +2390,40 @@ def _run_interactive(debug: bool = False) -> None:
                 continue
             # else fall through to NLP handler below
 
+        # ── LLM provider commands ──────────────────────────────────────────
+        if lower.startswith("set llm "):
+            provider_name = raw[8:].strip().lower()
+            valid = ("gemini", "ollama", "openai", "claude")
+            if not provider_name:
+                print(yellow("\n  Usage: set llm <provider>"))
+                print(dim(f"  Providers: {', '.join(valid)}\n"))
+            elif provider_name not in valid:
+                print(red(f"\n  [LLM] Unknown provider: {provider_name!r}"))
+                print(dim(f"  Available: {', '.join(valid)}\n"))
+            else:
+                print(dim(f"\n  [LLM] Switching to {provider_name!r}…"))
+                ok = runtime.llm.set_provider(provider_name)
+                if ok:
+                    if runtime.llm.is_available():
+                        print(green(f"  [LLM] ✔  {provider_name} is ready"
+                                    f"  (model: {runtime.llm.model})\n"))
+                    else:
+                        st = runtime.llm.get_status()
+                        reason = st.get("unavailable_reason", "")
+                        print(yellow(f"  [LLM] ⚠  {provider_name} is not available."))
+                        if reason:
+                            print(yellow(f"     → {reason}"))
+                        print()
+                else:
+                    print(red(f"  [LLM] Could not switch to {provider_name!r}.\n"))
+            continue
+
+        if lower == "llm_status":
+            _print_llm_status(runtime.llm)
+            continue
+
         # ── Natural language command ───────────────────────────────────────
+
         print()
 
         # Parse preview
