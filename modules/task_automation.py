@@ -7,6 +7,7 @@ Supported modules in workflows:
     "browser"  → modules/browser_automation.py  (BrowserAutomation)
     "file"     → modules/file_manager.py        (FileManager)
     "system"   → modules/system_control.py      (open_application, shutdown, …)
+    "context"  → core/context_engine.py         (OrbitContextEngine)
 
 Step schema:
     {
@@ -101,6 +102,7 @@ class TaskAutomationEngine:
         self._browser_instance = None   # BrowserAutomation
         self._file_instance    = None   # FileManager
         self._vision_instance  = None   # VisionSystem
+        self._context_engine   = None   # OrbitContextEngine (injected after init)
         # system_control is a flat module (functions, not class) — imported on demand
 
         # Module dispatcher table: maps module name -> callable resolver
@@ -109,6 +111,7 @@ class TaskAutomationEngine:
             "file":    self._call_file,
             "system":  self._call_system,
             "vision":  self._call_vision,
+            "context": self._call_context,
         }
 
     # ── Module dispatchers ────────────────────────────────────────────────────
@@ -205,6 +208,81 @@ class TaskAutomationEngine:
                 f"find_text_on_screen, click_text, summarize_screen"
             )
         return method(**params)
+
+    def attach_context_engine(self, engine: Any) -> None:
+        """
+        Inject the OrbitContextEngine reference so that workflow steps with
+        module='context' can be dispatched correctly.
+
+        Call this once after ORBITRuntime is fully constructed::
+
+            engine.attach_context_engine(runtime.context_engine)
+        """
+        self._context_engine = engine
+
+    def _call_context(self, action: str, params: dict) -> Any:
+        """
+        Route to OrbitContextEngine.
+
+        Supported actions
+        -----------------
+          detect_current_activity  → ActivitySnapshot (formatted as dict)
+          detect_active_project    → Optional[ProjectSnapshot] (formatted as dict)
+          get_recent_actions       → list of ActionEntry dicts
+          summarize_context        → ContextReport headline string
+          suggest_next_actions     → list of suggestion strings
+          continue_work            → enriched planner context dict
+        """
+        if self._context_engine is None:
+            raise RuntimeError(
+                "Context Engine not attached. Call "
+                "TaskAutomationEngine.attach_context_engine(runtime.context_engine) "
+                "after constructing ORBITRuntime."
+            )
+
+        _VALID_ACTIONS = {
+            "detect_current_activity", "detect_active_project",
+            "get_recent_actions",      "summarize_context",
+            "suggest_next_actions",    "continue_work",
+        }
+        if action not in _VALID_ACTIONS:
+            raise AttributeError(
+                f"OrbitContextEngine has no action '{action}'. "
+                f"Available: {', '.join(sorted(_VALID_ACTIONS))}"
+            )
+
+        engine = self._context_engine
+
+        if action == "detect_current_activity":
+            snap = engine.detect_current_activity()
+            return snap.to_dict() if hasattr(snap, "to_dict") else vars(snap)
+
+        if action == "detect_active_project":
+            proj = engine.detect_active_project()
+            if proj is None:
+                return {"project": None, "message": "No active project detected."}
+            return proj.to_dict() if hasattr(proj, "to_dict") else vars(proj)
+
+        if action == "get_recent_actions":
+            n = params.get("n", 10)
+            actions = engine.get_recent_actions(int(n))
+            return [a.to_dict() if hasattr(a, "to_dict") else vars(a) for a in actions]
+
+        if action == "summarize_context":
+            report = engine.summarize_context()
+            return {
+                "headline":        report.headline,
+                "memory_snapshot": report.memory_snapshot,
+            }
+
+        if action == "suggest_next_actions":
+            return engine.suggest_next_actions()
+
+        if action == "continue_work":
+            return engine.build_planner_context()
+
+        # Should never reach here due to _VALID_ACTIONS guard above
+        raise AttributeError(f"Unhandled context action: {action!r}")
 
 
     # ── Core execution ────────────────────────────────────────────────────────

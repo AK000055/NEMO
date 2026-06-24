@@ -59,6 +59,7 @@ class Category(str, Enum):
     AUTOMATION = "automation"
     AI         = "ai"
     VISION     = "vision"
+    CONTEXT    = "context"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -374,10 +375,18 @@ class ToolRegistry:
             ``{"ok": bool, "verified": [str], "errors": [str]}``
         """
         # Module key → Python module path
+        # Note: "context" is validated separately (injected via attach_context_engine)
         _MODULE_MAP: Dict[str, str] = {
             "browser":  "modules.browser_automation",
             "file":     "modules.file_manager",
             "system":   "modules.system_control",
+        }
+        # Context tools are handled by OrbitContextEngine (injected at runtime,
+        # not a module-path import) — skip callable check but track as verified.
+        _CONTEXT_ACTIONS = {
+            "detect_current_activity", "detect_active_project",
+            "get_recent_actions",      "summarize_context",
+            "suggest_next_actions",    "continue_work",
         }
 
         verified: List[str] = []
@@ -386,6 +395,15 @@ class ToolRegistry:
         for tool in self._tools.values():
             mod_path = _MODULE_MAP.get(tool.module)
             label    = f"{tool.module}.{tool.action}  ({tool.name})"
+
+            # Context tools are dispatched via OrbitContextEngine (runtime-injected)
+            if tool.module == "context" and tool.action in _CONTEXT_ACTIONS:
+                msg = f"[TOOL VALIDATION] Verified (context): {label}"
+                _val_log.debug(msg)
+                if not silent:
+                    print(msg)
+                verified.append(tool.name)
+                continue
 
             if mod_path is None:
                 # Unknown module — skip callable check but warn
@@ -767,6 +785,135 @@ def _build_registry() -> ToolRegistry:
         aliases     = ["copy", "cp", "duplicate file"],
         examples    = ["copy report.pdf to D:/backup"],
         tags        = ["copy", "duplicate", "file", "backup"],
+    ))
+
+    # ── CONTEXT ENGINE tools ──────────────────────────────────────────────────
+    # These are dispatched via OrbitContextEngine.attach_context_engine().
+    # Registering them here ensures the LLM planner and AgentPlanner both see
+    # them as valid tools — preventing fallback to Vision for context queries.
+
+    r.register_tool(ToolDefinition(
+        name        = "context_activity",
+        module      = "context",
+        action      = "detect_current_activity",
+        description = (
+            "Detect what the user is currently doing — returns the active app, "
+            "task description, content type (code_editor/browser/terminal), "
+            "and a confidence score."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = [
+            "what am i doing", "what are you doing", "current activity",
+            "what is happening", "what am i up to", "detect activity",
+        ],
+        examples    = ["what am i doing", "what is happening"],
+        tags        = ["context", "activity", "current", "doing", "detect"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "context_project",
+        module      = "context",
+        action      = "detect_active_project",
+        description = (
+            "Identify the active coding project from the window title or browser URL. "
+            "Returns project name, path, language, and confidence."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = [
+            "what project am i working on", "what project am i on",
+            "active project", "current project", "what am i working on",
+            "which project", "what project", "detect project",
+        ],
+        examples    = ["what project am i working on", "detect project"],
+        tags        = ["context", "project", "working", "active", "detect"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "context_history",
+        module      = "context",
+        action      = "get_recent_actions",
+        description = (
+            "Return a list of the user's most recent ORBIT commands and actions, "
+            "newest first. Useful for reviewing what was done recently."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("n", "int", required=False, default=10,
+                      description="Number of recent actions to return (default 10)"),
+        ],
+        aliases     = [
+            "what have i been doing", "recent actions", "recent commands",
+            "last actions", "what did i do", "command history",
+            "what have i done", "show history", "show recent",
+        ],
+        examples    = ["what have i been doing", "show history"],
+        tags        = ["context", "history", "recent", "actions", "commands"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "context_summary",
+        module      = "context",
+        action      = "summarize_context",
+        description = (
+            "Generate a full situational-awareness summary: active app, project, "
+            "recent commands, memory preferences, and next-action suggestions."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = [
+            "summarize my current context", "summarize context",
+            "context summary", "what is my context", "full context",
+            "describe my context", "awareness", "situation",
+        ],
+        examples    = ["summarize my current context", "context summary"],
+        tags        = ["context", "summary", "summarize", "awareness", "situation"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "context_suggest",
+        module      = "context",
+        action      = "suggest_next_actions",
+        description = (
+            "Suggest the next best actions based on current context, memory, "
+            "routine patterns, and the last plan result. Returns up to 5 suggestions."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = [
+            "what should i do next", "what should i do", "next steps",
+            "what next", "suggest next", "what to do next",
+            "recommendations", "suggest actions", "what can i do",
+        ],
+        examples    = ["what should i do next", "suggest next steps"],
+        tags        = ["context", "suggest", "next", "actions", "recommendations"],
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "context_continue",
+        module      = "context",
+        action      = "continue_work",
+        description = (
+            "Resume or continue the user's current work session. Returns an enriched "
+            "planner context dict with project, recent commands, and memory preferences "
+            "so the next plan can pick up seamlessly."
+        ),
+        category    = Category.CONTEXT,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = [
+            "continue my work", "continue working", "resume my work",
+            "resume work", "pick up where i left off", "resume",
+            "continue", "keep working",
+        ],
+        examples    = ["continue my work", "resume work"],
+        tags        = ["context", "continue", "resume", "work", "session"],
     ))
 
     # ── VISION tools ──────────────────────────────────────────────────────────

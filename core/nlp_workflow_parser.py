@@ -8,6 +8,9 @@ directly executable by TaskAutomationEngine (modules/task_automation.py).
 
 Supported intent domains
 ------------------------
+  CONTEXT : detect_current_activity, detect_active_project,
+            get_recent_actions, summarize_context,
+            suggest_next_actions, continue_work
   BROWSER : google_search, youtube_search, open_website,
             open_chatgpt, open_gmail,
             new_tab, close_tab
@@ -26,7 +29,7 @@ Parser strategy
 Output step schema (matches TaskAutomationEngine)
 -------------------------------------------------
   {
-      "module":  "browser" | "system" | "file" | "unknown",
+      "module":  "context" | "browser" | "system" | "file" | "unknown",
       "action":  str,
       "params":  dict,
       "label":   str,
@@ -64,6 +67,38 @@ Workflow = List[Step]
 # More-specific patterns must appear BEFORE generic ones.
 # ══════════════════════════════════════════════════════════════════════════════
 _INTENT_TABLE: List[Tuple[str, str, str, List[str]]] = [
+
+    # ── CONTEXT ENGINE (MUST come before all other entries) ───────────────────
+    # These patterns are highly specific; placing them first avoids any
+    # collision with search/vision/system patterns below.
+    ("context_activity",  "context", "detect_current_activity",
+     ["what am i doing", "what are you doing", "current activity",
+      "what is happening", "what's happening", "what am i up to"]),
+
+    ("context_project",   "context", "detect_active_project",
+     ["what project am i working on", "what project am i on",
+      "active project", "current project", "what am i working on",
+      "which project", "what project", "detect project"]),
+
+    ("context_history",  "context", "get_recent_actions",
+     ["what have i been doing", "recent actions", "recent commands",
+      "last actions", "what did i do", "command history",
+      "what have i done", "show history", "show recent"]),
+
+    ("context_summary",  "context", "summarize_context",
+     ["summarize my current context", "summarize context",
+      "context summary", "what is my context", "full context",
+      "describe my context", "awareness", "situation"]),
+
+    ("context_suggest",  "context", "suggest_next_actions",
+     ["what should i do next", "what should i do", "next steps",
+      "what next", "suggest next", "what to do next",
+      "recommendations", "suggest actions", "what can i do"]),
+
+    ("context_continue", "context", "continue_work",
+     ["continue my work", "continue working", "resume my work",
+      "resume work", "pick up where i left off", "resume",
+      "continue", "keep working"]),
 
     # ── BROWSER ───────────────────────────────────────────────────────────────
     ("youtube_search",   "browser", "youtube_search",
@@ -413,6 +448,14 @@ class NLPWorkflowParser:
         self, fragment: str, intent_key: str, module: str, action: str
     ) -> Tuple[dict, str]:
         dispatch = {
+            # Context Engine intents — no entity extraction needed
+            "context_activity": lambda f, i: ({}, "Detect current activity"),
+            "context_project":  lambda f, i: ({}, "Detect active project"),
+            "context_history":  lambda f, i: ({}, "Get recent actions"),
+            "context_summary":  lambda f, i: ({}, "Summarize context"),
+            "context_suggest":  lambda f, i: ({}, "Suggest next actions"),
+            "context_continue": lambda f, i: ({}, "Continue work"),
+            # Browser intents
             "youtube_search":    self._extract_search_query,
             "google_search":     self._extract_search_query,
             "open_website":      self._extract_website,

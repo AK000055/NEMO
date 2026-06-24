@@ -43,6 +43,15 @@ _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+# ── Force UTF-8 output on Windows (prevents UnicodeEncodeError on cp1252 consoles) ─
+# Box-drawing characters (┌ └ │ ─) used in all ORBIT banners require UTF-8.
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass  # Python < 3.7 — no reconfigure method
+
 # ── Load .env (OPENAI_API_KEY etc.) before ORBIT imports ─────────────────────
 try:
     from dotenv import load_dotenv
@@ -52,13 +61,14 @@ except ImportError:
 
 # ── ORBIT core imports ────────────────────────────────────────────────────────
 from core.nlp_workflow_parser  import NLPWorkflowParser
-from core.context_engine       import ContextEngine
+from core.context_engine       import ContextEngine, OrbitContextEngine
 from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
 from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
 from core.memory_engine        import MemoryEngine
 from core.routine_engine       import RoutineEngine
 from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
+from core.context_awareness    import ContextAwarenessEngine
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 from core.voice_engine         import VoiceEngine
@@ -141,6 +151,34 @@ class ORBITRuntime:
         )
         self._history: List[Dict[str, Any]] = []
         self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
+
+        # ── Context Awareness Engine (high-level situational awareness) ───────
+        self.awareness = ContextAwarenessEngine(
+            context        = self.context,
+            memory         = self.memory,
+            routine        = self.routine,
+            vision         = None,           # VisionSystem attached after TaskAutomationEngine init
+            runtime_history= self._history,
+            verbose        = debug,
+        )
+
+        # ── ORBIT Context Engine (unified situational awareness + planner state) ─
+        # Provides: detect_current_activity(), detect_active_project(),
+        #           summarize_context(), get_recent_actions(), suggest_next_actions()
+        # and routes "what am i doing" / "continue my work" queries.
+        self.context_engine = OrbitContextEngine(
+            context         = self.context,
+            memory          = self.memory,
+            routine         = self.routine,
+            vision          = None,          # VisionSystem attached after init
+            runtime_history = self._history,
+            verbose         = debug,
+        )
+
+        # ── Wire context engine into execution engine ─────────────────────────
+        # Allows workflow steps with module='context' to resolve to the live
+        # OrbitContextEngine instance instead of raising an unknown-module error.
+        self.engine.attach_context_engine(self.context_engine)
 
         # ── Startup tool validation ───────────────────────────────────────────
         # Always run silently; in debug mode print each [TOOL VALIDATION] line.
@@ -236,13 +274,23 @@ class ORBITRuntime:
                         f"score={plan_result.score:.2f} "
                         f"tools={plan_result.tools_used}"
                     ))
+                # ── Register plan state with OrbitContextEngine ───────────
+                self.context_engine.register_planner_state(
+                    plan_result, source="AgentPlanner"
+                )
             else:
                 # ── Step 3: NLP parser (last-resort fallback) ─────────────────
                 workflow = self.parser.parse(goal)
                 if self.debug and plan_result is not None:
                     print(dim("  [PLANNER] LOW confidence — falling back to NLP parser"))
+                # Register low-confidence state so suggestions can surface it
+                if plan_result is not None:
+                    self.context_engine.register_planner_state(
+                        plan_result, source="NLPParser"
+                    )
 
         parse_ms = round((time.perf_counter() - t0) * 1000, 1)
+
 
         if self.debug:
             if llm_planned:
@@ -546,6 +594,278 @@ def _print_history(history: List[Dict[str, Any]]) -> None:
         print(f"  {dim(str(i)+'.'):5} {colour(f'[{status[:1].upper()}]')} "
               f"{h['command'][:46]:<46} "
               f"{dim(f'{steps}step(s) {elapsed:.1f}s')}")
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Context routing debug  (invoked by 'context_debug <command>' CLI command)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _run_context_routing_debug(runtime: "ORBITRuntime", command: str) -> None:
+    """
+    Show the full routing trace for *command* without executing it.
+
+    Printed fields
+    --------------
+      Detected intent   — NLP parser intent key (e.g. context_project)
+      Selected tool     — canonical tool name in ToolRegistry (e.g. context_project)
+      Selected module   — workflow module (e.g. context / browser / system)
+      Selected action   — workflow action  (e.g. detect_active_project)
+      Execution path    — which dispatcher would handle this step
+      Planner route     — AgentPlanner confidence + intent override
+    """
+    norm = command.strip().lower()
+
+    print()
+    print(bold(cyan("  ╔══════════════════════════════════════════════════╗")))
+    print(bold(cyan(f"  ║  context_debug: {command[:33]:<33} ║")))
+    print(bold(cyan("  ╚══════════════════════════════════════════════════╝")))
+    print()
+
+    # ── 1. NLP Parser trace ───────────────────────────────────────────────
+    try:
+        nlp_steps = runtime.parser.parse(norm)
+        for i, step in enumerate(nlp_steps, 1):
+            m   = step.get("module", "?")
+            a   = step.get("action", "?")
+            meta = step.get("meta", {})
+            intent = meta.get("intent", "?")
+            conf   = meta.get("confidence", 0.0)
+            tag_colour = green if m == "context" else (red if m in ("vision", "unknown") else yellow)
+
+            # ── Tool registry lookup ──────────────────────────────────────
+            tool_name = "?"
+            tool_cat  = "?"
+            try:
+                matched = runtime.registry.search_tools(
+                    f"{m} {a}", limit=1
+                )
+                if matched:
+                    tool_name = matched[0].name
+                    tool_cat  = matched[0].category.value
+                else:
+                    # Direct lookup by action name (fallback)
+                    for t in runtime.registry.list_tools():
+                        if t.module == m and t.action == a:
+                            tool_name = t.name
+                            tool_cat  = t.category.value
+                            break
+            except Exception:
+                pass
+            tool_str = f"{tool_name}  (category: {tool_cat})"
+            tool_colour = green if tool_cat == "context" else (red if tool_cat in ("vision", "unknown") else yellow)
+
+            print(f"  {dim('NLP Parser:')}")
+            print(f"    Detected intent  → {tag_colour(intent)}")
+            print(f"    Selected tool    → {tool_colour(tool_str)}")
+            print(f"    Selected module  → {tag_colour(m)}")
+            print(f"    Selected action  → {tag_colour(a)}")
+            print(f"    NLP confidence   → {conf:.0%}")
+    except Exception as exc:
+        print(red(f"  [NLP] Error: {exc}"))
+
+    print()
+
+    # ── 2. AgentPlanner trace ─────────────────────────────────────────────
+    try:
+        ctx_snap = runtime.context.snapshot()
+        plan = runtime.planner.plan(norm, ctx_snap)
+        if plan is None:
+            print(f"  {dim('AgentPlanner:')}  {yellow('No tools matched — would fall back to NLP')}")
+        else:
+            print(f"  {dim('AgentPlanner:')}")
+            print(f"    Confidence       → {green(plan.confidence) if plan.confidence != 'LOW' else red(plan.confidence)}")
+            print(f"    Score            → {plan.score:.3f}")
+            print(f"    Tools used       → {plan.tools_used}")
+            print(f"    Sub-goals        → {plan.sub_goals}")
+            for step in plan.workflow:
+                m = step.get("module", "?")
+                a = step.get("action", "?")
+                tag_colour = green if m == "context" else (red if m in ("vision", "unknown") else yellow)
+                print(f"    Workflow step    → {tag_colour(f'{m}.{a}')}")
+    except Exception as exc:
+        print(red(f"  [PLANNER] Error: {exc}"))
+
+    print()
+
+    # ── 3. Execution path ─────────────────────────────────────────────────
+    try:
+        nlp_steps = runtime.parser.parse(norm)
+        print(f"  {dim('Execution path:')}")
+        for step in nlp_steps:
+            m = step.get("module", "?")
+            a = step.get("action", "?")
+            if m == "context":
+                path = green("OrbitContextEngine._call_context()  ✓ CORRECT")
+            elif m == "browser":
+                path = yellow("BrowserAutomation._call_browser()")
+            elif m == "system":
+                path = yellow("SystemControl._call_system()")
+            elif m == "vision":
+                path = red("VisionSystem._call_vision()  ← WRONG for context commands")
+            elif m == "file":
+                path = yellow("FileManager._call_file()")
+            else:
+                path = red("UNROUTED — falls to error")
+            print(f"    {m}.{a}")
+            print(f"    → {path}")
+    except Exception as exc:
+        print(red(f"  [EXEC PATH] Error: {exc}"))
+
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Context Engine diagnostics  (invoked by 'context_test' CLI command)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _run_context_engine_diagnostics(engine: "OrbitContextEngine") -> None:
+    """
+    Run all Context Engine diagnostic checks and pretty-print results.
+
+    Checks
+    ------
+      [1] Context Engine loaded
+      [2] NLP integration
+      [3] Planner integration
+      [4] Memory integration
+      [5] History integration
+      [6] Context summary generation
+      [7] Recommendation engine
+    """
+    from core.context_engine import ContextReport, ActivitySnapshot
+
+    results: list = []   # [(label, passed: bool, detail: str)]
+
+    def _check(label: str, fn) -> None:
+        try:
+            fn()
+            results.append((label, True, ""))
+        except AssertionError as exc:
+            results.append((label, False, str(exc)))
+        except Exception as exc:
+            results.append((label, False, f"{type(exc).__name__}: {exc}"))
+
+    # ── 1. Context Engine loaded ──────────────────────────────────────────────
+    def _check_loaded():
+        assert engine is not None, "context_engine is None"
+        for method in (
+            "detect_current_activity", "detect_active_project",
+            "summarize_context", "get_recent_actions", "suggest_next_actions",
+            "register_planner_state", "build_planner_context",
+        ):
+            assert callable(getattr(engine, method, None)), (
+                f"Missing or non-callable method: {method}"
+            )
+
+    _check("Context Engine loaded", _check_loaded)
+
+    # ── 2. NLP integration ────────────────────────────────────────────────────
+    def _check_nlp():
+        from core.nlp_workflow_parser import NLPWorkflowParser
+        parser = NLPWorkflowParser()
+        for cmd in ("what am i doing", "open github", "search AI news"):
+            steps = parser.parse(cmd)
+            assert isinstance(steps, list) and len(steps) > 0, (
+                f"NLP returned empty workflow for: {cmd!r}"
+            )
+            assert all("module" in s and "action" in s for s in steps), (
+                f"Workflow step missing required keys for: {cmd!r}"
+            )
+
+    _check("NLP integration", _check_nlp)
+
+    # ── 3. Planner integration ────────────────────────────────────────────────
+    def _check_planner():
+        old_history = list(engine._planner_history)
+        try:
+            engine.register_planner_state({
+                "goal": "_diag_test_", "confidence": "HIGH",
+                "score": 0.9, "tools_used": [], "sub_goals": [],
+            }, source="context_test")
+            ps = engine._current_planner_state()
+            assert ps is not None, "Planner state is None after registration"
+            assert ps.confidence == "HIGH", (
+                f"Expected HIGH confidence, got {ps.confidence}"
+            )
+            ctx = engine.build_planner_context()
+            assert isinstance(ctx, dict), "build_planner_context() did not return a dict"
+            assert "active_app" in ctx, "active_app missing from planner context"
+        finally:
+            engine._planner_history[:] = old_history
+
+    _check("Planner integration", _check_planner)
+
+    # ── 4. Memory integration ─────────────────────────────────────────────────
+    def _check_memory():
+        report = engine.summarize_context()
+        assert isinstance(report.memory_snapshot, dict), (
+            "memory_snapshot is not a dict"
+        )
+
+    _check("Memory integration", _check_memory)
+
+    # ── 5. History integration ────────────────────────────────────────────────
+    def _check_history():
+        actions = engine.get_recent_actions(10)
+        assert isinstance(actions, list), "get_recent_actions() did not return a list"
+        for a in actions:
+            assert hasattr(a, "command"), "ActionEntry missing 'command' field"
+            assert isinstance(a.command, str), "'command' field is not a string"
+
+    _check("History integration", _check_history)
+
+    # ── 6. Context summary generation ────────────────────────────────────────
+    def _check_summary():
+        report = engine.summarize_context()
+        assert isinstance(report, ContextReport), (
+            f"Expected ContextReport, got {type(report)}"
+        )
+        assert isinstance(report.headline, str) and len(report.headline) > 5, (
+            "Headline is empty or too short"
+        )
+        assert report.headline.endswith("."), (
+            f"Headline does not end with period: {report.headline!r}"
+        )
+        assert isinstance(report.activity, ActivitySnapshot), (
+            "report.activity is not an ActivitySnapshot"
+        )
+
+    _check("Context summary generation", _check_summary)
+
+    # ── 7. Recommendation engine ──────────────────────────────────────────────
+    def _check_recommendations():
+        hints = engine.suggest_next_actions()
+        assert isinstance(hints, list), "suggest_next_actions() did not return a list"
+        assert len(hints) <= 5, f"Too many suggestions returned: {len(hints)}"
+        for h in hints:
+            assert isinstance(h, str), f"Suggestion is not a string: {h!r}"
+
+    _check("Recommendation engine", _check_recommendations)
+
+    # ── Pretty-print report ───────────────────────────────────────────────────
+    passed_count = sum(1 for _, ok, _ in results if ok)
+    failed_count = len(results) - passed_count
+
+    print()
+    print(bold(cyan("  ╔══════════════════════════════════════════════════╗")))
+    print(bold(cyan("  ║     ORBIT Context Engine — Diagnostic Report     ║")))
+    print(bold(cyan("  ╚══════════════════════════════════════════════════╝")))
+    print()
+
+    for label, ok, detail in results:
+        tag = green("[PASS]") if ok else red("[FAIL]")
+        print(f"  {tag} {label}")
+        if detail:
+            print(red(f"       ↳ {detail}"))
+
+    print()
+    summary_colour = green if failed_count == 0 else red
+    print(summary_colour(
+        f"  Result: {passed_count}/{len(results)} checks passed"
+        + ("  ·  All systems nominal" if failed_count == 0
+           else f"  ·  {failed_count} failed")
+    ))
     print()
 
 
@@ -1009,8 +1329,120 @@ def _print_plans(tp: "TaskPlanner") -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Built-in demo workflow
+# Context Awareness print helper
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _print_awareness(awareness: "ContextAwarenessEngine", *, show_project: bool = True) -> None:
+    """Pretty-print a ContextSummary in the ORBIT style."""
+    try:
+        summary = awareness.summarize_context()
+    except Exception as exc:
+        print(red(f"\n  [AWARENESS] Failed to build context: {exc}\n"))
+        return
+
+    print()
+    print(bold(cyan("  ┌─ ORBIT Situational Awareness ───────────────────────────")))
+    print(bold(f"  │  {summary.headline}"))
+    print(dim(  "  └────────────────────────────────────────────────────────────"))
+
+    act = summary.activity
+    print()
+    print(bold("  Current Activity"))
+    print(dim("  " + "─" * 50))
+
+    def row(label: str, value: object) -> None:
+        val = str(value) if value is not None else dim("(none)")
+        print(f"  {cyan(label + ':'):<28} {val}")
+
+    row("App",          act.app)
+    row("Task",         act.task)
+    row("Content type", act.content_type)
+    if act.window_title:
+        row("Window title", act.window_title[:60])
+    if act.browser_url:
+        row("Browser URL",  act.browser_url[:60])
+    row("Confidence",   f"{act.confidence:.0%}")
+
+    if show_project and summary.project:
+        proj = summary.project
+        print()
+        print(bold("  Active Project"))
+        print(dim("  " + "─" * 50))
+        row("Name",     proj.name)
+        if proj.file:
+            row("File",     proj.file)
+        if proj.language:
+            row("Language", proj.language)
+        if proj.path:
+            row("Path",     proj.path)
+        row("Confidence", f"{proj.confidence:.0%}")
+
+    if summary.recent_actions:
+        print()
+        print(bold("  Recent Actions"))
+        print(dim("  " + "─" * 50))
+        for a in summary.recent_actions:
+            col = green if a.status == "success" else (yellow if a.status == "partial" else red)
+            print(f"    {col(f'[{a.status[:1].upper()}]')}  {a.command[:54]}")
+
+    if summary.suggestions:
+        print()
+        print(bold("  Suggested Next Steps"))
+        print(dim("  " + "─" * 50))
+        for i, h in enumerate(summary.suggestions, 1):
+            print(f"    {dim(str(i)+'.'+''):5} {h}")
+
+    if summary.memory_snapshot:
+        print()
+        print(bold("  Memory Context"))
+        print(dim("  " + "─" * 50))
+        for k, v in summary.memory_snapshot.items():
+            print(f"    {cyan(k):<28} {v}")
+
+    print()
+
+
+def _print_context_project(engine: "OrbitContextEngine") -> None:
+    """
+    Pretty-print the active project detected by OrbitContextEngine.
+
+    Calls detect_active_project() and renders a ProjectSnapshot in the
+    standard ORBIT box style.  Gracefully handles the case where no
+    project is detected.
+    """
+    try:
+        proj = engine.detect_active_project()
+    except Exception as exc:
+        print(red(f"\n  [CONTEXT ENGINE] Project detection failed: {exc}\n"))
+        return
+
+    print()
+    print(bold(cyan("  ┌─ ORBIT Context Engine — Active Project ────────────────")))
+
+    if proj is None:
+        print(bold(f"  │  {yellow('No active project detected.')}"))
+        print(dim("  │"))
+        print(dim("  │  Tip: Open a project in VS Code, PyCharm, or another"))
+        print(dim("  │  editor, or browse to a GitHub repository."))
+    else:
+        def row(label: str, value: object) -> None:
+            val = str(value) if value is not None else dim("(none)")
+            print(f"  │  {cyan(label + ':'):<26} {val}")
+
+        row("Project", proj.name)
+        if proj.file:
+            row("File",     proj.file)
+        if proj.language:
+            row("Language", proj.language)
+        if proj.path:
+            row("Path",     proj.path[:60])
+        row("Confidence", f"{proj.confidence:.0%}")
+
+    print(dim("  └────────────────────────────────────────────────────────────"))
+    print()
+
+
+
 _DEMO_COMMANDS = [
     "open chatgpt",
     "search latest AI news on google",
@@ -1084,6 +1516,16 @@ _HELP_TEXT = """
   run morning routine
   routines
   delete routine morning
+
+  Situational Awareness
+  --------------------------------------------------
+  what am i doing         High-level summary of current activity
+  what am i working on    Detect the active project and file
+  awareness               Full situational context panel
+  continue my work        Resume last task (enriched planner context)
+  recent actions          Show last 5 executed commands
+  next steps              Suggest what to do next
+  context_test            Run Context Engine diagnostic checks [PASS/FAIL]
 
   App Discovery
   --------------------------------------------------
@@ -1585,6 +2027,134 @@ def _run_interactive(debug: bool = False) -> None:
                     print(red(f"\n  [VISION] Debug failed: {e}\n"))
             continue
 
+        # ── context_debug <command> — routing inspector ────────────────────────
+        if lower == "context_debug" or lower.startswith("context_debug "):
+            dbg_cmd = raw[len("context_debug"):].strip()
+            if not dbg_cmd:
+                print(yellow("\n  Usage: context_debug <command>"))
+                print(dim("  Example: context_debug what project am i working on\n"))
+            else:
+                _run_context_routing_debug(runtime, dbg_cmd)
+            continue
+
+        # ── Situational Awareness commands ────────────────────────────────
+        if lower in (
+            "what am i doing", "what are you doing", "what am i up to",
+            "what's on", "situation", "awareness",
+            "current activity", "what is happening", "what's happening",
+        ):
+            # OrbitContextEngine produces a richer headline (planner-aware, OS-level)
+            try:
+                report = runtime.context_engine.summarize_context()
+                print()
+                print(bold(cyan("  ┌─ ORBIT Context Engine ─────────────────────────────────")))
+                print(bold(f"  │  {report.headline}"))
+                print(dim(  "  └────────────────────────────────────────────────────────────"))
+            except Exception:
+                pass
+            _print_awareness(runtime.awareness)
+            continue
+
+        if lower in (
+            "what am i working on", "what project am i on",
+            "what project am i working on", "which project", "what project",
+            "active project", "current project", "detect project",
+        ):
+            try:
+                _print_context_project(runtime.context_engine)
+            except Exception as exc:
+                print(red(f"\n  [CONTEXT ENGINE] Project detection error: {exc}\n"))
+            continue
+
+        if lower in (
+            "summarize my current context", "summarize context",
+            "context summary", "what is my context", "full context",
+            "describe my context",
+        ):
+            # OrbitContextEngine.summarize_context() produces the full picture
+            try:
+                report = runtime.context_engine.summarize_context()
+                print()
+                print(bold(cyan("  ┌─ ORBIT Context Engine — Full Summary ────────────────")))
+                print(bold(f"  │  {report.headline}"))
+                print(dim(  "  └────────────────────────────────────────────────────────────"))
+            except Exception as exc:
+                print(red(f"\n  [CONTEXT ENGINE] Summarize failed: {exc}\n"))
+            _print_awareness(runtime.awareness)
+            continue
+
+        if lower in ("where am i", "current context", "current state"):
+            _print_awareness(runtime.awareness)
+            continue
+
+        if lower in (
+            "recent actions", "recent commands", "last actions",
+            "what have i been doing", "what have i done",
+            "what did i do", "show history", "show recent", "command history",
+        ):
+            # Use OrbitContextEngine which merges runtime history + routine log
+            actions = runtime.context_engine.get_recent_actions(10)
+            print()
+            print(bold("  Recent Actions"))
+            print(dim("  " + "─" * 50))
+            if actions:
+                for a in actions:
+                    col = green if a.status == "success" else (
+                          yellow if a.status == "partial" else red)
+                    print(f"    {col(f'[{a.status[:1].upper()}]')}  {a.command[:60]}")
+            else:
+                print(dim("  No recent actions yet."))
+            print()
+            continue
+
+        if lower in (
+            "next steps", "what should i do", "what next",
+            "what should i do next", "what to do next",
+            "recommendations", "suggest actions", "suggest next",
+            "what can i do",
+        ):
+            # OrbitContextEngine includes planner-state-aware suggestions
+            hints = runtime.context_engine.suggest_next_actions()
+            print()
+            if hints:
+                print(cyan("  ✦ Suggested next steps:\n"))
+                for i, h in enumerate(hints, 1):
+                    print(f"    {dim(str(i)+'.'+''):5} {h}")
+            else:
+                print(yellow("  No suggestions yet — run more commands to build history."))
+            print()
+            continue
+
+        if lower in ("continue my work", "continue", "resume", "resume work",
+                     "pick up where i left off"):
+            print()
+            print(cyan("  [CONTEXT ENGINE] Building context-enriched plan…"))
+            # OrbitContextEngine.build_planner_context() merges everything
+            ctx_dict = runtime.context_engine.build_planner_context()
+            goal     = "continue my work"
+            # Inject active project as goal hint if available
+            if ctx_dict.get("active_project"):
+                proj = ctx_dict["active_project"]
+                file = ctx_dict.get("active_file", "")
+                if file:
+                    goal = f"continue working on {file} in {proj}"
+                else:
+                    goal = f"continue working on {proj}"
+            # Display awareness summary first (headline from OrbitContextEngine)
+            try:
+                report = runtime.context_engine.summarize_context()
+                print()
+                print(bold(cyan("  ┌─ ORBIT Context Engine ─────────────────────────────────")))
+                print(bold(f"  │  {report.headline}"))
+                print(dim(  "  └────────────────────────────────────────────────────────────"))
+            except Exception:
+                pass
+            _print_awareness(runtime.awareness)
+            # Feed enriched context to TaskPlanner
+            _run_task_planner(runtime.task_planner, goal, runtime.context)
+            continue
+
+
         if lower == "help":
             print(_HELP_TEXT)
             continue
@@ -1659,6 +2229,11 @@ def _run_interactive(debug: bool = False) -> None:
         if lower.startswith("find app "):
             query = raw[9:].strip()
             _print_app_search(runtime.discovery, query)
+            continue
+
+        # ── Context Engine diagnostic ──────────────────────────────────────────
+        if lower == "context_test":
+            _run_context_engine_diagnostics(runtime.context_engine)
             continue
 
         if lower == "debug":

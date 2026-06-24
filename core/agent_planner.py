@@ -57,6 +57,7 @@ Workflow = List[Step]
 # ══════════════════════════════════════════════════════════════════════════════
 
 class _GoalIntent(str, Enum):
+    CONTEXT = "CONTEXT"
     SEARCH  = "SEARCH"
     OPEN    = "OPEN"
     TAB     = "TAB"
@@ -377,6 +378,45 @@ class AgentPlanner:
 
     def _tag_intent(self, sg: str) -> _GoalIntent:
         """Classify a single sub-goal string into a GoalIntent."""
+
+        # Context Engine queries (HIGHEST priority — must run before all others)
+        _CONTEXT_ACTIVITY_PHRASES = (
+            "what am i doing", "what are you doing", "current activity",
+            "what is happening", "what's happening", "what am i up to",
+        )
+        _CONTEXT_PROJECT_PHRASES = (
+            "what project am i working on", "what project am i on",
+            "active project", "current project", "what am i working on",
+            "which project", "what project", "detect project",
+        )
+        _CONTEXT_HISTORY_PHRASES = (
+            "what have i been doing", "recent actions", "recent commands",
+            "last actions", "what did i do", "command history",
+            "what have i done", "show history", "show recent",
+        )
+        _CONTEXT_SUMMARY_PHRASES = (
+            "summarize my current context", "summarize context",
+            "context summary", "what is my context", "full context",
+            "describe my context", "awareness", "situation",
+        )
+        _CONTEXT_SUGGEST_PHRASES = (
+            "what should i do next", "what should i do", "next steps",
+            "what next", "suggest next", "what to do next",
+            "recommendations", "suggest actions", "what can i do",
+        )
+        _CONTEXT_CONTINUE_PHRASES = (
+            "continue my work", "continue working", "resume my work",
+            "resume work", "pick up where i left off", "resume",
+            "keep working",
+        )
+        _ALL_CONTEXT = (
+            _CONTEXT_ACTIVITY_PHRASES + _CONTEXT_PROJECT_PHRASES +
+            _CONTEXT_HISTORY_PHRASES   + _CONTEXT_SUMMARY_PHRASES +
+            _CONTEXT_SUGGEST_PHRASES   + _CONTEXT_CONTINUE_PHRASES
+        )
+        if any(sg == p or sg.startswith(p) for p in _ALL_CONTEXT):
+            return _GoalIntent.CONTEXT
+
         # Tab (highest priority before generic OPEN)
         if any(sg == p or sg.startswith(p) for p in _TAB_CLOSE_PHRASES):
             return _GoalIntent.TAB
@@ -436,6 +476,8 @@ class AgentPlanner:
         intent = self._tag_intent(sg)
         notes.append(f"  Intent: {intent.value}  sub-goal: '{sg}'")
 
+        if intent == _GoalIntent.CONTEXT:
+            return self._plan_context(sg, notes)
         if intent == _GoalIntent.SEARCH:
             return self._plan_search(sg, notes)
         if intent == _GoalIntent.OPEN:
@@ -543,6 +585,88 @@ class AgentPlanner:
             if alias in t_lower:
                 return _APP_ALIASES[alias]
         return target   # pass raw name — system module does fuzzy launch
+
+    # ── Context intent planner ────────────────────────────────────────────────
+
+    _CONTEXT_ACTION_MAP: Dict[str, str] = {
+        # (fragment-keyword) → context action name
+        "what am i doing":                "detect_current_activity",
+        "what are you doing":             "detect_current_activity",
+        "current activity":               "detect_current_activity",
+        "what is happening":              "detect_current_activity",
+        "what am i up to":                "detect_current_activity",
+        "what project am i working on":   "detect_active_project",
+        "what project am i on":           "detect_active_project",
+        "active project":                 "detect_active_project",
+        "current project":                "detect_active_project",
+        "what am i working on":           "detect_active_project",
+        "which project":                  "detect_active_project",
+        "what project":                   "detect_active_project",
+        "detect project":                 "detect_active_project",
+        "what have i been doing":         "get_recent_actions",
+        "recent actions":                 "get_recent_actions",
+        "recent commands":                "get_recent_actions",
+        "last actions":                   "get_recent_actions",
+        "what did i do":                  "get_recent_actions",
+        "command history":                "get_recent_actions",
+        "what have i done":               "get_recent_actions",
+        "show history":                   "get_recent_actions",
+        "show recent":                    "get_recent_actions",
+        "summarize my current context":   "summarize_context",
+        "summarize context":              "summarize_context",
+        "context summary":                "summarize_context",
+        "what is my context":             "summarize_context",
+        "full context":                   "summarize_context",
+        "describe my context":            "summarize_context",
+        "awareness":                      "summarize_context",
+        "situation":                      "summarize_context",
+        "what should i do next":          "suggest_next_actions",
+        "what should i do":               "suggest_next_actions",
+        "next steps":                     "suggest_next_actions",
+        "what next":                      "suggest_next_actions",
+        "suggest next":                   "suggest_next_actions",
+        "what to do next":                "suggest_next_actions",
+        "recommendations":                "suggest_next_actions",
+        "suggest actions":                "suggest_next_actions",
+        "what can i do":                  "suggest_next_actions",
+        "continue my work":               "continue_work",
+        "continue working":               "continue_work",
+        "resume my work":                 "continue_work",
+        "resume work":                    "continue_work",
+        "pick up where i left off":       "continue_work",
+        "resume":                         "continue_work",
+        "keep working":                   "continue_work",
+    }
+
+    def _plan_context(
+        self, sg: str, notes: List[str]
+    ) -> Tuple[Optional[Step], float, str, List[str]]:
+        """
+        Route a context-intent sub-goal to the appropriate OrbitContextEngine action.
+        """
+        # Longest-match lookup
+        action = None
+        matched_phrase = ""
+        for phrase, act in sorted(
+            self._CONTEXT_ACTION_MAP.items(), key=lambda kv: len(kv[0]), reverse=True
+        ):
+            if phrase in sg:
+                action = act
+                matched_phrase = phrase
+                break
+
+        if action is None:
+            notes.append(f"  ✗ CONTEXT: no matching phrase in '{sg}'")
+            return None, 0.0, "", notes
+
+        step = self._make_step(
+            "context", action, {},
+            f"Context Engine: {action.replace('_', ' ').title()}",
+        )
+        notes.append(
+            f"  ✓ CONTEXT → context.{action} (matched: {matched_phrase!r})"
+        )
+        return step, 0.98, action, notes
 
     # ── Intent planners ───────────────────────────────────────────────────────
 

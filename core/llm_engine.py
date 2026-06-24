@@ -136,6 +136,15 @@ _DIRECT_PREFIXES = (
     "open ", "search ", "find ", "close ", "new tab", "create ",
     "delete ", "move ", "list ", "shutdown", "restart", "sleep",
     "go to ", "navigate ", "visit ", "launch ", "start ",
+    # Context Engine queries — already precise, no LLM rewriting needed
+    "what am i", "what have i", "what should i", "what project",
+    "what are you doing", "current activity", "current project",
+    "active project", "summarize context", "summarize my",
+    "context summary", "recent actions", "recent commands",
+    "show history", "continue my work", "continue working",
+    "resume my work", "resume work", "resume", "keep working",
+    "suggest next", "next steps", "what next", "what can i do",
+    "what to do", "recommendations", "detect project",
 )
 
 
