@@ -637,32 +637,39 @@ class LLMEngine:
         Single-turn prompt → response.
 
         Returns:
-            Response string, or None if the provider is unavailable.
+            Response string on success.
+            Error string prefixed with '[LLM ERROR]' on failure.
+            None only when provider is unavailable (not configured).
         """
         if not self.is_available():
             return None
         try:
             return self._provider.ask(prompt)  # type: ignore[union-attr]
         except Exception as exc:
+            err = str(exc)
             if self.verbose:
-                print(f"[LLM] ask() failed: {exc}")
-            return None
+                print(f"[LLM] ask() failed: {err}")
+            # Surface the error as a string rather than silently returning None
+            return f"[LLM ERROR] {err}"
 
     def chat(self, messages: List[Dict[str, str]]) -> Optional[str]:
         """
         Multi-turn conversation.
 
         Returns:
-            Response string, or None if the provider is unavailable.
+            Response string on success.
+            Error string prefixed with '[LLM ERROR]' on failure.
+            None only when provider is unavailable (not configured).
         """
         if not self.is_available():
             return None
         try:
             return self._provider.chat(messages)  # type: ignore[union-attr]
         except Exception as exc:
+            err = str(exc)
             if self.verbose:
-                print(f"[LLM] chat() failed: {exc}")
-            return None
+                print(f"[LLM] chat() failed: {err}")
+            return f"[LLM ERROR] {err}"
 
     def summarize(self, text: str) -> Optional[str]:
         """

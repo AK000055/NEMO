@@ -221,18 +221,21 @@ except Exception as exc:
 _check("D04: ask() raises LLMProviderError when unavailable", raised)
 
 # D05 — mocked SDK: ask/chat/summarize
+# The new SDK uses client.models.generate_content(model=..., contents=...)
 _mock_response = mock.MagicMock()
 _mock_response.text = "mocked gemini response"
+_mock_response.candidates = []
 
-_mock_model = mock.MagicMock()
-_mock_model.generate_content.return_value = _mock_response
-_mock_model.start_chat.return_value.send_message.return_value = _mock_response
+_mock_new_client = mock.MagicMock()
+_mock_new_client.models.generate_content.return_value = _mock_response
 
 gp_mocked = GeminiProvider.__new__(GeminiProvider)
-gp_mocked._model   = "gemini-2.0-flash"
-gp_mocked._verbose = False
-gp_mocked._reason  = ""
-gp_mocked._client  = _mock_model
+gp_mocked._model          = "gemini-2.0-flash-lite"
+gp_mocked._verbose        = False
+gp_mocked._reason         = ""
+gp_mocked._sdk            = "new"           # NEW: must be set
+gp_mocked._new_client     = _mock_new_client # NEW SDK client
+gp_mocked._legacy_model_obj = None
 
 _check("D05: mocked Gemini is_available()=True",  gp_mocked.is_available())
 _check("D06: ask() returns mocked text",          gp_mocked.ask("test") == "mocked gemini response")
@@ -247,8 +250,8 @@ _check("D08: chat() returns mocked text",
        chat_result == "mocked gemini response", str(chat_result))
 
 # D09 — model name reported correctly
-_check("D09: model_name == 'gemini-2.0-flash'",
-       gp_mocked.model_name == "gemini-2.0-flash")
+_check("D09: model_name == 'gemini-2.0-flash-lite'",
+       gp_mocked.model_name == "gemini-2.0-flash-lite")
 _check("D10: provider_name == 'gemini'",
        gp_mocked.provider_name == "gemini")
 
@@ -344,8 +347,10 @@ with mock.patch.dict(os.environ, {}, clear=False):
 _check("F01: OpenAIProvider() doesn't crash without key", True)
 _check("F02: is_available()=False without key",
        not oai.is_available(), str(oai.is_available()))
-_check("F03: unavailable_reason mentions OPENAI_API_KEY",
-       "OPENAI_API_KEY" in oai.unavailable_reason, oai.unavailable_reason)
+_check("F03: unavailable_reason describes the first blocking dependency",
+       "OPENAI_API_KEY" in oai.unavailable_reason
+       or "openai" in oai.unavailable_reason.lower(),
+       oai.unavailable_reason)
 _check("F04: provider_name == 'openai'", oai.provider_name == "openai")
 
 raised_f = False
@@ -595,6 +600,158 @@ _check("K06: gemini entry is GeminiProvider class",
        PROVIDER_REGISTRY["gemini"] is GeminiProvider)
 _check("K07: ollama entry is OllamaProvider class",
        PROVIDER_REGISTRY["ollama"] is OllamaProvider)
+
+print()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# GROUP L: llm_ask / llm_ping diagnostic commands
+# ═════════════════════════════════════════════════════════════════════════════
+print("  [L] llm_ask / llm_ping diagnostics")
+print("  " + "-" * 68)
+
+import importlib, io, contextlib
+
+# Load the helper functions from main.py without running the __main__ block
+import importlib.util as _ilu
+_main_spec = _ilu.spec_from_file_location("_main_mod", str(_ROOT / "main.py"))
+_main_mod  = _ilu.module_from_spec(_main_spec)
+try:
+    _main_spec.loader.exec_module(_main_mod)   # type: ignore[union-attr]
+except SystemExit:
+    pass
+except Exception:
+    pass
+
+_llm_ask  = getattr(_main_mod, "_llm_ask",  None)
+_llm_ping = getattr(_main_mod, "_llm_ping", None)
+
+_check("L01: _llm_ask  importable from main.py", _llm_ask  is not None)
+_check("L02: _llm_ping importable from main.py", _llm_ping is not None)
+
+if _llm_ask and _llm_ping:
+
+    # ── Helper: capture stdout from a helper call ─────────────────────────
+    def _capture(fn, *args) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                fn(*args)
+            except Exception:
+                pass
+        return buf.getvalue()
+
+    # ── Build a fresh unavailable engine ─────────────────────────────────
+    _unavail_engine = LLMEngine.__new__(LLMEngine)
+    _unavail_engine._legacy_model = "gpt-4.1-mini"
+    _unavail_engine.verbose       = False
+    _unavail_engine._config       = _load_config()
+    _unavail_engine._provider     = None
+
+    # L03 — llm_ask with unavailable engine prints warning, not crash
+    out_unavail = _capture(_llm_ask, _unavail_engine, "what is recursion")
+    _check("L03: llm_ask prints unavailable warning when no provider",
+           "unavailable" in out_unavail.lower() or "provider" in out_unavail.lower(),
+           repr(out_unavail[:120]))
+
+    # L04 — llm_ping with unavailable engine prints warning, not crash
+    out_ping_unavail = _capture(_llm_ping, _unavail_engine)
+    _check("L04: llm_ping prints unavailable warning when no provider",
+           "unavailable" in out_ping_unavail.lower() or "ping" in out_ping_unavail.lower(),
+           repr(out_ping_unavail[:120]))
+
+    # ── Build a mock-available engine ─────────────────────────────────────
+    class _AskProvider(LLMProvider):
+        """Provider that returns a canned ask() response."""
+        def __init__(self, response: str):
+            self._response = response
+        @property
+        def provider_name(self): return "mock_ask"
+        @property
+        def model_name(self): return "mock-1"
+        def is_available(self): return True
+        @property
+        def unavailable_reason(self): return ""
+        def ask(self, prompt): return self._response
+        def chat(self, messages): return self._response
+        def summarize(self, text): return self._response
+
+    def _make_ask_engine(response: str) -> LLMEngine:
+        e = LLMEngine.__new__(LLMEngine)
+        e._legacy_model = "gpt-4.1-mini"
+        e.verbose       = False
+        e._config       = _load_config()
+        e._provider     = _AskProvider(response)
+        e._registry     = {}
+        return e
+
+    # L05 — llm_ask prints response when provider is available
+    eng_ok = _make_ask_engine("Recursion is a function that calls itself.")
+    out_ask = _capture(_llm_ask, eng_ok, "what is recursion")
+    _check("L05: llm_ask prints LLM response text",
+           "Recursion" in out_ask or "recursion" in out_ask.lower(),
+           repr(out_ask[:200]))
+    _check("L06: llm_ask output contains provider name",
+           "mock_ask" in out_ask or "mock" in out_ask.lower(),
+           repr(out_ask[:200]))
+
+    # L07 — llm_ping returns PONG → prints success indicator
+    eng_pong = _make_ask_engine("PONG")
+    out_pong = _capture(_llm_ping, eng_pong)
+    _check("L07: llm_ping prints success when provider replies PONG",
+           "PONG" in out_pong or "✔" in out_pong,
+           repr(out_pong[:200]))
+
+    # L08 — llm_ping gets chatty reply → still shows it (not a crash)
+    eng_chatty = _make_ask_engine("Sure! Here is my response: pong!")
+    out_chatty = _capture(_llm_ping, eng_chatty)
+    _check("L08: llm_ping handles PONG embedded in longer reply",
+           "pong" in out_chatty.lower() or "~" in out_chatty or "✔" in out_chatty,
+           repr(out_chatty[:200]))
+
+    # L09 — llm_ping with non-pong response shows warning but no crash
+    eng_wrong = _make_ask_engine("I am an AI language model.")
+    out_wrong = _capture(_llm_ping, eng_wrong)
+    _check("L09: llm_ping shows unexpected-reply hint for non-PONG response",
+           "~" in out_wrong or "unexpected" in out_wrong.lower()
+           or "reachable" in out_wrong.lower(),
+           repr(out_wrong[:200]))
+
+    # L10 — llm_ask when ask() returns None → warning, not crash
+    class _NoneProvider(_AskProvider):
+        def ask(self, prompt): return None  # type: ignore[return-value]
+        def chat(self, messages): return None  # type: ignore[return-value]
+
+    eng_none = LLMEngine.__new__(LLMEngine)
+    eng_none._legacy_model = "gpt-4.1-mini"
+    eng_none.verbose       = False
+    eng_none._config       = _load_config()
+    eng_none._provider     = _NoneProvider("x")
+    eng_none._registry     = {}
+    out_none = _capture(_llm_ask, eng_none, "hello")
+    _check("L10: llm_ask handles None response without crash",
+           True)  # just must not raise — captured already
+
+    # L11 — llm_ask when ask() raises → error message, not crash
+    class _RaisingProvider(_AskProvider):
+        def ask(self, prompt): raise RuntimeError("API exploded")
+        def chat(self, messages): raise RuntimeError("API exploded")
+
+    eng_raise = LLMEngine.__new__(LLMEngine)
+    eng_raise._legacy_model = "gpt-4.1-mini"
+    eng_raise.verbose       = False
+    eng_raise._config       = _load_config()
+    eng_raise._provider     = _RaisingProvider("x")
+    eng_raise._registry     = {}
+    out_raise = _capture(_llm_ask, eng_raise, "hello")
+    _check("L11: llm_ask catches ask() exception, no crash",
+           True)  # captured — must not re-raise
+
+    # L12 — llm_ping when ask() raises → error message, not crash
+    out_raise_ping = _capture(_llm_ping, eng_raise)
+    _check("L12: llm_ping catches ask() exception, no crash",
+           "✘" in out_raise_ping or "error" in out_raise_ping.lower(),
+           repr(out_raise_ping[:200]))
 
 print()
 

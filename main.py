@@ -35,8 +35,9 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 # ── Make sure project root is importable when run directly ────────────────────
 _ROOT = Path(__file__).resolve().parent
@@ -65,6 +66,8 @@ from core.context_engine       import ContextEngine, OrbitContextEngine
 from core.tool_registry        import ORBIT_REGISTRY, ToolRegistry
 from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
+from core.intent_router        import IntentRouter, IntentResult, INTENT_REGISTRY
+from core.decision_router      import DecisionRouter, DecisionResult, ENGINE_REGISTRY
 from core.memory_engine        import MemoryEngine
 from core.routine_engine       import RoutineEngine
 from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
@@ -151,6 +154,22 @@ class ORBITRuntime:
         )
         self._history: List[Dict[str, Any]] = []
         self._last_plan: Optional[PlanResult] = None   # exposed for 'plan' debug cmd
+
+        # ── Intent Router (ORBIT Brain — stage 1) ────────────────────────────
+        # Classifies every command before it reaches the planner.
+        # Does NOT execute actions — classification only.
+        self.router: IntentRouter = IntentRouter(llm=self.llm, verbose=False)
+        # Rolling history of the last HISTORY_SIZE IntentResults
+        from core.intent_router import HISTORY_SIZE
+        self.intent_history: Deque[IntentResult] = deque(maxlen=HISTORY_SIZE)
+
+        # ── Decision Router (ORBIT Brain — stage 2) ──────────────────────────
+        # Maps IntentResult → engine / provider / planner decision.
+        # Purely observational in Phase 2 — attaches metadata only.
+        self.decision_router: DecisionRouter = DecisionRouter(
+            llm=self.llm, verbose=False
+        )
+        self.decision_history: Deque[DecisionResult] = deque(maxlen=HISTORY_SIZE)
 
         # ── Context Awareness Engine (high-level situational awareness) ───────
         self.awareness = ContextAwarenessEngine(
@@ -247,6 +266,36 @@ class ORBITRuntime:
         if resolved != command and self.debug:
             print(dim(f"  [CONTEXT] '{command}' → '{resolved}'"))
 
+        # ── Step 1a: Intent classification (ORBIT Brain — stage 1) ────────
+        # Classifies the resolved command BEFORE any planner sees it.
+        # Purely observational in v1 — does not change execution routing.
+        _intent_result = self.router.classify(resolved)
+        self.intent_history.append(_intent_result)
+        if self.debug:
+            print(dim(
+                f"  [INTENT] {_intent_result.intent}  "
+                f"conf={_intent_result.confidence:.2f}  "
+                f"method={_intent_result.method}  "
+                f"source={_intent_result.source}  "
+                f"entities={_intent_result.entities!r}  "
+                f"time={_intent_result.classification_time_ms:.1f}ms"
+            ))
+
+        # ── Step 1b: Decision routing (ORBIT Brain — stage 2) ─────────────
+        # Maps intent → engine / provider / planner_required.
+        # Observational in Phase 2 — decision metadata attached to result;
+        # does not yet change which execution branch is taken.
+        _decision = self.decision_router.decide(_intent_result)
+        self.decision_history.append(_decision)
+        if self.debug:
+            print(dim(
+                f"  [DECISION] engine={_decision.engine}  "
+                f"provider={_decision.provider}  "
+                f"planner={_decision.planner_required}  "
+                f"conf={_decision.confidence:.2f}  "
+                f"time={_decision.decision_time_ms:.1f}ms"
+            ))
+
         t0 = time.perf_counter()
         used_planner = False
         llm_planned  = False
@@ -336,10 +385,21 @@ class ORBITRuntime:
         )
 
         # Augment result
-        result["command"]          = command
-        result["resolved_command"] = resolved
-        result["workflow"]         = workflow
-        result["parse_ms"]         = parse_ms
+        result["command"]                 = command
+        result["resolved_command"]        = resolved
+        result["workflow"]                = workflow
+        result["parse_ms"]                = parse_ms
+        result["intent"]                  = _intent_result.intent
+        result["intent_confidence"]       = _intent_result.confidence
+        result["intent_source"]           = _intent_result.source
+        result["intent_entities"]         = _intent_result.entities
+        result["classification_time_ms"]  = _intent_result.classification_time_ms
+        # Decision Router metadata (Phase 2 — observational)
+        result["decision_engine"]         = _decision.engine
+        result["decision_provider"]       = _decision.provider
+        result["planner_required"]        = _decision.planner_required
+        result["decision_confidence"]     = _decision.confidence
+        result["decision_time_ms"]        = _decision.decision_time_ms
 
         # ── Step 6: Update context from execution result ──────────────────
         self.context.update_from_result(result)
@@ -1562,9 +1622,18 @@ _HELP_TEXT = """
   listen                  One-shot listen without wake-word
   stop listening          Stop active one-shot listen
 
+  ORBIT Brain — Intent + Decision Routing
+  --------------------------------------------------
+  intent_debug <text>     Classify intent and print full breakdown
+  intent_history          Show rolling last-25 classified intents
+  decision_debug <text>   Full Brain breakdown: intent + engine + provider + planner
+
   LLM Provider
   --------------------------------------------------
   llm_status              Show active provider, model, and availability
+  llm_ask <prompt>        Send prompt directly to LLM — bypass all pipelines
+  llm_ping                Send 'Reply only with PONG' — verify provider works
+  llm_debug <prompt>      Full diagnostic: raw response, type, candidates, text
   set llm gemini          Switch to Google Gemini (free, needs GEMINI_API_KEY)
   set llm ollama          Switch to local Ollama (free, needs ollama serve)
   set llm openai          Switch to OpenAI (needs OPENAI_API_KEY)
@@ -1649,6 +1718,306 @@ def _print_llm_status(llm: "LLMEngine") -> None:
     if not avail:
         print(yellow("  ℹ  LLM features disabled — rule-based pipeline active."))
         print(dim("     Set a provider key in orbit/.env and restart ORBIT."))
+    print()
+
+
+def _llm_ask(llm: "LLMEngine", prompt: str) -> None:
+    """
+    Diagnostic: send *prompt* directly to LLMEngine.ask().
+    Bypasses planner, vision, and workflow parser entirely.
+    """
+    print()
+    if not llm.is_available():
+        st = llm.get_status()
+        reason = st.get("unavailable_reason", "No provider configured.")
+        print(yellow("  [LLM] ⚠  Provider unavailable — cannot send prompt."))
+        print(yellow(f"     → {reason}"))
+        print(dim("     Run 'llm_status' for details.\n"))
+        return
+
+    provider = llm._provider.provider_name if llm._provider else "?"
+    model    = llm.model
+    print(dim(f"  [LLM] Sending to {provider} ({model})…"))
+    print()
+
+    try:
+        response = llm.ask(prompt)
+        if response is None:
+            # None means provider unavailable — shouldn't happen at this point
+            print(yellow("  [LLM] No response returned (provider became unavailable).\n"))
+        elif isinstance(response, str) and response.startswith("[LLM ERROR]"):
+            # Surface provider errors clearly
+            error_body = response[len("[LLM ERROR]"):].strip()
+            print(red("  ┌─ LLM Error ───────────────────────────────────────────────┐"))
+            for line in error_body.splitlines():
+                print(red(f"  │  {line}"))
+            print(red("  └───────────────────────────────────────────────────────────┘"))
+            # Check for common actionable errors
+            if "429" in error_body or "RESOURCE_EXHAUSTED" in error_body:
+                print(yellow("  ⚠  Rate limit / quota exhausted."))
+                print(dim("     Free tier quota may be used up for today."))
+                print(dim("     Try: set llm ollama  (local, no quota)"))
+                print(dim("     Or wait a few minutes and try again."))
+            elif "401" in error_body or "API_KEY" in error_body.upper():
+                print(yellow("  ⚠  API key rejected."))
+                print(dim("     Check GEMINI_API_KEY in orbit/.env"))
+            print()
+        else:
+            # Success — print raw response
+            print(bold(cyan("  ┌─ LLM Response ────────────────────────────────────────────┐")))
+            for line in response.splitlines():
+                print(f"  │  {line}")
+            print(bold(cyan("  └───────────────────────────────────────────────────────────┘")))
+            print()
+    except Exception as exc:
+        print(red(f"  [LLM] ask() raised an unexpected error: {exc}\n"))
+
+
+def _llm_ping(llm: "LLMEngine") -> None:
+    """
+    Diagnostic: send a fixed ping prompt and verify the provider replies.
+    Useful to confirm Gemini (or any provider) is wired correctly end-to-end.
+    """
+    _PING_PROMPT = "Reply only with the word PONG"
+    print()
+    if not llm.is_available():
+        st = llm.get_status()
+        reason = st.get("unavailable_reason", "No provider configured.")
+        print(yellow("  [LLM] ⚠  Provider unavailable — ping failed."))
+        print(yellow(f"     → {reason}"))
+        print(dim("     Run 'llm_status' for details.\n"))
+        return
+
+    provider = llm._provider.provider_name if llm._provider else "?"
+    model    = llm.model
+    print(dim(f"  [LLM] Pinging {provider} ({model})…"))
+
+    try:
+        response = llm.ask(_PING_PROMPT)
+        if response is None:
+            print(red("  [LLM] PING ✘  — provider returned None.\n"))
+        elif isinstance(response, str) and response.startswith("[LLM ERROR]"):
+            error_body = response[len("[LLM ERROR]"):].strip()
+            print(red(f"  [LLM] PING ✘  — provider error:"))
+            for line in error_body.splitlines()[:5]:  # first 5 lines only
+                print(red(f"     {line}"))
+            if "429" in error_body or "RESOURCE_EXHAUSTED" in error_body:
+                print(yellow("  ⚠  Rate limit / quota exhausted — provider is wired correctly but quota is used up."))
+                print(dim("     Try: set llm ollama"))
+            print()
+        else:
+            clean = response.strip().upper()
+            if "PONG" in clean:
+                print(green(f"  [LLM] PING ✔  — got: {response.strip()!r}\n"))
+            else:
+                print(yellow(f"  [LLM] PING ~  — unexpected reply: {response.strip()!r}"))
+                print(dim("     (Provider is reachable but didn't follow instructions)\n"))
+    except Exception as exc:
+        print(red(f"  [LLM] PING ✘  — error: {exc}\n"))
+
+
+def _llm_debug(llm: "LLMEngine", prompt: str) -> None:
+    """
+    Full diagnostic: print every detail of a Gemini API call.
+    Uses GeminiProvider.debug_info() + a live call with full introspection.
+    """
+    print()
+    print(bold(cyan("  ┌─ LLM Debug Report ────────────────────────────────────────┐")))
+
+    # 1 — Provider identity
+    provider = llm._provider
+    if provider is None:
+        print(red("  │  No provider configured."))
+        print(bold(cyan("  └───────────────────────────────────────────────────────────┘")))
+        print()
+        return
+
+    print(f"  │  Provider      : {provider.provider_name}")
+    print(f"  │  Model         : {provider.model_name}")
+    print(f"  │  SDK active    : {getattr(provider, '_sdk', 'n/a')}")
+    print(f"  │  is_available  : {provider.is_available()}")
+    print(f"  │  reason        : {provider.unavailable_reason or '(none)'}")
+
+    # 2 — Debug info (GeminiProvider-specific)
+    if hasattr(provider, "debug_info"):
+        try:
+            info = provider.debug_info()
+            print(dim("  │"))
+            print(dim(f"  │  api_key_set         : {info.get('api_key_set')}"))
+            print(dim(f"  │  new_sdk_available   : {info.get('new_sdk_available')}"))
+            print(dim(f"  │  legacy_sdk_available: {info.get('legacy_sdk_available')}"))
+            print(dim(f"  │  new_client          : {info.get('new_client', 'n/a')}"))
+        except Exception as e:
+            print(dim(f"  │  debug_info() error: {e}"))
+
+    print(dim("  │"))
+    print(f"  │  Prompt ({len(prompt)} chars): {prompt[:80]!r}")
+
+    if not provider.is_available():
+        print(bold(cyan("  └───────────────────────────────────────────────────────────┘")))
+        print(yellow("  ⚠  Provider not available — no API call made.\n"))
+        return
+
+    # 3 — Live API call with full introspection
+    print(dim("  │"))
+    print(dim("  │  Making API call…"))
+
+    raw_response  = None
+    raw_exc       = None
+    response_text = None
+
+    try:
+        # Bypass LLMEngine to call the provider directly for maximum detail
+        raw_response = provider._new_client.models.generate_content(  # type: ignore[union-attr]
+            model    = provider.model_name,
+            contents = prompt,
+        ) if getattr(provider, "_new_client", None) else (
+            provider._legacy_model_obj.generate_content(prompt)  # type: ignore[union-attr]
+            if getattr(provider, "_legacy_model_obj", None) else None
+        )
+    except Exception as exc:
+        raw_exc = exc
+
+    print(dim("  │"))
+    if raw_exc is not None:
+        print(red(f"  │  Exception type: {type(raw_exc).__name__}"))
+        for line in str(raw_exc).splitlines()[:8]:
+            print(red(f"  │  {line}"))
+        if "429" in str(raw_exc) or "RESOURCE_EXHAUSTED" in str(raw_exc):
+            print(yellow("  │  ► 429 Rate limit / quota exhausted"))
+    elif raw_response is not None:
+        print(dim(f"  │  Response type     : {type(raw_response).__name__}"))
+        print(dim(f"  │  Response repr     : {repr(raw_response)[:200]}"))
+        # Try to extract text
+        text_attr = getattr(raw_response, "text", _SENTINEL := object())
+        if text_attr is not _SENTINEL:
+            print(dim(f"  │  response.text     : {repr(text_attr)[:200]}"))
+            response_text = str(text_attr).strip() if text_attr else None
+        candidates = getattr(raw_response, "candidates", None)
+        print(dim(f"  │  candidates count  : {len(candidates) if candidates else 0}"))
+        if candidates:
+            c0 = candidates[0]
+            parts = getattr(getattr(c0, "content", None), "parts", [])
+            print(dim(f"  │  parts count       : {len(parts)}"))
+            if parts:
+                p0_text = getattr(parts[0], "text", None)
+                print(dim(f"  │  parts[0].text     : {repr(p0_text)[:200]}"))
+                if response_text is None and p0_text:
+                    response_text = str(p0_text).strip()
+    else:
+        print(yellow("  │  No response and no exception — raw_response is None"))
+
+    print(dim("  │"))
+    print(f"  │  Final extracted text: {repr(response_text)[:200]}")
+    print(bold(cyan("  └───────────────────────────────────────────────────────────┘")))
+    if response_text:
+        print(green(f"  ✔  Gemini is working. Response: {response_text!r}\n"))
+    elif raw_exc is not None:
+        print(yellow(f"  ⚠  API call failed — see error above.\n"))
+    else:
+        print(red("  ✘  No text extracted from response — check candidates structure above.\n"))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Intent Router helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _print_intent_debug(router: "IntentRouter", text: str) -> None:
+    """
+    Diagnostic: classify *text* and print a full intent breakdown.
+    Bypasses all pipelines — calls IntentRouter.classify() directly.
+    """
+    print()
+    result = router.classify(text)
+
+    conf_color = green if result.confidence >= 0.85 else (
+        yellow if result.confidence >= 0.60 else red
+    )
+
+    print(bold(cyan("  ┌─ Intent Classification ──────────────────────────────────────┐")))
+    print(f"  │  Input      : {text!r}")
+    print(f"  │  Intent     : {bold(result.intent)}")
+    print(f"  │  Confidence : {conf_color(f'{result.confidence:.2f}')}")
+    print(f"  │  Method     : {result.method}")
+    print(f"  │  Source     : {result.source}")
+    print(f"  │  Entities   : {result.entities!r}")
+    print(f"  │  Reason     : {result.reason}")
+    print(f"  │  Time       : {result.classification_time_ms:.1f} ms")
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_decision_debug(
+    router: "IntentRouter",
+    decision_router: "DecisionRouter",
+    text: str,
+) -> None:
+    """
+    Diagnostic: classify *text* and print the full Decision Router breakdown.
+    Shows Intent, Engine, Provider, Planner flag, Confidence, and Reason.
+    Bypasses all pipelines — calls IntentRouter.classify() then
+    DecisionRouter.decide() directly.
+    """
+    print()
+    intent_result   = router.classify(text)
+    decision_result = decision_router.decide(intent_result)
+
+    i_conf_color = green if intent_result.confidence >= 0.85 else (
+        yellow if intent_result.confidence >= 0.60 else red
+    )
+    d_conf_color = green if decision_result.confidence >= 0.85 else (
+        yellow if decision_result.confidence >= 0.60 else red
+    )
+    planner_color = yellow if decision_result.planner_required else green
+
+    print(bold(cyan("  ┌─ Decision Router Breakdown ──────────────────────────────────┐")))
+    print(f"  │  Input          : {text!r}")
+    print(bold(cyan("  │")))
+    print(f"  │  [Intent]")
+    print(f"  │    Intent       : {bold(intent_result.intent)}")
+    print(f"  │    Confidence   : {i_conf_color(f'{intent_result.confidence:.2f}')}")
+    print(f"  │    Method       : {intent_result.method}")
+    print(f"  │    Source       : {intent_result.source}")
+    print(f"  │    Entities     : {intent_result.entities!r}")
+    print(f"  │    Time         : {intent_result.classification_time_ms:.1f} ms")
+    print(bold(cyan("  │")))
+    print(f"  │  [Decision]")
+    print(f"  │    Engine       : {bold(decision_result.engine)}")
+    print(f"  │    Provider     : {decision_result.provider}")
+    print(f"  │    Planner      : {planner_color(str(decision_result.planner_required))}")
+    print(f"  │    Confidence   : {d_conf_color(f'{decision_result.confidence:.2f}')}")
+    print(f"  │    Reason       : {decision_result.reason}")
+    print(f"  │    Time         : {decision_result.decision_time_ms:.1f} ms")
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_intent_history(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Pretty-print the rolling intent history from runtime.intent_history."""
+    print()
+    history = list(runtime.intent_history)
+    if not history:
+        print(yellow("  [INTENT] No history yet. Run some commands first.\n"))
+        return
+
+    print(bold(cyan(f"  Intent History — last {len(history)} classification(s)")))
+    print(dim("  " + "─" * 62))
+    for i, r in enumerate(reversed(history), 1):
+        conf_color = green if r.confidence >= 0.85 else (
+            yellow if r.confidence >= 0.60 else red
+        )
+        entities_str = (
+            f"  [{', '.join(r.entities[:3])}]" if r.entities else ""
+        )
+        print(
+            f"  {dim(str(i).rjust(3))}. "
+            f"{bold(r.intent.ljust(22))} "
+            f"{conf_color(f'{r.confidence:.2f}')}  "
+            f"{dim(r.source.ljust(8))}"
+            f"{dim(entities_str)}"
+        )
     print()
 
 
@@ -2420,6 +2789,46 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "llm_status":
             _print_llm_status(runtime.llm)
+            continue
+
+        if lower == "llm_ping":
+            _llm_ping(runtime.llm)
+            continue
+
+        if lower.startswith("llm_ask "):
+            prompt = raw[8:].strip()
+            if not prompt:
+                print(yellow("\n  Usage: llm_ask <prompt>\n"))
+            else:
+                _llm_ask(runtime.llm, prompt)
+            continue
+
+        if lower.startswith("llm_debug "):
+            prompt = raw[10:].strip()
+            if not prompt:
+                print(yellow("\n  Usage: llm_debug <prompt>\n"))
+            else:
+                _llm_debug(runtime.llm, prompt)
+            continue
+
+        if lower.startswith("intent_debug "):
+            text = raw[13:].strip()
+            if not text:
+                print(yellow("\n  Usage: intent_debug <text>\n"))
+            else:
+                _print_intent_debug(runtime.router, text)
+            continue
+
+        if lower == "intent_history":
+            _print_intent_history(runtime)
+            continue
+
+        if lower.startswith("decision_debug "):
+            text = raw[15:].strip()
+            if not text:
+                print(yellow("\n  Usage: decision_debug <text>\n"))
+            else:
+                _print_decision_debug(runtime.router, runtime.decision_router, text)
             continue
 
         # ── Natural language command ───────────────────────────────────────
