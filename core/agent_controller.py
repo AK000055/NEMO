@@ -1,0 +1,1256 @@
+"""
+ORBIT — core/agent_controller.py
+===================================
+Agent Controller: Phase 6 of the ORBIT Brain.
+
+The Agent Controller is the central orchestration layer for ORBIT.
+It is the single entry point responsible for coordinating all intelligent
+subsystems: Memory, Context, Intent Router, Decision Router, Provider
+Manager, Autonomous Planner, Execution Monitor, and Execution Engine.
+
+Architecture position
+---------------------
+::
+
+    User
+      └─ AgentController             ← Phase 6 (this module)
+           ├─ MemoryEngine           ← Phase 0 (existing)
+           ├─ ContextEngine          ← Phase 0 (existing)
+           ├─ IntentRouter           ← Phase 1
+           ├─ DecisionRouter         ← Phase 2
+           ├─ ProviderManager        ← Phase 5
+           ├─ AutonomousPlanner      ← Phase 3
+           ├─ ExecutionMonitor       ← Phase 4
+           └─ TaskAutomationEngine   ← Phase 0 (existing)
+
+Design contracts
+----------------
+* **Does not replace** any existing component.
+* **Does not duplicate** logic already implemented elsewhere.
+* **Never executes prompts** — delegates to LLMEngine via ProviderManager.
+* **Backward compatible** — ORBITRuntime.run() still works unchanged.
+* **Zero circular imports** — uses TYPE_CHECKING + string annotations.
+* **Fully optional** — the existing pipeline still works when AgentController
+  is not present.
+
+Clarification policy
+---------------------
+When intent confidence is below ``CLARIFICATION_THRESHOLD`` and the user
+input is very short, the controller returns a clarification request instead
+of executing.
+
+Confirmation policy
+--------------------
+Intents whose ``reason`` contains a destructive keyword (delete, shutdown,
+restart, format, kill) trigger a confirmation gate before execution.
+
+Future modules
+--------------
+Self-Replanning, Semantic Memory, Vision Reasoner, Autonomous Goal Loop,
+Proactive Assistant, and Multi-Agent Collaboration all plug into this
+controller via the AgentRequest → AgentResponse pipeline.
+"""
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Deque, Dict, List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from core.intent_router     import IntentRouter, IntentResult
+    from core.decision_router   import DecisionRouter, DecisionResult
+    from core.provider_manager  import ProviderManager
+    from core.autonomous_planner import AutonomousPlanner, ExecutionPlan
+    from core.execution_monitor  import ExecutionMonitor, ExecutionSession
+    from core.memory_engine     import MemoryEngine
+    from core.context_engine    import ContextEngine, OrbitContextEngine
+
+_log = logging.getLogger("orbit.agent_controller")
+
+# ── Tunables ──────────────────────────────────────────────────────────────────
+CLARIFICATION_THRESHOLD  = 0.35   # below this → ask for clarification
+CONFIRMATION_THRESHOLD   = 0.70   # above this with destructive intent → confirm
+REQUEST_HISTORY_SIZE     = 50     # rolling history of AgentRequests
+METRICS_HISTORY_SIZE     = 200    # rolling history for avg-latency computation
+
+# Intents that always require explicit confirmation
+_DESTRUCTIVE_INTENTS = {
+    "system.control",    # shutdown / restart
+    "filesystem.delete", # file deletion
+    "filesystem.format", # disk format
+    "process.kill",      # kill processes
+}
+
+# Intents that should consult Memory Engine
+_MEMORY_INTENTS = {
+    "memory.recall",
+    "memory.remember",
+    "knowledge.question",
+    "context.query",
+    "context.suggest",
+}
+
+# Intents that should consult Context Engine
+_CONTEXT_INTENTS = {
+    "context.query",
+    "context.suggest",
+    "context.status",
+    "context.history",
+    "context.summarize",
+}
+
+# Intents that need Vision
+_VISION_INTENTS = {
+    "vision.describe",
+    "vision.find",
+    "vision.click",
+    "vision.ocr",
+    "vision.read",
+}
+
+# Intents that always need planning
+_PLANNING_INTENTS = {
+    "planning",
+    "automation.workflow",
+    "coding",
+    "coding.debug",
+    "coding.generate",
+    "coding.refactor",
+    "coding.review",
+}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AgentState
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AgentState(str, Enum):
+    """
+    Runtime state of the Agent Controller for a single request.
+
+    Inherits from ``str`` so states can be compared with plain strings
+    (``state == "thinking"`` works without importing the enum).
+    """
+    IDLE                 = "idle"
+    THINKING             = "thinking"
+    PLANNING             = "planning"
+    EXECUTING            = "executing"
+    WAITING_CONFIRMATION = "waiting_confirmation"
+    WAITING_USER         = "waiting_user"
+    COMPLETED            = "completed"
+    FAILED               = "failed"
+    CANCELLED            = "cancelled"
+
+    def is_terminal(self) -> bool:
+        """Return True when no further transitions are expected."""
+        return self in (
+            AgentState.COMPLETED,
+            AgentState.FAILED,
+            AgentState.CANCELLED,
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AgentRequest
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class AgentRequest:
+    """
+    A single user request entering the Agent Controller pipeline.
+
+    Attributes
+    ----------
+    request_id : str
+        Unique UUID for this request (auto-generated).
+    text : str
+        The raw user text input.
+    voice : bool
+        True when the input originated from voice recognition.
+    attachments : list[Any]
+        Optional file paths, images, or other binary payloads.
+    timestamp : float
+        Unix timestamp when the request was received (auto-set).
+    source : str
+        Origin channel — ``"cli"``, ``"api"``, ``"voice"``, etc.
+    metadata : dict
+        Arbitrary caller-supplied metadata passed through unchanged.
+    """
+    text:        str
+    request_id:  str           = field(default_factory=lambda: str(uuid.uuid4()))
+    voice:       bool          = False
+    attachments: List[Any]     = field(default_factory=list)
+    timestamp:   float         = field(default_factory=time.time)
+    source:      str           = "cli"
+    metadata:    Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.text or not self.text.strip():
+            raise ValueError("AgentRequest.text must be non-empty.")
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable summary."""
+        return {
+            "request_id":  self.request_id[:8],
+            "text":        self.text[:80],
+            "voice":       self.voice,
+            "source":      self.source,
+            "timestamp":   self.timestamp,
+            "attachments": len(self.attachments),
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AgentResponse
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class AgentResponse:
+    """
+    The complete response produced by the Agent Controller for one request.
+
+    Attributes
+    ----------
+    success : bool
+        True when the request was handled without terminal failure.
+    response : str
+        Human-readable response text or clarification question.
+    intent : str
+        Classified intent string from IntentRouter.
+    decision : str
+        Engine selected by DecisionRouter.
+    provider : str | None
+        LLM provider selected by ProviderManager (``None`` = no LLM needed).
+    plan : ExecutionPlan | None
+        The plan generated by AutonomousPlanner (``None`` when not needed).
+    execution_summary : dict
+        Subset of the engine result dict relevant for the caller.
+    confidence : float
+        Final composite confidence [0.0, 1.0].
+    duration : float
+        Total wall-clock seconds for this request.
+    metadata : dict
+        Pass-through of AgentRequest.metadata plus controller annotations.
+    needs_clarification : bool
+        True when the controller is asking the user for more information.
+    needs_confirmation : bool
+        True when the controller is waiting for user confirmation.
+    state : AgentState
+        Final state at response time.
+    request_id : str
+        Mirrors AgentRequest.request_id.
+    memory_consulted : bool
+        True when MemoryEngine was queried during this request.
+    context_consulted : bool
+        True when ContextEngine was queried during this request.
+    vision_used : bool
+        True when Vision system was activated during this request.
+    planner_used : bool
+        True when AutonomousPlanner generated a plan for this request.
+    """
+    success:             bool
+    response:            str
+    intent:              str              = ""
+    decision:            str              = ""
+    provider:            Optional[str]    = None
+    plan:                Optional[Any]    = None   # ExecutionPlan or None
+    execution_summary:   Dict[str, Any]   = field(default_factory=dict)
+    confidence:          float            = 0.0
+    duration:            float            = 0.0
+    metadata:            Dict[str, Any]   = field(default_factory=dict)
+    needs_clarification: bool             = False
+    needs_confirmation:  bool             = False
+    state:               AgentState       = AgentState.COMPLETED
+    request_id:          str              = ""
+    memory_consulted:    bool             = False
+    context_consulted:   bool             = False
+    vision_used:         bool             = False
+    planner_used:        bool             = False
+    # Skill System — set when a Skill handled Stage 7.5 execution
+    skill_name:          str              = ""     # name of skill used, or ""
+    skill_used:          bool             = False  # True when a Skill ran Stage 7.5
+    # Full raw engine result dict — stored for CLI display via _print_result()
+    _full_engine_result: Dict[str, Any]   = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable summary for logging and CLI display."""
+        return {
+            "request_id":          self.request_id[:8] if self.request_id else "",
+            "success":             self.success,
+            "response":            self.response[:120],
+            "intent":              self.intent,
+            "decision":            self.decision,
+            "provider":            self.provider,
+            "confidence":          round(self.confidence, 3),
+            "duration_ms":         round(self.duration * 1000, 1),
+            "state":               self.state.value,
+            "needs_clarification": self.needs_clarification,
+            "needs_confirmation":  self.needs_confirmation,
+            "memory_consulted":    self.memory_consulted,
+            "context_consulted":   self.context_consulted,
+            "vision_used":         self.vision_used,
+            "planner_used":        self.planner_used,
+            "skill_name":          self.skill_name,
+            "skill_used":          self.skill_used,
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AgentMetrics
+# ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class AgentMetrics:
+    """
+    Rolling runtime metrics for the Agent Controller.
+
+    Updated after every request by :meth:`AgentController._record_metrics`.
+    """
+    total_requests:      int   = 0
+    successful_requests: int   = 0
+    failed_requests:     int   = 0
+    clarification_count: int   = 0
+    confirmation_count:  int   = 0
+    planner_uses:        int   = 0
+    memory_uses:         int   = 0
+    context_uses:        int   = 0
+    vision_uses:         int   = 0
+    # Provider usage counters — keyed by provider name
+    provider_usage:      Dict[str, int] = field(default_factory=dict)
+    # Rolling latencies for avg_latency computation
+    _latencies:          Deque[float]   = field(
+        default_factory=lambda: deque(maxlen=METRICS_HISTORY_SIZE)
+    )
+
+    # ── Agent Mode metrics (updated by AgentLoop after each completed goal) ──
+    active_goal:           Optional[str] = None     # currently running goal text
+    completed_goals:       int   = 0                # successfully completed goals
+    cancelled_goals:       int   = 0                # user-cancelled goals
+    replans:               int   = 0                # total replanning invocations
+    iterations:            int   = 0                # total step executions across all goals
+    total_goal_steps:      int   = 0                # denominator for avg_steps_per_goal
+    total_goal_duration:   float = 0.0              # denominator for avg_goal_duration
+    # ── Skill System metrics (updated by _record_metrics after Stage 7.5) ───
+    skill_uses:            Dict[str, int]   = field(default_factory=dict)
+    skill_failures:        Dict[str, int]   = field(default_factory=dict)
+
+    @property
+    def avg_latency_s(self) -> float:
+        """Average request latency in seconds."""
+        if not self._latencies:
+            return 0.0
+        return round(sum(self._latencies) / len(self._latencies), 4)
+
+    @property
+    def avg_latency_ms(self) -> float:
+        return round(self.avg_latency_s * 1000, 1)
+
+    @property
+    def success_rate(self) -> float:
+        if self.total_requests == 0:
+            return 0.0
+        return round(self.successful_requests / self.total_requests, 4)
+
+    @property
+    def avg_steps_per_goal(self) -> float:
+        """Average steps completed per goal (across completed goals)."""
+        if self.completed_goals == 0:
+            return 0.0
+        return round(self.total_goal_steps / self.completed_goals, 1)
+
+    @property
+    def avg_goal_duration(self) -> float:
+        """Average wall-clock duration per completed goal in seconds."""
+        if self.completed_goals == 0:
+            return 0.0
+        return round(self.total_goal_duration / self.completed_goals, 2)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total_requests":      self.total_requests,
+            "successful_requests": self.successful_requests,
+            "failed_requests":     self.failed_requests,
+            "success_rate":        f"{self.success_rate * 100:.1f}%",
+            "avg_latency_ms":      self.avg_latency_ms,
+            "clarification_count": self.clarification_count,
+            "confirmation_count":  self.confirmation_count,
+            "planner_uses":        self.planner_uses,
+            "memory_uses":         self.memory_uses,
+            "context_uses":        self.context_uses,
+            "vision_uses":         self.vision_uses,
+            "provider_usage":      dict(self.provider_usage),
+            # Agent Mode
+            "active_goal":         self.active_goal,
+            "completed_goals":     self.completed_goals,
+            "cancelled_goals":     self.cancelled_goals,
+            "replans":             self.replans,
+            "iterations":          self.iterations,
+            "avg_steps_per_goal":  self.avg_steps_per_goal,
+            "avg_goal_duration_s": self.avg_goal_duration,
+            # Skill System
+            "skill_uses":          dict(self.skill_uses),
+            "skill_failures":      dict(self.skill_failures),
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AgentController
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AgentController:
+    """
+    Phase 6 of the ORBIT Brain — central orchestration layer.
+
+    The AgentController coordinates all ORBIT intelligent subsystems to
+    process every user request through a consistent, observable pipeline.
+    It does NOT replace any existing component; it orchestrates them.
+
+    Parameters
+    ----------
+    intent_router : IntentRouter
+    decision_router : DecisionRouter
+    provider_manager : ProviderManager
+    autonomous_planner : AutonomousPlanner
+    execution_monitor : ExecutionMonitor
+    memory : MemoryEngine
+    context_engine : OrbitContextEngine
+    llm : LLMEngine, optional
+        Shared LLMEngine instance. Used only to check availability.
+    verbose : bool
+        Print ``[AGENT]`` structured debug lines to stdout.
+    clarification_threshold : float
+        Intent confidence below which a clarification is returned.
+    require_confirmation_for : set[str], optional
+        Override the default set of destructive intents.
+
+    Usage
+    -----
+    .. code-block:: python
+
+        controller = AgentController(
+            intent_router      = rt.router,
+            decision_router    = rt.decision_router,
+            provider_manager   = rt.provider_manager,
+            autonomous_planner = rt.autonomous_planner,
+            execution_monitor  = rt.execution_monitor,
+            memory             = rt.memory,
+            context_engine     = rt.context_engine,
+        )
+        request  = AgentRequest(text="open chrome and search AI news")
+        response = controller.handle(request, runtime=rt)
+    """
+
+    def __init__(
+        self,
+        intent_router:              "IntentRouter",
+        decision_router:            "DecisionRouter",
+        provider_manager:           "ProviderManager",
+        autonomous_planner:         "AutonomousPlanner",
+        execution_monitor:          "ExecutionMonitor",
+        memory:                     "MemoryEngine",
+        context_engine:             "OrbitContextEngine",
+        llm:                        Optional[Any] = None,
+        verbose:                    bool          = False,
+        clarification_threshold:    float         = CLARIFICATION_THRESHOLD,
+        require_confirmation_for:   Optional[set] = None,
+    ) -> None:
+        self._router    = intent_router
+        self._decision  = decision_router
+        self._pm        = provider_manager
+        self._planner   = autonomous_planner
+        self._monitor   = execution_monitor
+        self._memory    = memory
+        self._ctx       = context_engine
+        self._llm       = llm
+        self._verbose   = verbose
+        self._clr_thr   = clarification_threshold
+        self._confirm_intents: set = (
+            require_confirmation_for
+            if require_confirmation_for is not None
+            else set(_DESTRUCTIVE_INTENTS)
+        )
+
+        # Current and rolling state
+        self._state:   AgentState            = AgentState.IDLE
+        self._metrics: AgentMetrics          = AgentMetrics()
+        self._history: Deque[AgentResponse]  = deque(maxlen=REQUEST_HISTORY_SIZE)
+        # Agent Mode — wired after construction via attach_loop()
+        self._loop:          Optional[Any]   = None  # AgentLoop instance
+        # Skill System — wired after construction via attach_skill_manager()
+        self._skill_manager: Optional[Any]   = None  # SkillManager instance
+
+        _log.info("[AGENT] Controller initialised.")
+        if self._verbose:
+            print(
+                f"[AGENT] Initialised  clr_threshold={self._clr_thr}  "
+                f"confirm_intents={sorted(self._confirm_intents)}"
+            )
+
+    # ── State ─────────────────────────────────────────────────────────────────
+
+    @property
+    def state(self) -> AgentState:
+        """Current AgentState of the controller."""
+        return self._state
+
+    @property
+    def metrics(self) -> AgentMetrics:
+        """Live :class:`AgentMetrics` instance."""
+        return self._metrics
+
+    @property
+    def history(self) -> List[AgentResponse]:
+        """Copy of the rolling response history."""
+        return list(self._history)
+
+    def _set_state(self, state: AgentState) -> None:
+        """Transition to a new state (logged in verbose mode)."""
+        old = self._state
+        self._state = state
+        if self._verbose and old != state:
+            print(f"[AGENT] State: {old.value} -> {state.value}")
+
+    def attach_loop(self, loop: Any) -> None:
+        """
+        Wire an AgentLoop instance to this controller.
+
+        When the loop is enabled, Stage 10 delegates iterative goal execution
+        to loop.run_goal() instead of calling runtime.run() directly.
+        Only one loop can be attached at a time.
+
+        Parameters
+        ----------
+        loop:
+            An :class:`~core.agent_loop.AgentLoop` instance.
+        """
+        self._loop = loop
+        _log.info("[AGENT] AgentLoop attached (enabled=%s).", getattr(loop, 'enabled', False))
+
+    def attach_skill_manager(self, manager: Any) -> None:
+        """
+        Wire a SkillManager to this controller (Phase 7).
+
+        When attached, Stage 7.5 queries the registry for a matching Skill
+        before invoking the Planner or runtime.run().
+        Only one SkillManager can be attached at a time.
+
+        Parameters
+        ----------
+        manager:
+            A :class:`~core.skills.manager.SkillManager` instance.
+        """
+        self._skill_manager = manager
+        count = len(manager.registry) if manager else 0
+        _log.info("[AGENT] SkillManager attached (%d skills).", count)
+
+
+    # ── Main entry point ──────────────────────────────────────────────────────
+
+    def handle(
+        self,
+        request:  "AgentRequest",
+        runtime:  Optional[Any] = None,
+    ) -> "AgentResponse":
+        """
+        Process one :class:`AgentRequest` through the full agent pipeline.
+
+        This is the **only** public method that external callers need.
+        It orchestrates all subsystems and returns a complete
+        :class:`AgentResponse`.
+
+        The ``runtime`` argument is optional but enables the controller to
+        invoke the existing ``ORBITRuntime.run()`` engine pipeline.
+        Without it, the controller stops after planning.
+
+        Parameters
+        ----------
+        request : AgentRequest
+            The incoming user request.
+        runtime : ORBITRuntime, optional
+            The live runtime — used to call ``runtime.run()`` for execution.
+
+        Returns
+        -------
+        AgentResponse
+            Structured result covering every pipeline stage.
+        """
+        t_start = time.perf_counter()
+        self._set_state(AgentState.THINKING)
+
+        _log.info(
+            "[AGENT] handle  id=%s  source=%s  text=%r",
+            request.request_id[:8], request.source, request.text[:60],
+        )
+
+        # Fast-path: empty text guard (already enforced by AgentRequest,
+        # but kept here for safety against direct construction)
+        if not request.text or not request.text.strip():
+            return self._error_response(
+                request, "Empty request — nothing to do.", t_start
+            )
+
+        # ── Stage 1: Memory lookup ─────────────────────────────────────────
+        memory_context: Dict[str, Any] = {}
+        memory_consulted = False
+        try:
+            memory_context, memory_consulted = self._consult_memory(request)
+        except Exception as exc:
+            _log.warning("[AGENT] Memory lookup failed: %s", exc)
+
+        # ── Stage 2: Context lookup ────────────────────────────────────────
+        context_text = request.text
+        context_consulted = False
+        try:
+            context_text, context_consulted = self._consult_context(
+                request, memory_context
+            )
+        except Exception as exc:
+            _log.warning("[AGENT] Context lookup failed: %s", exc)
+
+        # ── Stage 3: Intent classification ────────────────────────────────
+        try:
+            intent_result = self._router.classify(context_text)
+        except Exception as exc:
+            _log.error("[AGENT] Intent classification failed: %s", exc)
+            return self._error_response(
+                request, f"Intent classification error: {exc}", t_start
+            )
+
+        if self._verbose:
+            print(
+                f"[AGENT] Intent: {intent_result.intent}  "
+                f"conf={intent_result.confidence:.2f}  "
+                f"method={intent_result.method}"
+            )
+
+        # ── Stage 4: Clarification gate ────────────────────────────────────
+        if self._needs_clarification(request, intent_result):
+            self._set_state(AgentState.WAITING_USER)
+            question = self._build_clarification(request, intent_result)
+            duration = time.perf_counter() - t_start
+            resp = AgentResponse(
+                success             = True,
+                response            = question,
+                intent              = intent_result.intent,
+                confidence          = intent_result.confidence,
+                duration            = duration,
+                state               = AgentState.WAITING_USER,
+                needs_clarification = True,
+                request_id          = request.request_id,
+                memory_consulted    = memory_consulted,
+                context_consulted   = context_consulted,
+                metadata            = dict(request.metadata),
+            )
+            self._finalize(resp)
+            return resp
+
+        # ── Stage 5: Decision routing ──────────────────────────────────────
+        try:
+            decision_result = self._decision.decide(intent_result)
+        except Exception as exc:
+            _log.error("[AGENT] Decision routing failed: %s", exc)
+            return self._error_response(
+                request, f"Decision routing error: {exc}", t_start
+            )
+
+        if self._verbose:
+            print(
+                f"[AGENT] Decision: engine={decision_result.engine}  "
+                f"provider={decision_result.provider}  "
+                f"planner={decision_result.planner_required}"
+            )
+
+        # ── Stage 6: Confirmation gate (destructive intents) ────────────────
+        if self._needs_confirmation(intent_result):
+            self._set_state(AgentState.WAITING_CONFIRMATION)
+            duration = time.perf_counter() - t_start
+            resp = AgentResponse(
+                success            = True,
+                response           = self._build_confirmation_request(intent_result),
+                intent             = intent_result.intent,
+                decision           = decision_result.engine,
+                confidence         = intent_result.confidence,
+                duration           = duration,
+                state              = AgentState.WAITING_CONFIRMATION,
+                needs_confirmation = True,
+                request_id         = request.request_id,
+                memory_consulted   = memory_consulted,
+                context_consulted  = context_consulted,
+                metadata           = dict(request.metadata),
+            )
+            self._finalize(resp)
+            return resp
+
+        # ── Stage 7: Provider selection ────────────────────────────────────
+        task_category = self._intent_to_task(intent_result.intent)
+        selected_provider: Optional[str] = None
+        try:
+            selected_provider, prov_reason = self._pm.select_provider(
+                task=task_category
+            )
+            if self._verbose and selected_provider:
+                print(f"[AGENT] Provider: {selected_provider}  ({task_category})")
+        except Exception as exc:
+            _log.warning("[AGENT] Provider selection failed: %s", exc)
+
+        # ── Stage 7.5: Skill Registry ──────────────────────────────────────────
+        # If a Skill can handle this request, execute it and skip Stages 8-10.
+        # If no Skill matches (or skill SELECTION fails), fall through to the
+        # existing Planner → runtime.run() pipeline unchanged.
+        #
+        # Safety invariant — at-most-once execution (D1 fix):
+        #   _skill_handled is set True BEFORE execute() is called.
+        #   If execute() raises, we do NOT fall back to runtime.run() because a
+        #   side effect may have already occurred.  Only SELECTION failures are
+        #   safe to fall back from.
+        plan:              Optional[Any]   = None
+        planner_used:      bool            = False
+        vision_used:       bool            = False
+        engine_result:     Dict[str, Any]  = {}
+        execution_summary: Dict[str, Any] = {}
+        success:           bool            = False
+        _skill_handled:    bool            = False
+        _skill_name_used:  str             = ""
+
+        if self._skill_manager is not None and runtime is not None:
+            # --- Phase A: selection (safe to catch-and-fallback) ----------------
+            _best = None
+            try:
+                from core.skills.base import (
+                    SkillRequest as _SkillReq,
+                    SkillContext  as _SkillCtx,
+                )
+                _sk_req = _SkillReq(
+                    text       = request.text,
+                    intent     = intent_result.intent,
+                    confidence = intent_result.confidence,
+                    metadata   = {
+                        "entities": intent_result.entities,
+                        "engine":   decision_result.engine,
+                        **request.metadata,
+                    },
+                )
+                _best = self._skill_manager.registry.select(_sk_req)
+            except Exception as _sel_exc:
+                _log.warning(
+                    "[AGENT] Skill selection error (fallback safe): %s", _sel_exc
+                )
+
+            # --- Phase B: execution (NOT safe to catch-and-fallback) -----------
+            if _best is not None:
+                _skill, _score = _best
+                _sk_ctx = _SkillCtx(
+                    runtime           = runtime,
+                    memory            = self._memory,
+                    execution_monitor = self._monitor,
+                    provider_manager  = self._pm,
+                    metrics           = self._metrics,
+                )
+                # Mark handled BEFORE execute() — prevents double-execution if
+                # execute() raises after a side effect has already occurred.
+                _skill_handled   = True
+                _skill_name_used = _skill.name
+                _t_skill         = time.perf_counter()
+                try:
+                    _sk_resp = _skill.execute(_sk_req, _sk_ctx)
+                    _sk_lat  = time.perf_counter() - _t_skill
+                    engine_result    = _sk_resp.to_engine_result()
+                    execution_summary = {
+                        "status":        engine_result.get("status", "unknown"),
+                        "steps_passed":  engine_result.get("steps_passed", 0),
+                        "steps_failed":  engine_result.get("steps_failed", 0),
+                        "steps_skipped": engine_result.get("steps_skipped", 0),
+                        "elapsed_s":     engine_result.get("elapsed_s", 0.0),
+                        "skill":         _skill.name,
+                    }
+                    success = _sk_resp.success
+                    self._skill_manager.registry.record_use(
+                        _skill.name, success, _sk_lat
+                    )
+                    if self._verbose:
+                        print(
+                            f"[AGENT] Skill: {_skill.name!r}  "
+                            f"group={_skill.priority_group.name}  "
+                            f"score={_score:.1f}  "
+                            f"success={success}  "
+                            f"{_sk_lat * 1000:.0f}ms"
+                        )
+                except Exception as _exec_exc:
+                    _sk_lat = time.perf_counter() - _t_skill
+                    _log.warning(
+                        "[AGENT] Skill %r execute() raised "
+                        "(NO fallback — side effect possible): %s",
+                        _skill.name, _exec_exc,
+                    )
+                    self._skill_manager.registry.record_use(
+                        _skill.name, False, _sk_lat
+                    )
+                    success           = False
+                    engine_result     = {}
+                    execution_summary = {
+                        "status": "skill_error",
+                        "error":  str(_exec_exc),
+                        "skill":  _skill.name,
+                    }
+
+        if not _skill_handled:
+            # ── Stage 8: Planning decision ─────────────────────────────────
+            self._set_state(AgentState.PLANNING)
+
+            if self._should_plan(intent_result, decision_result):
+                try:
+                    plan = self._planner.plan(
+                        goal            = context_text,
+                        intent_result   = intent_result,
+                        decision_result = decision_result,
+                        context         = self._ctx,
+                        memory          = self._memory,
+                        runtime_state   = {"memory_context": memory_context},
+                    )
+                    planner_used = bool(plan and plan.estimated_steps > 0)
+                    if self._verbose:
+                        print(
+                            f"[AGENT] Plan: {plan.estimated_steps} steps  "
+                            f"conf={plan.confidence:.2f}  "
+                            f"confirm={plan.requires_confirmation}"
+                        )
+                except Exception as exc:
+                    _log.warning("[AGENT] Planner failed: %s", exc)
+
+            # ── Stage 9: Vision check ──────────────────────────────────────
+            _VISION_KW = (
+                "describe", "screen", "find button", "find the", "click on",
+                "read screen", "ocr", "what is on", "what do you see",
+                "what's on", "show me", "look at",
+            )
+            _text_lower = request.text.lower()
+            vision_used = (
+                intent_result.intent in _VISION_INTENTS
+                or any(kw in _text_lower for kw in _VISION_KW)
+            )
+
+            # ── Stage 10: Execution ────────────────────────────────────────
+            self._set_state(AgentState.EXECUTING)
+
+            if runtime is not None:
+                try:
+                    if (
+                        self._loop is not None
+                        and self._loop.enabled
+                        and plan is not None
+                        and plan.steps
+                    ):
+                        from core.agent_loop import ExecutionContext as _ExCtx
+                        _ctx = _ExCtx(
+                            runtime         = runtime,
+                            confirmation_fn = request.metadata.get("confirmation_fn"),
+                            progress_fn     = request.metadata.get("progress_fn"),
+                            metrics         = self._metrics,
+                        )
+                        loop_result = self._loop.run_goal(
+                            goal = request.text,
+                            plan = plan,
+                            ctx  = _ctx,
+                        )
+                        if loop_result.get("status") == "fallback":
+                            engine_result = runtime.run(request.text)
+                        else:
+                            engine_result = loop_result
+                    else:
+                        engine_result = runtime.run(request.text)
+
+                    execution_summary = {
+                        "status":         engine_result.get("status", "unknown"),
+                        "steps_passed":   engine_result.get("steps_passed", 0),
+                        "steps_failed":   engine_result.get("steps_failed", 0),
+                        "steps_skipped":  engine_result.get("steps_skipped", 0),
+                        "elapsed_s":      engine_result.get("elapsed_s", 0.0),
+                        "session_id":     engine_result.get("session_id", ""),
+                        "exec_status":    engine_result.get("exec_status", ""),
+                        "exec_progress":  engine_result.get("exec_progress", 0.0),
+                    }
+                    success = engine_result.get("status") in ("success", "partial")
+
+                    if selected_provider:
+                        latency_s = engine_result.get("elapsed_s", 0.0)
+                        self._pm.record_request(
+                            provider_name = selected_provider,
+                            success       = success,
+                            latency_s     = latency_s,
+                            task          = task_category,
+                        )
+                except Exception as exc:
+                    _log.error("[AGENT] Execution failed: %s", exc)
+                    success           = False
+                    engine_result     = {}
+                    execution_summary = {"status": "error", "error": str(exc)}
+            else:
+                # No runtime — planning only mode
+                success           = plan is not None or True
+                engine_result     = {}
+                execution_summary = {"status": "no_runtime", "planned": planner_used}
+
+        # ── Stage 11: Build response ────────────────────────────────────────
+        duration = time.perf_counter() - t_start
+        final_state = AgentState.COMPLETED if success else AgentState.FAILED
+
+        response_text = self._build_response_text(
+            success, intent_result, execution_summary, plan
+        )
+        confidence = self._composite_confidence(
+            intent_result, decision_result, plan
+        )
+
+        resp = AgentResponse(
+            success             = success,
+            response            = response_text,
+            intent              = intent_result.intent,
+            decision            = decision_result.engine,
+            provider            = selected_provider,
+            plan                = plan,
+            execution_summary   = execution_summary,
+            confidence          = confidence,
+            duration            = duration,
+            state               = final_state,
+            request_id          = request.request_id,
+            memory_consulted    = memory_consulted,
+            context_consulted   = context_consulted,
+            vision_used         = vision_used,
+            planner_used        = planner_used,
+            skill_name          = _skill_name_used,
+            skill_used          = _skill_handled,
+            metadata            = dict(request.metadata),
+            _full_engine_result = engine_result if runtime is not None else {},
+        )
+
+        self._set_state(final_state)
+        self._finalize(resp)
+
+        _log.info(
+            "[AGENT] done  id=%s  intent=%s  engine=%s  provider=%s  "
+            "planner=%s  success=%s  %.0fms",
+            request.request_id[:8], intent_result.intent, decision_result.engine,
+            selected_provider, planner_used, success, duration * 1000,
+        )
+
+        return resp
+
+    # ── Stage helpers ─────────────────────────────────────────────────────────
+
+    def _consult_memory(
+        self, request: "AgentRequest"
+    ) -> tuple[Dict[str, Any], bool]:
+        """
+        Query MemoryEngine when the intent suggests memory is relevant.
+
+        Returns (memory_context_dict, was_consulted).
+        Only queries when the input references memory keywords or aliases.
+        """
+        text_lower = request.text.lower()
+        memory_keywords = (
+            "my project", "my file", "my account", "my email",
+            "remember", "recall", "forgot", "what did i", "last time",
+        )
+        should_query = any(kw in text_lower for kw in memory_keywords)
+
+        if not should_query:
+            return {}, False
+
+        try:
+            resolved_text, alias_key = self._memory.resolve_alias(request.text)
+            preferences = self._memory.get_preferences()
+            context: Dict[str, Any] = {
+                "resolved_text": resolved_text,
+                "alias_key":     alias_key,
+                "preferences":   preferences,
+            }
+            return context, True
+        except Exception:
+            return {}, False
+
+    def _consult_context(
+        self,
+        request:        "AgentRequest",
+        memory_context: Dict[str, Any],
+    ) -> tuple[str, bool]:
+        """
+        Resolve context references and optionally query OrbitContextEngine.
+
+        Returns (resolved_text, was_consulted).
+        """
+        try:
+            from core.context_engine import ContextEngine as CE
+            # Use the underlying ContextEngine.resolve_references() via ctx_engine
+            # OrbitContextEngine does not expose resolve_references() directly —
+            # we access it through the internal _context attribute if available
+            ctx_base = getattr(self._ctx, "_context", None)
+            if ctx_base is not None and hasattr(ctx_base, "resolve_references"):
+                resolved = ctx_base.resolve_references(request.text)
+            else:
+                resolved = request.text
+
+            consulted = resolved != request.text
+            return resolved, consulted
+        except Exception:
+            return request.text, False
+
+    def _needs_clarification(
+        self,
+        request:       "AgentRequest",
+        intent_result: "IntentResult",
+    ) -> bool:
+        """
+        Return True when the request is too ambiguous to execute safely.
+
+        Triggers when:
+        * Intent confidence is below ``clarification_threshold``, AND
+        * The input is very short (≤ 2 words), indicating genuine ambiguity
+          (e.g. bare pronouns like "it", "that", single-word commands without
+          enough context).  Three-word inputs such as "describe my screen" or
+          "open my project" contain enough signal to route correctly.
+        """
+        if intent_result.confidence >= self._clr_thr:
+            return False
+        word_count = len(request.text.strip().split())
+        return word_count <= 2
+
+    def _needs_confirmation(self, intent_result: "IntentResult") -> bool:
+        """
+        Return True when the request requires explicit user confirmation.
+
+        Destructive intents always require confirmation regardless of confidence.
+        """
+        return intent_result.intent in self._confirm_intents
+
+    def _should_plan(
+        self,
+        intent_result:   "IntentResult",
+        decision_result: "DecisionResult",
+    ) -> bool:
+        """
+        Decide whether AutonomousPlanner should be invoked.
+
+        Planning is triggered when:
+        * The intent is in _PLANNING_INTENTS, OR
+        * DecisionRouter set planner_required=True, OR
+        * The request mentions multi-step keywords.
+        """
+        if intent_result.intent in _PLANNING_INTENTS:
+            return True
+        if decision_result.planner_required:
+            return True
+        # Multi-step keyword heuristic
+        multi_step_keywords = (
+            "then", "after that", "and also", "first", "setup",
+            "prepare", "configure", "automate", "workflow",
+        )
+        text_lower = intent_result.reason.lower()
+        return any(kw in text_lower for kw in multi_step_keywords)
+
+    @staticmethod
+    def _intent_to_task(intent: str) -> str:
+        """Map an intent string to a ProviderManager task category."""
+        _map = {
+            "coding":          "coding",
+            "coding.debug":    "coding",
+            "coding.generate": "coding",
+            "coding.refactor": "coding",
+            "coding.review":   "coding",
+            "vision.describe": "vision",
+            "vision.find":     "vision",
+            "vision.click":    "vision",
+            "vision.ocr":      "vision",
+            "planning":        "planning",
+            "reasoning":       "reasoning",
+            "knowledge.question": "reasoning",
+            "context.summarize": "summarization",
+            "context.query":   "conversation",
+            "conversation":    "conversation",
+        }
+        # Use prefix matching for broader coverage
+        for prefix, task in _map.items():
+            if intent == prefix or intent.startswith(prefix + "."):
+                return task
+        return "general"
+
+    def _build_clarification(
+        self,
+        request:       "AgentRequest",
+        intent_result: "IntentResult",
+    ) -> str:
+        """Return a context-specific clarification question."""
+        text = request.text.strip()
+        vague_words = {
+            "it": "What would you like me to open or interact with?",
+            "that": "What specifically are you referring to?",
+            "this": "What exactly should I do with this?",
+            "open it": "What would you like me to open?",
+            "do it": "What would you like me to do?",
+            "run it": "What would you like me to run?",
+        }
+        lower = text.lower()
+        for phrase, question in vague_words.items():
+            if lower == phrase or lower.startswith(phrase + " "):
+                return question
+        return (
+            f"I'm not sure what you mean by {text!r}. "
+            "Could you be more specific? For example: "
+            "'open Chrome', 'search for Python tutorials', or 'create a file'."
+        )
+
+    @staticmethod
+    def _build_confirmation_request(intent_result: "IntentResult") -> str:
+        """Return a confirmation prompt for destructive intents."""
+        _messages = {
+            "system.control":    "This will affect your system (shutdown/restart). Confirm? (yes/no)",
+            "filesystem.delete": "This will permanently delete files. Confirm? (yes/no)",
+            "filesystem.format": "This will format a disk. This cannot be undone. Confirm? (yes/no)",
+            "process.kill":      "This will kill one or more processes. Confirm? (yes/no)",
+        }
+        return _messages.get(
+            intent_result.intent,
+            f"This action ({intent_result.intent}) requires confirmation. Proceed? (yes/no)",
+        )
+
+    @staticmethod
+    def _build_response_text(
+        success:          bool,
+        intent_result:    "IntentResult",
+        execution_summary: Dict[str, Any],
+        plan:             Optional[Any],
+    ) -> str:
+        """Build a brief human-readable response string."""
+        if not success:
+            err = execution_summary.get("error", "Unknown error")
+            return f"I encountered an error: {err}"
+        passed  = execution_summary.get("steps_passed",  0)
+        failed  = execution_summary.get("steps_failed",  0)
+        skipped = execution_summary.get("steps_skipped", 0)
+        status  = execution_summary.get("status", "")
+        if status == "no_runtime":
+            if plan:
+                return (
+                    f"Planned {plan.estimated_steps} step(s) for: {plan.goal}. "
+                    "Ready to execute."
+                )
+            return "Request processed."
+        total = passed + failed + skipped
+        if failed == 0:
+            return f"Done. Completed {passed}/{total} step(s) successfully."
+        return (
+            f"Partially completed: {passed} succeeded, {failed} failed, "
+            f"{skipped} skipped out of {total} step(s)."
+        )
+
+    @staticmethod
+    def _composite_confidence(
+        intent_result:   "IntentResult",
+        decision_result: "DecisionResult",
+        plan:            Optional[Any],
+    ) -> float:
+        """Compute a composite confidence score [0.0, 1.0]."""
+        weights = [
+            (intent_result.confidence,    0.50),
+            (decision_result.confidence,  0.30),
+            ((plan.confidence if plan else 0.70), 0.20),
+        ]
+        return round(sum(v * w for v, w in weights), 4)
+
+    def _error_response(
+        self,
+        request: "AgentRequest",
+        message: str,
+        t_start: float,
+    ) -> "AgentResponse":
+        """Build a standard error AgentResponse."""
+        self._set_state(AgentState.FAILED)
+        resp = AgentResponse(
+            success    = False,
+            response   = message,
+            duration   = time.perf_counter() - t_start,
+            state      = AgentState.FAILED,
+            request_id = request.request_id,
+            metadata   = dict(request.metadata),
+        )
+        self._finalize(resp)
+        return resp
+
+    def _finalize(self, resp: "AgentResponse") -> None:
+        """Record response in history and update metrics. Called for every response."""
+        self._history.append(resp)
+        self._record_metrics(resp)
+        self._set_state(AgentState.IDLE)
+
+    def _record_metrics(self, resp: "AgentResponse") -> None:
+        """Update rolling AgentMetrics from a completed AgentResponse."""
+        m = self._metrics
+        m.total_requests += 1
+        if resp.success:
+            m.successful_requests += 1
+        else:
+            m.failed_requests += 1
+        if resp.needs_clarification:
+            m.clarification_count += 1
+        if resp.needs_confirmation:
+            m.confirmation_count += 1
+        if resp.planner_used:
+            m.planner_uses += 1
+        if resp.memory_consulted:
+            m.memory_uses += 1
+        if resp.context_consulted:
+            m.context_uses += 1
+        if resp.vision_used:
+            m.vision_uses += 1
+        if resp.provider:
+            m.provider_usage[resp.provider] = (
+                m.provider_usage.get(resp.provider, 0) + 1
+            )
+        # Skill System metrics
+        if resp.skill_used and resp.skill_name:
+            m.skill_uses[resp.skill_name] = (
+                m.skill_uses.get(resp.skill_name, 0) + 1
+            )
+            if not resp.success:
+                m.skill_failures[resp.skill_name] = (
+                    m.skill_failures.get(resp.skill_name, 0) + 1
+                )
+        m._latencies.append(resp.duration)
+
+    # ── Status / reporting ────────────────────────────────────────────────────
+
+    def get_status(self) -> Dict[str, Any]:
+        """
+        Return a comprehensive status dict for ``agent_status`` CLI command.
+
+        Includes current state, metrics summary, recent request snippet,
+        and provider/planner readiness.
+        """
+        recent = list(self._history)[-3:]
+        return {
+            "state":          self._state.value,
+            "total_requests": self._metrics.total_requests,
+            "success_rate":   self._metrics.success_rate,
+            "avg_latency_ms": self._metrics.avg_latency_ms,
+            "planner_uses":   self._metrics.planner_uses,
+            "memory_uses":    self._metrics.memory_uses,
+            "context_uses":   self._metrics.context_uses,
+            "vision_uses":    self._metrics.vision_uses,
+            "provider_usage": dict(self._metrics.provider_usage),
+            "recent_intents": [r.intent for r in recent],
+            "recent_success": [r.success for r in recent],
+        }
+
+    def get_metrics_report(self) -> Dict[str, Any]:
+        """Return the full metrics dict for ``agent_metrics`` CLI command."""
+        return self._metrics.to_dict()
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return (
+            f"AgentController("
+            f"state={self._state.value}, "
+            f"requests={self._metrics.total_requests})"
+        )

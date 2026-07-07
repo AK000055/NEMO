@@ -678,7 +678,16 @@ class TestPlanPersistence:
         assert stats["total"] == 2
         assert stats["by_status"]["success"] == 1
         assert stats["by_status"]["failed"]  == 1
-        assert stats["avg_elapsed"] == pytest.approx(1.5)
+        # avg_elapsed = round((2.0 + 1.0) / 2, 3) = 1.5 — exact IEEE float.
+        # pytest.approx() crashes under NumPy 2.x / pytest 9.0.3 because
+        # pytest's _is_numpy_array() calls np.isscalar() which was removed in
+        # NumPy 2.0.  Direct == is correct for an exact value; isinstance()
+        # guards the API contract that production returns a native Python float.
+        assert isinstance(stats["avg_elapsed"], float), (
+            f"avg_elapsed must be a native Python float, got {type(stats['avg_elapsed'])}"
+        )
+        assert stats["avg_elapsed"] == 1.5
+
 
     def test_max_stored_plans_enforced(self, tmp_path):
         pf     = tmp_path / "plans_cap.json"

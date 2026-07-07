@@ -68,6 +68,11 @@ from core.agent_planner        import AgentPlanner, PlanResult
 from core.llm_engine           import LLMEngine
 from core.intent_router        import IntentRouter, IntentResult, INTENT_REGISTRY
 from core.decision_router      import DecisionRouter, DecisionResult, ENGINE_REGISTRY
+from core.autonomous_planner   import AutonomousPlanner, ExecutionPlan, PlanStep
+from core.execution_monitor    import ExecutionMonitor, ExecutionSession, RetryPolicy, ExecutionState
+from core.provider_manager     import ProviderManager, ProviderCapability, ProviderScore
+from core.agent_controller     import AgentController, AgentRequest, AgentResponse, AgentState
+from core.agent_loop           import AgentLoop, ExecutionContext, GoalStatus, GoalRecord
 from core.memory_engine        import MemoryEngine
 from core.routine_engine       import RoutineEngine
 from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
@@ -171,6 +176,36 @@ class ORBITRuntime:
         )
         self.decision_history: Deque[DecisionResult] = deque(maxlen=HISTORY_SIZE)
 
+        # ── Autonomous Planner (ORBIT Brain — stage 3) ────────────────────────
+        # Converts IntentResult + DecisionResult + Context + Memory
+        # into a structured ExecutionPlan.
+        # Observational in Phase 3 — plan attached as metadata only.
+        self.autonomous_planner: AutonomousPlanner = AutonomousPlanner(
+            llm=self.llm, verbose=False
+        )
+        self.plan_history: Deque[ExecutionPlan] = deque(maxlen=HISTORY_SIZE)
+
+        # ── Execution Monitor (ORBIT Brain — stage 4) ────────────────────────
+        # Supervises plan execution: observes engine calls, records step-level
+        # state, enforces retry policy, maintains execution history.
+        # Purely observational in Phase 4 — wraps engine.run() with before/after
+        # hooks; no execution logic moves into the monitor.
+        self.execution_monitor: ExecutionMonitor = ExecutionMonitor(
+            retry_policy=RetryPolicy(max_retries=3),
+            verbose=False,
+        )
+
+        # ── Provider Manager (ORBIT Brain — stage 5) ──────────────────────
+        # Intelligent AI provider selection: discovers all registered providers,
+        # scores them per task, selects the best available, and handles fallback.
+        # The Decision Router and Planner query this for provider recommendations.
+        # Never executes prompts — only selects providers.
+        self.provider_manager: ProviderManager = ProviderManager(
+            llm_engine = self.llm,
+            verbose    = False,
+        )
+
+
         # ── Context Awareness Engine (high-level situational awareness) ───────
         self.awareness = ContextAwarenessEngine(
             context        = self.context,
@@ -194,10 +229,49 @@ class ORBITRuntime:
             verbose         = debug,
         )
 
+        # ── Agent Controller (ORBIT Brain — stage 6) ────────────────────
+        # Central orchestration layer: coordinates all intelligent subsystems.
+        # Receives every request, consults Memory/Context, classifies intent,
+        # routes decisions, selects provider, invokes planner, supervises
+        # execution, and returns a structured AgentResponse.
+        # Does NOT replace any existing component — only orchestrates them.
+        self.agent_controller: AgentController = AgentController(
+            intent_router      = self.router,
+            decision_router    = self.decision_router,
+            provider_manager   = self.provider_manager,
+            autonomous_planner = self.autonomous_planner,
+            execution_monitor  = self.execution_monitor,
+            memory             = self.memory,
+            context_engine     = self.context_engine,
+            llm                = self.llm,
+            verbose            = False,
+        )
+
         # ── Wire context engine into execution engine ─────────────────────────
         # Allows workflow steps with module='context' to resolve to the live
         # OrbitContextEngine instance instead of raising an unknown-module error.
         self.engine.attach_context_engine(self.context_engine)
+
+        # -- Agent Loop (Agent Mode v1) ----------------------------------------
+        # Goal-oriented autonomous execution. Iterates over ExecutionPlan steps
+        # one at a time via runtime.run(). Attached to AgentController Stage 10.
+        self.agent_loop: AgentLoop = AgentLoop(
+            planner = self.autonomous_planner,
+            memory  = self.memory,
+            verbose = False,
+        )
+        self.agent_controller.attach_loop(self.agent_loop)
+
+        # ── Skill System (Phase 7) ────────────────────────────────────────────
+        # SkillManager owns the SkillRegistry and lifecycle of all built-in skills.
+        # Attached to AgentController as Stage 7.5 — consulted before the Planner.
+        from core.skills.manager import SkillManager
+        self.skill_manager: SkillManager = SkillManager(
+            runtime = self,
+            verbose = False,
+        )
+        self.skill_manager.load_builtin_skills()
+        self.agent_controller.attach_skill_manager(self.skill_manager)
 
         # ── Startup tool validation ───────────────────────────────────────────
         # Always run silently; in debug mode print each [TOOL VALIDATION] line.
@@ -296,6 +370,29 @@ class ORBITRuntime:
                 f"time={_decision.decision_time_ms:.1f}ms"
             ))
 
+        # ── Step 1c: Autonomous planning (ORBIT Brain — stage 3) ────────────
+        # Converts intent + decision + context + memory into ExecutionPlan.
+        # Observational in Phase 3 — plan attached as metadata only;
+        # the existing LLM → AgentPlanner → NLPParser pipeline is unchanged.
+        _plan = self.autonomous_planner.plan(
+            goal            = resolved,
+            intent_result   = _intent_result,
+            decision_result = _decision,
+            context         = self.context_engine,
+            memory          = self.memory,
+            runtime_state   = {"history": list(self._history[-5:])},
+        )
+        self.plan_history.append(_plan)
+        if self.debug:
+            print(dim(
+                f"  [PLAN] mode={_plan.metadata.get('mode', '?')}  "
+                f"steps={_plan.estimated_steps}  "
+                f"duration={_plan.estimated_duration:.1f}s  "
+                f"conf={_plan.confidence:.2f}  "
+                f"confirm={_plan.requires_confirmation}  "
+                f"time={_plan.metadata.get('planning_time_ms', 0):.1f}ms"
+            ))
+
         t0 = time.perf_counter()
         used_planner = False
         llm_planned  = False
@@ -378,11 +475,39 @@ class ORBITRuntime:
                 "parse_ms": parse_ms,
             }
 
-        # ── Step 5: Execute ───────────────────────────────────────────────
+        # ── Step 5: Execute (supervised by Execution Monitor) ──────────────
+        # Phase 4: Monitor observes the engine call.
+        # start_session() creates an ExecutionSession from the plan.
+        # record_result() maps engine results → step states + progress.
+        _em_session = self.execution_monitor.start_session(
+            plan     = _plan,
+            goal     = resolved,
+            metadata = {
+                "intent":   _intent_result.intent,
+                "engine":   _decision.engine,
+                "provider": _decision.provider,
+            },
+        )
+        if self.debug:
+            print(dim(
+                f"  [MONITOR] Session started  id={_em_session.session_id[:8]}  "
+                f"steps={_em_session.total_steps}"
+            ))
+
         result = self.engine.run(
             executable,
             workflow_name=command[:60] + ("…" if len(command) > 60 else ""),
         )
+
+        # Record result in monitor (observational — no execution logic)
+        self.execution_monitor.record_result(_em_session, result, executable)
+        if self.debug:
+            print(dim(
+                f"  [MONITOR] Session closed   id={_em_session.session_id[:8]}  "
+                f"status={_em_session.status.value}  "
+                f"progress={_em_session.progress:.0%}  "
+                f"retries={_em_session.retry_count}"
+            ))
 
         # Augment result
         result["command"]                 = command
@@ -400,6 +525,20 @@ class ORBITRuntime:
         result["planner_required"]        = _decision.planner_required
         result["decision_confidence"]     = _decision.confidence
         result["decision_time_ms"]        = _decision.decision_time_ms
+        # Autonomous Planner metadata (Phase 3 — observational)
+        result["plan_mode"]               = _plan.metadata.get("mode", "unknown")
+        result["plan_steps"]              = _plan.estimated_steps
+        result["plan_confidence"]         = _plan.confidence
+        result["plan_requires_confirm"]   = _plan.requires_confirmation
+        result["plan_duration_s"]         = _plan.estimated_duration
+        result["plan_summary"]            = _plan.summary
+        # Execution Monitor metadata (Phase 4 — observational)
+        result["session_id"]              = _em_session.session_id
+        result["exec_status"]             = _em_session.status.value
+        result["exec_progress"]           = _em_session.progress
+        result["exec_retry_count"]        = _em_session.retry_count
+        result["exec_failed_steps"]       = _em_session.failed_steps
+        result["exec_duration_s"]         = _em_session.duration
 
         # ── Step 6: Update context from execution result ──────────────────
         self.context.update_from_result(result)
@@ -1622,11 +1761,36 @@ _HELP_TEXT = """
   listen                  One-shot listen without wake-word
   stop listening          Stop active one-shot listen
 
-  ORBIT Brain — Intent + Decision Routing
+  ORBIT Brain — Intent + Decision + Planning + Execution
   --------------------------------------------------
   intent_debug <text>     Classify intent and print full breakdown
   intent_history          Show rolling last-25 classified intents
   decision_debug <text>   Full Brain breakdown: intent + engine + provider + planner
+  plan_debug <goal>       Generate + display an execution plan (no execution)
+  execution_debug         Show current execution session + last 10 session history
+  provider_debug          Show provider health, scores, and selection reason
+  provider_benchmark      Benchmark all available providers (sends test prompt)
+
+  Agent Controller
+  --------------------------------------------------
+  agent_status            Current state, provider, planner, request count, avg latency
+  agent_metrics           Provider usage, planner/memory/vision usage, failure stats
+
+  Agent Mode (v1 — Goal-Oriented Autonomous Execution)
+  --------------------------------------------------
+  agent_mode on           Enable Agent Mode (multi-step goal execution)
+  agent_mode off          Disable Agent Mode (single-shot requests only)
+  agent_goal              Show active goal progress and goal ID
+  agent_stop [id]         Cancel active goal (optionally by goal ID)
+  agent_resume [id]       Resume a paused goal (optionally by goal ID)
+  agent_history           Show completed goal history (from MemoryEngine)
+  agent_clear             Clear the in-process goal history index
+
+  Skill System (Phase 7)
+  --------------------------------------------------
+  skills                  List all loaded skills (name, version, health, intents)
+  skill_info <name>       Show full detail for a skill (description, stats, actions)
+  reload_skills           Hot-reload all skills without restarting ORBIT
 
   LLM Provider
   --------------------------------------------------
@@ -1759,7 +1923,7 @@ def _llm_ask(llm: "LLMEngine", prompt: str) -> None:
                 print(dim("     Try: set llm ollama  (local, no quota)"))
                 print(dim("     Or wait a few minutes and try again."))
             elif "401" in error_body or "API_KEY" in error_body.upper():
-                print(yellow("  ⚠  API key rejected."))
+                print(yellow("  \u26a0  API key rejected."))
                 print(dim("     Check GEMINI_API_KEY in orbit/.env"))
             print()
         else:
@@ -1992,9 +2156,523 @@ def _print_decision_debug(
     print()
 
 
+def _print_plan_debug(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    goal: str,
+) -> None:
+    """
+    Diagnostic: generate and display an ExecutionPlan for *goal*.
+    Bypasses all pipelines and does NOT execute anything.
+    Shows Goal, Summary, Confidence, Reasoning, Estimated Duration,
+    Steps (with dependencies), and Confirmation flag.
+    """
+    print()
+
+    # Classify intent and make decision first (same as run())
+    intent_result   = runtime.router.classify(goal)
+    decision_result = runtime.decision_router.decide(intent_result)
+
+    plan = runtime.autonomous_planner.plan(
+        goal            = goal,
+        intent_result   = intent_result,
+        decision_result = decision_result,
+        context         = runtime.context_engine,
+        memory          = runtime.memory,
+        runtime_state   = {"history": list(runtime._history[-5:])},
+    )
+
+    conf_color = green if plan.confidence >= 0.85 else (
+        yellow if plan.confidence >= 0.60 else red
+    )
+    mode       = plan.metadata.get("mode", "?")
+    sources    = ", ".join(plan.metadata.get("sources_used", []))
+
+    print(bold(cyan("  ┌─ Autonomous Planner ───────────────────────────────────────────┐")))
+    print(f"  │  Goal             : {goal!r}")
+    print(f"  │  Summary          : {plan.summary}")
+    print(f"  │  Mode             : {bold(mode)}")
+    print(f"  │  Confidence       : {conf_color(f'{plan.confidence:.2f}')}")
+    print(f"  │  Estimated Steps  : {plan.estimated_steps}")
+    print(f"  │  Est. Duration    : {plan.estimated_duration:.1f}s")
+    confirm_str = red("YES ⚠") if plan.requires_confirmation else green("No")
+    print(f"  │  Confirmation     : {confirm_str}")
+    print(f"  │  Sources Used     : {dim(sources)}")
+    print(f"  │  Planning Time    : {plan.metadata.get('planning_time_ms', 0):.1f} ms")
+    print(bold(cyan("  │")))
+    print(f"  │  Reasoning:")
+    for line in plan.reasoning.splitlines():
+        print(f"  │    {line}")
+    print(bold(cyan("  │")))
+    print(f"  │  Execution Steps ({plan.estimated_steps}):")
+    for step in plan.steps:
+        dep_str = f" (after {step.depends_on})" if step.depends_on else ""
+        opt_str = " [optional]" if step.optional else ""
+        retry_str = " [no-retry]" if not step.can_retry else ""
+        print(
+            f"  │    {dim(str(step.id).rjust(2))}. "
+            f"[{bold(step.engine)}] {step.action} — {step.description}"
+            f"{dim(dep_str)}{dim(opt_str)}{dim(retry_str)}"
+            f"  {dim(f'~{step.estimated_duration:.1f}s')}"
+        )
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_execution_debug(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """
+    Diagnostic: show current Execution Monitor state and last 10 session history.
+    Displays: current session goal, progress bar, step-level breakdown,
+    retry counts, failed steps, and session history.
+    """
+    from core.execution_monitor import _progress_bar, ExecutionState
+    print()
+    monitor = runtime.execution_monitor
+
+    # ── Current session ───────────────────────────────────────────────────────
+    current = monitor.current_session
+    print(bold(cyan("  ┌─ Execution Monitor ────────────────────────────────────────────┐")))
+    if current is None:
+        print(f"  │  No execution session yet. Run a command first.")
+        print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+        print()
+        return
+
+    status_color = green if current.status.is_ok() else (
+        yellow if current.status == ExecutionState.RUNNING else red
+    )
+    pct         = current.progress
+    bar         = _progress_bar(pct)
+    resolved    = current.success_count + current.failure_count + current.skipped_count
+    total       = current.total_steps
+
+    print(f"  │  Session ID       : {dim(current.session_id[:8])}")
+    print(f"  │  Goal             : {current.goal!r}")
+    print(f"  │  Status           : {status_color(current.status.value.upper())}")
+    print(f"  │  Current Step     : {current.current_step or dim('(none)')}")
+    print(f"  │  Progress         : {bar}  {resolved} / {total}  {pct:.0%}")
+    print(f"  │  Elapsed          : {current.duration:.2f}s")
+    print(f"  │  Est. Remaining   : ~{current.estimated_remaining_time:.1f}s")
+    print(f"  │  Completed Steps  : {current.completed_steps or dim('none')}")
+    failed_str = red(str(current.failed_steps)) if current.failed_steps else green('none')
+    print(f"  │  Failed Steps     : {failed_str}")
+    print(f"  │  Skipped Steps    : {current.skipped_steps or dim('none')}")
+    retry_str = yellow(str(current.retry_count)) if current.retry_count else dim('0')
+    print(f"  │  Retries          : {retry_str}")
+    print(bold(cyan("  │")))
+
+    if current.history:
+        print(f"  │  Step History ({len(current.history)}):")
+        for state in current.history:
+            s_color = (
+                green  if state.status == ExecutionState.SUCCESS  else
+                red    if state.status == ExecutionState.FAILED   else
+                yellow if state.status == ExecutionState.RETRYING else
+                dim
+            )
+            retry_tag = f" (retry ×{state.retry_count})" if state.retry_count else ""
+            err_tag   = f"  {dim(state.error[:40])}" if state.error else ""
+            print(
+                f"  │    {dim(str(state.step_id).rjust(2))}. "
+                f"[{bold(state.engine)}] {state.action}  "
+                f"{s_color(state.status.value.upper())}"
+                f"{dim(retry_tag)}{err_tag}"
+                f"  {dim(f'{state.duration:.2f}s')}"
+            )
+
+    print(bold(cyan("  │")))
+
+    # ── Session history ───────────────────────────────────────────────────────
+    history = monitor.session_history[-10:]
+    print(f"  │  Last {len(history)} Session(s):")
+    if not history:
+        print(f"  │    {dim('No sessions yet.')}")
+    for s in reversed(history):
+        s_ok = s.status.is_ok()
+        status_icon = green("✔") if s_ok else red("✘")
+        retry_tag   = f" r={s.retry_count}" if s.retry_count else ""
+        print(
+            f"  │    {status_icon} "
+            f"{s.status.value.upper():10s}  "
+            f"{s.success_count}/{s.total_steps} steps  "
+            f"{s.duration:.2f}s{retry_tag}  "
+            f"{s.goal[:45]!r}"
+        )
+
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_provider_debug(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """
+    Diagnostic: display ProviderManager health, scores, and current selection.
+
+    Shows per-provider availability, score breakdown, capabilities,
+    health metrics, and the last 5 selection history entries.
+    """
+    print()
+    pm = runtime.provider_manager
+    report = pm.get_health_report()
+
+    # ── Header ────────────────────────────────────────────────────────────────
+    print(bold(cyan("  ┌─ Provider Manager ─────────────────────────────────────────────┐")))
+    avail_n = report["available_count"]
+    total_n = len(report["providers"])
+    avail_color = green if avail_n > 0 else red
+    print(f"  │  Providers      : {avail_color(str(avail_n))} / {total_n} available")
+    print(f"  │  Total Requests : {report['total_requests']}")
+    print(f"  │  Total Failures : {report['total_failures']}")
+    print(f"  │  Total Fallbacks: {report['total_fallbacks']}")
+    print(bold(cyan("  │")))
+
+    # ── Per-provider breakdown ────────────────────────────────────────────────
+    print(f"  │  Provider Scores & Health:")
+    for p in report["providers"]:
+        icon  = green("✔") if p["available"] else red("✘")
+        name  = bold(p["name"])
+        score = p["score"]
+        # score bar (10 chars)
+        filled = round(score * 10)
+        bar = "█" * filled + "░" * (10 - filled)
+        h = p["health"]
+        lat_s  = f"{h['recent_lat_ms']:.0f}ms" if h["recent_lat_ms"] else "—"
+        avail_s = h["availability"]
+        fail_s  = f"{h['failures']}F" if h["failures"] else green("0F")
+        model_s = dim(p["model"][:28]) if p["model"] != "n/a" else dim("n/a")
+
+        print(
+            f"  │    {icon} {p['name']:<8} {bar} {score:.3f}  "
+            f"lat={lat_s:<6} avail={avail_s:<6} {fail_s}  {model_s}"
+        )
+        # Capabilities on next line
+        caps = p["capabilities"]
+        cap_flags = []
+        if caps["reasoning"]:    cap_flags.append("reasoning")
+        if caps["coding"]:       cap_flags.append("coding")
+        if caps["vision"]:       cap_flags.append("vision")
+        if caps["long_context"]: cap_flags.append("long_ctx")
+        if caps["tool_calling"]: cap_flags.append("tools")
+        offline_tag = " [offline]" if p.get("offline") else ""
+        cost_tag    = f" cost={p['cost']:.1f}"
+        print(f"  │           {dim(', '.join(cap_flags) + offline_tag + cost_tag)}")
+
+    print(bold(cyan("  │")))
+
+    # ── Current selection ─────────────────────────────────────────────────────
+    for task in ("general", "coding", "planning"):
+        name_sel, reason_sel = pm.select_provider(task=task)
+        if name_sel:
+            print(f"  │  Best for {task:<14}: {green(name_sel)}")
+        else:
+            print(f"  │  Best for {task:<14}: {red('none')}")
+
+    print(bold(cyan("  │")))
+
+    # ── Recent selection history ──────────────────────────────────────────────
+    history = pm.get_selection_history()[-5:]
+    if history:
+        print(f"  │  Last {len(history)} Selections:")
+        for r in reversed(history):
+            icon = green("✔") if r.success else red("✘")
+            fb   = dim(" [fallback]") if r.fallback_used else ""
+            print(
+                f"  │    {icon} {r.selected:<8} task={r.task:<14} "
+                f"{r.latency_s * 1000:.0f}ms{fb}"
+            )
+    else:
+        print(f"  │  No selection history yet.")
+
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _run_provider_benchmark(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """
+    Diagnostic: run a lightweight benchmark against all available providers.
+
+    Sends 'Reply with only the word PONG.' to each provider and reports
+    response time, success, and selected model.
+    """
+    print()
+    print(bold(cyan("  ┌─ Provider Benchmark ───────────────────────────────────────────┐")))
+    print(f"  │  Prompt: {dim('Reply with only the word PONG.')}")
+    print(f"  │  Running benchmark...")
+    print(bold(cyan("  │")))
+
+    pm      = runtime.provider_manager
+    results = pm.benchmark(prompt="Reply with only the word PONG.", timeout_s=15.0)
+
+    if not results:
+        print(f"  │  {yellow('No providers to benchmark.')}")
+    else:
+        for r in results:
+            icon     = green("✔") if r["success"] else red("✘")
+            lat      = f"{r['latency_ms']:.0f}ms" if r["success"] else dim("—")
+            preview  = dim(f"  {r['response_preview'][:50]!r}") if r["response_preview"] else ""
+            err      = red(f"  {r['error'][:50]}") if r["error"] and not r["success"] else ""
+            print(
+                f"  │  {icon} {r['provider']:<8} {lat:<8}  "
+                f"model={dim(r['model'][:30])}"
+                f"{preview}{err}"
+            )
+
+    # Best performing
+    winners = [r for r in results if r["success"]]
+    if winners:
+        best = min(winners, key=lambda r: r["latency_ms"])
+        print(bold(cyan("  │")))
+        print(f"  │  Fastest : {green(best['provider'])}  ({best['latency_ms']:.0f}ms)")
+
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+
+def _print_agent_status(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """
+    Diagnostic: display Agent Controller current state and summary metrics.
+
+    Shows current state, active provider, planner readiness, request count,
+    success rate, average latency, and the last 3 request intents.
+    """
+    print()
+    ac  = runtime.agent_controller
+    pm  = runtime.provider_manager
+    st  = ac.get_status()
+    m   = ac.metrics
+
+    state_val = st["state"]
+    state_color = {
+        "idle":                 lambda t: dim(t),
+        "thinking":             lambda t: cyan(t),
+        "planning":             lambda t: yellow(t),
+        "executing":            lambda t: bold(cyan(t)),
+        "waiting_confirmation": lambda t: red(t),
+        "waiting_user":         lambda t: yellow(t),
+        "completed":            lambda t: green(t),
+        "failed":               lambda t: red(t),
+        "cancelled":            lambda t: dim(t),
+    }.get(state_val, lambda t: t)
+
+    print(bold(cyan("  ┌─ Agent Controller Status ──────────────────────────────────────┐")))
+    print(f"  │  State           : {state_color(state_val.upper())}")
+    print(f"  │  Total Requests  : {bold(str(st['total_requests']))}")
+    print(f"  │  Success Rate    : {green(f'{m.success_rate * 100:.1f}%') if m.success_rate >= 0.8 else yellow(f'{m.success_rate * 100:.1f}%')}")
+    _lat_ms_str = f"{st['avg_latency_ms']:.0f}ms"
+    print(f"  │  Avg Latency     : {dim(_lat_ms_str)}")
+    print(bold(cyan("  │")))
+
+    # Provider info
+    avail_providers = pm.available_providers
+    best_name, _    = pm.select_provider(task="general")
+    print(f"  │  Active Provider : {green(best_name) if best_name else red('none')}")
+    print(f"  │  Available       : {', '.join(avail_providers) or dim('(none)')}")
+    print(bold(cyan("  │")))
+
+    # Subsystem usage
+    print(f"  │  Planner Uses    : {st['planner_uses']}")
+    print(f"  │  Memory Uses     : {st['memory_uses']}")
+    print(f"  │  Context Uses    : {st['context_uses']}")
+    print(f"  │  Vision Uses     : {st['vision_uses']}")
+    print(bold(cyan("  │")))
+
+    # Recent request history
+    recent_intents  = st.get("recent_intents", [])
+    recent_success  = st.get("recent_success", [])
+    if recent_intents:
+        print(f"  │  Recent Requests :")
+        for intent, ok in zip(recent_intents, recent_success):
+            icon = green("✔") if ok else red("✘")
+            print(f"  │    {icon} {dim(intent)}")
+    else:
+        print(f"  │  No requests yet.")
+
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_agent_metrics(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """
+    Diagnostic: display full Agent Controller metrics.
+
+    Shows provider usage breakdown, planner/memory/vision usage,
+    clarification/confirmation counts, failure count, and average latency.
+    """
+    print()
+    ac     = runtime.agent_controller
+    report = ac.get_metrics_report()
+
+    print(bold(cyan("  ┌─ Agent Metrics ─────────────────────────────────────────────────┐")))
+    print(f"  │  Total Requests      : {bold(str(report['total_requests']))}")
+    print(f"  │  Successful          : {green(str(report['successful_requests']))}")
+    print(f"  │  Failed              : {red(str(report['failed_requests']))  if report['failed_requests'] else dim('0')}")
+    print(f"  │  Success Rate        : {report['success_rate']}")
+    _lat_ms_str2 = f"{report['avg_latency_ms']:.0f}ms"
+    print(f"  │  Avg Latency         : {dim(_lat_ms_str2)}")
+    print(bold(cyan("  │")))
+
+    print(f"  │  Subsystem Usage:")
+    print(f"  │    Planner           : {report['planner_uses']} request(s)")
+    print(f"  │    Memory            : {report['memory_uses']} request(s)")
+    print(f"  │    Context           : {report['context_uses']} request(s)")
+    print(f"  │    Vision            : {report['vision_uses']} request(s)")
+    print(f"  │    Clarifications    : {report['clarification_count']}")
+    print(f"  │    Confirmations     : {report['confirmation_count']}")
+    print(bold(cyan("  │")))
+
+    # Provider usage breakdown
+    prov_usage = report.get("provider_usage", {})
+    if prov_usage:
+        total_prov = sum(prov_usage.values()) or 1
+        print(f"  │  Provider Usage:")
+        for pname, cnt in sorted(prov_usage.items(), key=lambda x: -x[1]):
+            pct  = cnt / total_prov * 100
+            bar_w = round(pct / 10)
+            bar  = "█" * bar_w + "░" * (10 - bar_w)
+            print(f"  │    {pname:<10} {bar} {pct:5.1f}%  ({cnt} req)")
+    else:
+        print(f"  │  No provider usage recorded yet.")
+
+    # Skill usage breakdown
+    skill_uses = report.get("skill_uses", {})
+    skill_fail = report.get("skill_failures", {})
+    if skill_uses:
+        print(bold(cyan("  │")))
+        print(f"  │  Skill Usage:")
+        for sname, cnt in sorted(skill_uses.items(), key=lambda x: -x[1]):
+            fails = skill_fail.get(sname, 0)
+            fail_str = f"  {red(f'{fails} fail')}" if fails else ""
+            print(f"  │    {sname:<14} {cnt} use(s){fail_str}")
+
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_skills(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display all loaded skills in a rich table format."""
+    print()
+    skills = runtime.skill_manager.list_skills()
+    if not skills:
+        print(yellow("  [SKILLS] No skills loaded.\n"))
+        return
+
+    print(bold(cyan("  ┌─ Loaded Skills ──────────────────────────────────────────────────┐")))
+    print(f"  │  {'NAME':<14} {'VER':<7} {'GROUP':<12} {'PRI':<5} {'OK':<5} {'USES':<5} INTENTS")
+    print(dim("  │  " + "─" * 68))
+    for s in sorted(skills, key=lambda x: (-x.get("priority", 0), x["name"])):
+        healthy     = s.get("healthy", False)
+        health_str  = green("✔") if healthy else red("✘")
+        intents     = s.get("supported_intents", [])
+        intents_str = ", ".join(intents[:3])
+        if len(intents) > 3:
+            intents_str += f" +{len(intents) - 3}"
+        print(
+            f"  │  {bold(s['name']):<14} "
+            f"{dim(s.get('version','?')):<7} "
+            f"{dim(s.get('priority_group','?')):<12} "
+            f"{s.get('priority',0):<5} "
+            f"{health_str:<5} "
+            f"{s.get('uses',0):<5} "
+            f"{dim(intents_str)}"
+        )
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print(dim(f"  {len(skills)} skill(s) loaded.  Use skill_info <name> for details.\n"))
+
+
+def _print_skill_info(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    name: str,
+) -> None:
+    """Display full detail for a single skill by name."""
+    print()
+    skill = runtime.skill_manager.get_skill(name)
+    if skill is None:
+        registered = ", ".join(runtime.skill_manager.registry._skills.keys())
+        print(red(f"  [SKILL] No skill named {name!r} is registered."))
+        print(dim(f"  Registered: {registered}\n"))
+        return
+
+    meta    = skill.metadata()
+    stats   = runtime.skill_manager.registry.get_stats(name)
+    uses    = stats.get("uses", 0)
+    fails   = stats.get("failures", 0)
+    avg_lat = round(stats.get("total_latency", 0.0) / uses * 1000, 1) if uses else 0.0
+    healthy = meta.get("healthy", False)
+    health_str = green("✔  Healthy") if healthy else red("✘  Unhealthy — check dependencies")
+
+    print(bold(cyan(f"  ┌─ Skill: {name} ─────────────────────────────────────────────────┐")))
+    print(f"  │  Description    : {meta.get('description','?')}")
+    print(f"  │  Version        : {meta.get('version','?')}")
+    print(f"  │  Priority Group : {bold(meta.get('priority_group','?'))}")
+    print(f"  │  Priority       : {meta.get('priority',0)}")
+    print(f"  │  Health         : {health_str}")
+    print(bold(cyan("  │")))
+    intents = meta.get("supported_intents", [])
+    print(f"  │  Supported Intents ({len(intents)}):")
+    for intent in intents:
+        print(f"  │    {dim('•')} {intent}")
+    caps = meta.get("capabilities", [])
+    print(bold(cyan("  │")))
+    print(f"  │  Capabilities   : {', '.join(caps) if caps else dim('none')}")
+    if meta.get("module"):
+        print(f"  │  Module         : {dim(meta['module'])}")
+    if meta.get("actions"):
+        print(f"  │  Actions        : {dim(', '.join(meta['actions'][:8]))}")
+    print(bold(cyan("  │")))
+    print(f"  │  Runtime Stats  :")
+    print(f"  │    Uses         : {uses}")
+    print(f"  │    Failures     : {red(str(fails)) if fails else dim('0')}")
+    print(f"  │    Avg Latency  : {dim(f'{avg_lat} ms')}")
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_reload_skills(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Hot-reload all skills and display a result summary."""
+    import time as _time
+    print()
+    print(dim("  Reloading skills…"))
+    t0      = _time.perf_counter()
+    result  = runtime.skill_manager.reload()
+    # Re-attach so AgentController Stage 7.5 uses the fresh registry
+    runtime.agent_controller.attach_skill_manager(runtime.skill_manager)
+    elapsed = (_time.perf_counter() - t0) * 1000
+
+    unloaded = result.get("unloaded", [])
+    loaded   = result.get("loaded",   [])
+    failed   = result.get("failed",   [])
+
+    print(bold(cyan("  ┌─ Skill Reload ──────────────────────────────────────────────────┐")))
+    print(f"  │  Unloaded : {dim(str(len(unloaded)))} — {dim(', '.join(unloaded) or 'none')}")
+    print(f"  │  Loaded   : {green(str(len(loaded)))} — {green(', '.join(loaded) or 'none')}")
+    if failed:
+        print(f"  │  Failed   : {red(str(len(failed)))} — {red(', '.join(failed))}")
+    print(f"  │  Elapsed  : {dim(f'{elapsed:.0f} ms')}")
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    if failed:
+        print(yellow(f"  ⚠  {len(failed)} skill(s) failed. Run debug=True for details.\n"))
+    else:
+        print(green(f"  ✔  All {len(loaded)} skill(s) reloaded successfully.\n"))
+
+
 def _print_intent_history(
     runtime: "ORBITRuntime",  # type: ignore[name-defined]
 ) -> None:
+
+
     """Pretty-print the rolling intent history from runtime.intent_history."""
     print()
     history = list(runtime.intent_history)
@@ -2158,6 +2836,42 @@ def _speak_direct(text: str, voice_engine: Optional["VoiceEngine"]) -> None:
     except Exception as exc:
         print(red(f"  [VOICE] TTS error: {exc}"))
         print(yellow("  [VOICE] Tip: run 'voice on' first if pyttsx3 is unavailable."))
+
+
+def _make_cli_confirmation_fn() -> "Callable[[str], bool]":
+    """
+    Return a confirmation callback for use in AgentRequest.metadata.
+
+    The callback prompts the user in the terminal before a dangerous step
+    executes.  Returning False cancels the active goal.
+    """
+    def _confirmation_fn(description: str) -> bool:
+        print(f"\n  {yellow(chr(9888))}  Dangerous step requires confirmation:")
+        print(f"     {bold(description)}")
+        try:
+            answer = input("  Proceed? [yes/no]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return False
+        return answer in ("yes", "y")
+    return _confirmation_fn
+
+
+def _make_cli_progress_fn() -> "Callable[[int, int, str, str], None]":
+    """
+    Return a progress callback for use in AgentRequest.metadata.
+
+    Prints one line per step showing the step number, description, and
+    current status (running / done / failed).  Uses ANSI colour helpers
+    defined in the module scope.
+    """
+    def _progress_fn(step_num: int, total: int, description: str, status: str) -> None:
+        if status == "running":
+            print(f"  {cyan(chr(9203))} Step {step_num}/{total}  {bold(description[:70])}\u2026")
+        elif status == "done":
+            print(f"  {green(chr(10003))} Step {step_num}/{total}  {description[:70]}")
+        elif status == "failed":
+            print(f"  {red(chr(10007))} Step {step_num}/{total}  {description[:70]}")
+    return _progress_fn
 
 
 def _run_interactive(debug: bool = False) -> None:
@@ -2831,17 +3545,144 @@ def _run_interactive(debug: bool = False) -> None:
                 _print_decision_debug(runtime.router, runtime.decision_router, text)
             continue
 
-        # ── Natural language command ───────────────────────────────────────
+        if lower.startswith("plan_debug "):
+            goal_text = raw[11:].strip()
+            if not goal_text:
+                print(yellow("\n  Usage: plan_debug <goal>\n"))
+            else:
+                _print_plan_debug(runtime, goal_text)
+            continue
+
+        if lower == "execution_debug":
+            _print_execution_debug(runtime)
+            continue
+
+        if lower == "provider_debug":
+            _print_provider_debug(runtime)
+            continue
+
+        if lower == "provider_benchmark":
+            _run_provider_benchmark(runtime)
+            continue
+
+        if lower == "agent_status":
+            _print_agent_status(runtime)
+            continue
+
+        if lower == "agent_metrics":
+            _print_agent_metrics(runtime)
+            continue
+
+        # ---- Agent Mode commands -----
+        if lower == "agent_mode on":
+            runtime.agent_loop.enable()
+            print(f"\n  {green(chr(10003))}  Agent Mode {bold('ON')}.  {dim('Multi-step goals execute iteratively.')}\n")
+            continue
+
+        if lower == "agent_mode off":
+            runtime.agent_loop.disable()
+            print(f"\n  {yellow('~')}  Agent Mode {bold('OFF')}.  {dim('Commands execute as single requests.')}\n")
+            continue
+
+        if lower == "agent_goal":
+            _print_agent_goal(runtime)
+            continue
+
+        if lower.startswith("agent_stop"):
+            parts  = lower.split(maxsplit=1)
+            gid    = parts[1].strip() if len(parts) > 1 else None
+            msg    = runtime.agent_loop.stop(goal_id=gid)
+            print(f"\n  {yellow('~')}  {msg}\n")
+            continue
+
+        if lower.startswith("agent_resume"):
+            parts  = lower.split(maxsplit=1)
+            gid    = parts[1].strip() if len(parts) > 1 else None
+            _loop_st = runtime.agent_loop.get_status()
+            if _loop_st["status"] != "paused":
+                print(f"\n  {yellow('~')}  No paused goal to resume.\n")
+                continue
+            _resume_ctx = ExecutionContext(
+                runtime         = runtime,
+                confirmation_fn = _make_cli_confirmation_fn(),
+                progress_fn     = _make_cli_progress_fn(),
+                metrics         = runtime.agent_controller.metrics,
+            )
+            _resume_result = runtime.agent_loop.resume(ctx=_resume_ctx, goal_id=gid)
+            _print_result(_resume_result)
+            continue
+
+        if lower == "agent_history":
+            _print_agent_loop_history(runtime)
+            continue
+
+        if lower == "agent_clear":
+            runtime.agent_loop.clear_history()
+            print(f"\n  {green(chr(10003))}  Goal history cleared.\n")
+            continue
+
+        # ── Skill System CLI commands ─────────────────────────────────────────
+
+        if lower == "skills":
+            _print_skills(runtime)
+            continue
+
+        if lower.startswith("skill_info "):
+            _skill_arg = raw[len("skill_info "):].strip()
+            _print_skill_info(runtime, _skill_arg)
+            continue
+
+        if lower == "reload_skills":
+            _print_reload_skills(runtime)
+            continue
+
+        # ALL user commands pass through AgentController.handle() first.
+        # The controller runs Intent → Decision → Provider → Planner →
+        # Execution Monitor → runtime.run() and returns an AgentResponse.
+        # Backward compatibility is preserved: _print_result() receives the
+        # same engine result dict as before.
 
         print()
 
-        # Parse preview
+        # Parse preview (observational — does not affect execution)
         workflow = runtime.parser.parse(raw)
         _print_workflow_preview(workflow)
 
-        # Execute
-        result = runtime.run(raw)
-        _print_result(result)
+        # Route through Agent Controller (single entry point)
+        from core.agent_controller import AgentRequest as _AgentRequest
+        _ac_req    = _AgentRequest(
+            text     = raw,
+            source   = "cli",
+            metadata = {
+                "confirmation_fn": _make_cli_confirmation_fn(),
+                "progress_fn":     _make_cli_progress_fn(),
+            },
+        )
+        _ac_resp   = runtime.agent_controller.handle(_ac_req, runtime=runtime)
+
+        # Extract the full engine result dict stored by the controller
+        _eng_result = _ac_resp._full_engine_result
+
+        # If the engine wasn't called (clarification / confirmation gate),
+        # synthesise a minimal result dict so _print_result() still works.
+        if not _eng_result:
+            if _ac_resp.needs_clarification:
+                print(f"\n  {yellow('?')}  {cyan(_ac_resp.response)}\n")
+                continue
+            if _ac_resp.needs_confirmation:
+                print(f"\n  {yellow('!')}  {cyan(_ac_resp.response)}\n")
+                continue
+            _eng_result = {
+                "status":        "success" if _ac_resp.success else "error",
+                "message":       _ac_resp.response,
+                "steps_passed":  _ac_resp.execution_summary.get("steps_passed", 0),
+                "steps_failed":  _ac_resp.execution_summary.get("steps_failed", 0),
+                "steps_skipped": _ac_resp.execution_summary.get("steps_skipped", 0),
+                "elapsed_s":     0.0,
+                "parse_ms":      0,
+            }
+
+        _print_result(_eng_result)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2873,22 +3714,38 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     try:
         if args.run:
-            # Non-interactive single-command mode
+            # Non-interactive single-command mode — through Agent Controller
             print()
+            from core.agent_controller import AgentRequest as _AgentRequest
             workflow = runtime.parser.parse(args.run)
             _print_workflow_preview(workflow)
-            result   = runtime.run(args.run)
-            _print_result(result)
+            _ac_req  = _AgentRequest(text=args.run, source="cli")
+            _ac_resp = runtime.agent_controller.handle(_ac_req, runtime=runtime)
+            _eng_res = _ac_resp._full_engine_result or {
+                "status":  "success" if _ac_resp.success else "error",
+                "message": _ac_resp.response,
+                "steps_passed": 0, "steps_failed": 0,
+                "steps_skipped": 0, "elapsed_s": 0.0, "parse_ms": 0,
+            }
+            _print_result(_eng_res)
 
         elif args.demo:
             _print_banner()
             print(bold(f"  Running {len(_DEMO_COMMANDS)} demo command(s)…\n"))
+            from core.agent_controller import AgentRequest as _AgentRequest
             for cmd in _DEMO_COMMANDS:
                 print(bold(f"  › {cmd}"))
                 workflow = runtime.parser.parse(cmd)
                 _print_workflow_preview(workflow)
-                result   = runtime.run(cmd)
-                _print_result(result)
+                _ac_req  = _AgentRequest(text=cmd, source="demo")
+                _ac_resp = runtime.agent_controller.handle(_ac_req, runtime=runtime)
+                _eng_res = _ac_resp._full_engine_result or {
+                    "status":  "success" if _ac_resp.success else "error",
+                    "message": _ac_resp.response,
+                    "steps_passed": 0, "steps_failed": 0,
+                    "steps_skipped": 0, "elapsed_s": 0.0, "parse_ms": 0,
+                }
+                _print_result(_eng_res)
                 time.sleep(0.5)
 
         else:

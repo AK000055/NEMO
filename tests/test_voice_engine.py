@@ -283,9 +283,16 @@ class TestPyttsx3TTS(unittest.TestCase):
         tts._engine.say.assert_not_called()
 
     def test_stop_calls_engine_stop(self):
+        # _Pyttsx3TTS.stop() calls engine.endLoop() — NOT engine.stop().
+        # endLoop() is the correct pyttsx3 API to interrupt an active
+        # runAndWait() loop without acquiring the global lock (documented in
+        # the production docstring).  engine.stop() would deadlock if the
+        # runAndWait() event loop is running.
         tts = self._make_tts()
         tts.stop()
-        tts._engine.stop.assert_called_once()
+        tts._engine.endLoop.assert_called_once()
+        self.assertTrue(tts._stopping, "_stopping flag must be True after stop()")
+
 
     def test_name_property(self):
         tts = self._make_tts()
