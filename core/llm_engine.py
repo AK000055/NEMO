@@ -80,6 +80,11 @@ _DEFAULTS: Dict[str, Any] = {
     "gemini_model": "gemini-2.0-flash",
     "ollama_model": "llama3.2",
     "ollama_host":  "http://localhost:11434",
+    # NVIDIA NIM defaults (Phase 8A) — overridden by config.json nvidia section
+    "nvidia_model":   "meta/llama-3.1-70b-instruct",
+    "nvidia_base_url": "https://integrate.api.nvidia.com/v1",
+    "nvidia_timeout":  30,
+    "nvidia_retries":  2,
 }
 
 
@@ -348,6 +353,26 @@ class LLMEngine:
                 kwargs["model"] = self._config.get("openai_model", "gpt-4o-mini")
             elif name == "claude":
                 kwargs["model"] = self._config.get("claude_model", "claude-3-5-haiku-20241022")
+            elif name == "nvidia":
+                # Read from config.json nvidia section (Phase 8A)
+                # NVIDIA_API_KEY is read from environment by NVIDIANIMProvider — never passed here
+                nv_cfg = self._config.get("nvidia", {})
+                kwargs["model"]       = (
+                    nv_cfg.get("default_model")
+                    or self._config.get("nvidia_model", "meta/llama-3.1-70b-instruct")
+                )
+                kwargs["base_url"]    = (
+                    nv_cfg.get("base_url")
+                    or self._config.get("nvidia_base_url", "https://integrate.api.nvidia.com/v1")
+                )
+                kwargs["timeout"]     = int(
+                    nv_cfg.get("timeout_seconds")
+                    or self._config.get("nvidia_timeout", 30)
+                )
+                kwargs["max_retries"] = int(
+                    nv_cfg.get("max_retries")
+                    or self._config.get("nvidia_retries", 2)
+                )
 
             self._provider = provider_cls(**kwargs)
 

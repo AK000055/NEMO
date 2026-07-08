@@ -2,5 +2,12 @@
   "default_llm": "gemini",
   "gemini_model": "gemini-2.0-flash-lite",
   "ollama_model": "llama3.2",
-  "ollama_host": "http://localhost:11434"
+  "ollama_host": "http://localhost:11434",
+  "nvidia": {
+    "enabled": true,
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "default_model": "meta/llama-3.1-70b-instruct",
+    "timeout_seconds": 30,
+    "max_retries": 2
+  }
 }

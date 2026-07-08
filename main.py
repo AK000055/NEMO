@@ -1802,6 +1802,7 @@ _HELP_TEXT = """
   set llm ollama          Switch to local Ollama (free, needs ollama serve)
   set llm openai          Switch to OpenAI (needs OPENAI_API_KEY)
   set llm claude          Switch to Anthropic Claude (needs ANTHROPIC_API_KEY)
+  set llm nvidia          Switch to NVIDIA NIM (needs NVIDIA_API_KEY)
 
   Vision Interface (Vision V1.1)
   --------------------------------------------------
@@ -1885,6 +1886,186 @@ def _print_llm_status(llm: "LLMEngine") -> None:
     print()
 
 
+def _print_nvidia_status(llm: "LLMEngine") -> None:
+    """Pretty-print NVIDIA NIM provider diagnostic status panel."""
+    from core.providers.nvidia import NVIDIANIMProvider
+    try:
+        # Find the nvidia provider — either active or freshly instantiated
+        prov = None
+        if (llm._provider is not None
+                and getattr(llm._provider, "provider_name", "") == "nvidia"):
+            prov = llm._provider
+        else:
+            prov = NVIDIANIMProvider()
+        status = prov.get_status()
+    except Exception as exc:
+        print(red(f"\n  [NVIDIA] Could not retrieve status: {exc}\n"))
+        return
+
+    avail = status.get("is_available", False)
+    state = status.get("health_state", "UNKNOWN")
+    model = status.get("model", "n/a")
+    icon  = green("✔") if avail else yellow("⚠")
+
+    print()
+    print(bold(cyan("  ┌─ NVIDIA NIM Status ─────────────────────────────────────┐")))
+    print(f"  │  Health state     : {bold(state)}")
+    print(f"  │  Status           : {icon}  {'ready' if avail else 'unavailable'}")
+    print(f"  │  Active model     : {model}")
+    print(f"  │  Base URL         : {status.get('base_url', 'n/a')}")
+    # NEVER print the key value — boolean only
+    key_ok = status.get("api_key_configured", False)
+    key_icon = green("✔  configured") if key_ok else red("✘  not set")
+    print(f"  │  NVIDIA_API_KEY   : {key_icon}")
+    if not key_ok:
+        print(yellow("  │  → Get a free key at https://build.nvidia.com"))
+    print(dim("  │"))
+    reason = status.get("unavailable_reason", "")
+    if reason:
+        print(yellow(f"  │  Reason           : {reason}"))
+    print(dim(f"  │  Timeout          : {status.get('timeout_s', 30)}s"))
+    print(dim(f"  │  Max retries      : {status.get('max_retries', 2)}"))
+    print(dim(f"  │  Cache age        : {status.get('health_cache_age_s', 0.0)}s"))
+    m = status.get("metrics", {})
+    print(dim("  │"))
+    print(dim(f"  │  Requests         : {m.get('total_requests', 0)}  "
+              f"ok={m.get('successful', 0)}  fail={m.get('failed', 0)}  "
+              f"retries={m.get('retries', 0)}"))
+    avg = m.get("avg_latency_s", 0.0)
+    print(dim(f"  │  Avg latency      : {avg:.3f}s"))
+    print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
+    if not avail and not key_ok:
+        print(dim("  To activate: set NVIDIA_API_KEY=nvapi-... in orbit/.env, then restart."))
+    print()
+
+
+def _print_nvidia_models() -> None:
+    """List all registered NVIDIA NIM models from the ModelRegistry."""
+    try:
+        from core.models import MODEL_REGISTRY
+        from core.models.builtin_models import register_builtin_models
+        # Populate registry if empty
+        if len(MODEL_REGISTRY) == 0:
+            register_builtin_models(MODEL_REGISTRY)
+        models = MODEL_REGISTRY.list_by_provider("nvidia")
+    except Exception as exc:
+        print(red(f"\n  [NVIDIA] Could not load model registry: {exc}\n"))
+        return
+
+    print()
+    print(bold(cyan("  ┌─ NVIDIA NIM Models ─────────────────────────────────────┐")))
+    if not models:
+        print(dim("  │  No NVIDIA models registered."))
+    else:
+        print(dim(f"  │  {len(models)} registered models:"))
+        print(dim("  │"))
+        for m in models:
+            enabled_icon = green("✔") if m.enabled else dim("○")
+            caps = ", ".join(sorted(c.name for c in m.capabilities))
+            ctx  = f"{m.context_window//1000}K" if m.context_window else "?"
+            print(f"  │  {enabled_icon}  [{m.priority}] {bold(m.model_id)}")
+            print(dim(f"  │       {m.display_name}"))
+            print(dim(f"  │       ctx={ctx}  tools={'yes' if m.supports_tools else 'no'}  "
+                      f"stream={'yes' if m.supports_streaming else 'no'}"))
+            print(dim(f"  │       caps: {caps}"))
+            print(dim("  │"))
+    print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
+    print(dim("  Use: nvidia_model <model_id>   to switch the active model."))
+    print()
+
+
+def _set_nvidia_model(llm: "LLMEngine", model_id: str) -> None:
+    """Switch the active NVIDIA NIM model (runtime only, not persisted)."""
+    from core.providers.nvidia import NVIDIANIMProvider
+    prov = getattr(llm, "_provider", None)
+    if not isinstance(prov, NVIDIANIMProvider):
+        print(yellow(f"\n  [NVIDIA] Active provider is not NVIDIA. Run: set llm nvidia first.\n"))
+        return
+    try:
+        prov.set_model(model_id)
+        print(green(f"\n  [NVIDIA] ✔  Active model switched to: {model_id}\n"))
+    except Exception as exc:
+        print(red(f"\n  [NVIDIA] Failed to switch model: {exc}\n"))
+
+
+def _print_model_registry() -> None:
+    """List all models registered in the ModelRegistry across all providers."""
+    try:
+        from core.models import MODEL_REGISTRY
+        from core.models.builtin_models import register_builtin_models
+        if len(MODEL_REGISTRY) == 0:
+            register_builtin_models(MODEL_REGISTRY)
+        models = MODEL_REGISTRY.list_models()
+    except Exception as exc:
+        print(red(f"\n  [Models] Could not load model registry: {exc}\n"))
+        return
+
+    print()
+    print(bold(cyan("  ┌─ ORBIT Model Registry ──────────────────────────────────┐")))
+    if not models:
+        print(dim("  │  No models registered."))
+    else:
+        current_provider = None
+        for m in models:
+            if m.provider != current_provider:
+                current_provider = m.provider
+                print(dim(f"  │"))
+                print(f"  │  {bold(current_provider.upper())}")
+            enabled_icon = green("✔") if m.enabled else dim("○")
+            exp_flag     = dim("  [experimental]") if m.experimental else ""
+            ctx = f"{m.context_window//1000}K" if m.context_window else "?"
+            print(f"  │    {enabled_icon} {m.model_id:<48} ctx={ctx}{exp_flag}")
+    print(dim("  │"))
+    print(dim(f"  │  Total: {len(models)} models"))
+    print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
+    print(dim("  Use: model_info <provider> <model_id>   for full details."))
+    print()
+
+
+def _print_model_info(provider: str, model_id: str) -> None:
+    """Print full descriptor detail for a single model."""
+    try:
+        from core.models import MODEL_REGISTRY
+        from core.models.builtin_models import register_builtin_models
+        if len(MODEL_REGISTRY) == 0:
+            register_builtin_models(MODEL_REGISTRY)
+        desc = MODEL_REGISTRY.get(provider, model_id)
+    except Exception as exc:
+        print(red(f"\n  [Models] Registry error: {exc}\n"))
+        return
+
+    if desc is None:
+        print(yellow(f"\n  [Models] Not found: provider={provider!r} model_id={model_id!r}"))
+        print(dim("  Run 'models' to list all registered models.\n"))
+        return
+
+    d = desc.to_dict()
+    print()
+    print(bold(cyan("  ┌─ Model Info ────────────────────────────────────────────┐")))
+    print(f"  │  Model ID         : {bold(d['model_id'])}")
+    print(f"  │  Display name     : {d['display_name']}")
+    print(f"  │  Provider         : {d['provider']}")
+    print(f"  │  Enabled          : {green('yes') if d['enabled'] else red('no')}")
+    print(f"  │  Experimental     : {'yes' if d['experimental'] else 'no'}")
+    print(f"  │  Priority         : {d['priority']}")
+    ctx = f"{d['context_window']//1000}K tokens" if d['context_window'] else "unknown"
+    print(f"  │  Context window   : {ctx}")
+    print(f"  │  Streaming        : {'yes' if d['supports_streaming'] else 'no'}")
+    print(f"  │  Tool calling     : {'yes' if d['supports_tools'] else 'no'}")
+    print(f"  │  Structured out   : {'yes' if d['supports_structured_output'] else 'no'}")
+    print(dim(f"  │  Modalities in   : {', '.join(d['modalities_in'])}"))
+    print(dim(f"  │  Modalities out  : {', '.join(d['modalities_out'])}"))
+    print(dim("  │"))
+    print(dim(f"  │  Capabilities    : {', '.join(d['capabilities'])}"))
+    if d.get("metadata"):
+        print(dim("  │"))
+        print(dim("  │  Metadata:"))
+        for k, v in d["metadata"].items():
+            print(dim(f"  │    {k}: {v}"))
+    print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
+    print()
+
+
 def _llm_ask(llm: "LLMEngine", prompt: str) -> None:
     """
     Diagnostic: send *prompt* directly to LLMEngine.ask().
@@ -1892,6 +2073,7 @@ def _llm_ask(llm: "LLMEngine", prompt: str) -> None:
     """
     print()
     if not llm.is_available():
+
         st = llm.get_status()
         reason = st.get("unavailable_reason", "No provider configured.")
         print(yellow("  [LLM] ⚠  Provider unavailable — cannot send prompt."))
@@ -3476,7 +3658,7 @@ def _run_interactive(debug: bool = False) -> None:
         # ── LLM provider commands ──────────────────────────────────────────
         if lower.startswith("set llm "):
             provider_name = raw[8:].strip().lower()
-            valid = ("gemini", "ollama", "openai", "claude")
+            valid = ("gemini", "ollama", "openai", "claude", "nvidia")
             if not provider_name:
                 print(yellow("\n  Usage: set llm <provider>"))
                 print(dim(f"  Providers: {', '.join(valid)}\n"))
@@ -3507,6 +3689,36 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "llm_ping":
             _llm_ping(runtime.llm)
+            continue
+
+        # ── NVIDIA NIM diagnostics ────────────────────────────────────────────
+        if lower == "nvidia_status":
+            _print_nvidia_status(runtime.llm)
+            continue
+
+        if lower == "nvidia_models":
+            _print_nvidia_models()
+            continue
+
+        if lower.startswith("nvidia_model "):
+            new_model = raw[13:].strip()
+            if not new_model:
+                print(yellow("\n  Usage: nvidia_model <model_id>\n"))
+            else:
+                _set_nvidia_model(runtime.llm, new_model)
+            continue
+
+        # ── Model Registry diagnostics ────────────────────────────────────────
+        if lower == "models":
+            _print_model_registry()
+            continue
+
+        if lower.startswith("model_info "):
+            parts = raw[11:].strip().split(None, 1)
+            if len(parts) < 2:
+                print(yellow("\n  Usage: model_info <provider> <model_id>\n"))
+            else:
+                _print_model_info(parts[0].lower(), parts[1].strip())
             continue
 
         if lower.startswith("llm_ask "):
