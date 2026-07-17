@@ -322,6 +322,11 @@ class LLMEngine:
         self._provider = None
         self._init_provider(self._config.get("default_llm", "gemini"))
 
+        # ── Phase 8B: Model Routing (MANUAL is default — existing behavior unchanged) ──
+        from core.model_routing.modes import RoutingMode
+        self._routing_mode: "RoutingMode" = RoutingMode.MANUAL
+        self._model_router = None  # Lazy-initialized when AUTO mode is first activated
+
         if self.verbose:
             self._log_status()
 
@@ -794,6 +799,246 @@ class LLMEngine:
         }
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    # ── Phase 8B: Capability-Oriented Routing (additive — MANUAL mode unchanged) ──────
+
+    def set_routing_mode(self, mode: "Any") -> bool:
+        """
+        Switch the routing mode to MANUAL or AUTO.
+
+        MANUAL (default): existing ask/chat/summarize behavior unchanged.
+        AUTO: ask_for_capability() / chat_for_capability() use ModelRouter.
+
+        Args:
+            mode: RoutingMode.MANUAL / RoutingMode.AUTO, or the strings 'manual' / 'auto'.
+
+        Returns:
+            True if the mode was changed successfully, False for unknown mode.
+        """
+        from core.model_routing.modes import RoutingMode
+        if isinstance(mode, str):
+            try:
+                mode = RoutingMode(mode.lower().strip())
+            except ValueError:
+                if self.verbose:
+                    print(f"[LLM] Unknown routing mode: {mode!r}. Use 'manual' or 'auto'.")
+                return False
+        if not isinstance(mode, RoutingMode):
+            return False
+        self._routing_mode = mode
+        if self.verbose:
+            print(f"[LLM] Routing mode set to {mode.value.upper()}.")
+        return True
+
+    def get_routing_mode(self) -> str:
+        """Return the current routing mode as a string ('manual' or 'auto')."""
+        return self._routing_mode.value if hasattr(self, "_routing_mode") else "manual"
+
+    def ask_for_capability(
+        self,
+        capability: "Any",           # ModelCapability
+        prompt:     str,
+        routing_options: "Any" = None,  # Optional[Dict[str, Any]]
+    ) -> "Any":  # Optional[str]
+        """
+        Ask with capability-based model routing (AUTO mode only).
+
+        In MANUAL mode this method behaves identically to ask().
+        In AUTO mode the ModelRouter selects the best model for the capability,
+        then executes the request (with bounded fallback).
+
+        Args:
+            capability:      ModelCapability enum value.
+            prompt:          The prompt to send.
+            routing_options: Optional dict of extra ModelRoutingRequest.build() kwargs.
+
+        Returns:
+            Response string, or "[LLM ERROR] ..." on failure, or None if unavailable.
+        """
+        # In MANUAL mode — fall back to existing ask() exactly
+        mode = getattr(self, "_routing_mode", None)
+        from core.model_routing.modes import RoutingMode
+        if mode != RoutingMode.AUTO:
+            return self.ask(prompt)
+
+        # AUTO mode — use ModelRouter
+        router = self._ensure_model_router()
+        if router is None:
+            return self.ask(prompt)  # graceful degradation
+
+        from core.model_routing.request import ModelRoutingRequest
+        from core.models.capabilities import ModelCapability
+
+        opts = dict(routing_options) if routing_options else {}
+        required = {capability} if isinstance(capability, ModelCapability) else set()
+
+        request = ModelRoutingRequest.build(
+            required_capabilities = required,
+            **{k: v for k, v in opts.items() if k != "required_capabilities"},
+        )
+
+        def inference_fn(provider: str, model_id: str, p: str) -> str:
+            # Request-scoped execution: temporarily use the selected provider
+            return self._ask_with_provider(provider, model_id, p)
+
+        response, _result = router.execute_routed(request, inference_fn, prompt)
+        return response
+
+    def chat_for_capability(
+        self,
+        capability: "Any",            # ModelCapability
+        messages:   "Any",            # List[Dict[str, str]]
+        routing_options: "Any" = None,
+    ) -> "Any":  # Optional[str]
+        """
+        Chat with capability-based model routing (AUTO mode only).
+
+        In MANUAL mode this behaves identically to chat().
+        """
+        mode = getattr(self, "_routing_mode", None)
+        from core.model_routing.modes import RoutingMode
+        if mode != RoutingMode.AUTO:
+            return self.chat(messages)
+
+        router = self._ensure_model_router()
+        if router is None:
+            return self.chat(messages)
+
+        from core.model_routing.request import ModelRoutingRequest
+        from core.models.capabilities import ModelCapability
+
+        opts = dict(routing_options) if routing_options else {}
+        required = {capability} if isinstance(capability, ModelCapability) else set()
+
+        request = ModelRoutingRequest.build(
+            required_capabilities = required,
+            **{k: v for k, v in opts.items() if k != "required_capabilities"},
+        )
+
+        # Flatten messages to a single prompt for the inference_fn contract
+        flat_prompt = "\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}"
+            for m in (messages or [])
+        )
+
+        def inference_fn(provider: str, model_id: str, p: str) -> str:
+            return self._ask_with_provider(provider, model_id, p)
+
+        response, _result = router.execute_routed(request, inference_fn, flat_prompt)
+        return response
+
+    def get_routing_stats(self) -> "Any":  # Dict[str, Any]
+        """
+        Return routing statistics if ModelRouter is initialized, else empty dict.
+        """
+        router = getattr(self, "_model_router", None)
+        if router is not None:
+            return router.get_routing_stats()
+        return {}
+
+    def _ensure_model_router(self) -> "Any":  # Optional[ModelRouter]
+        """
+        Lazily initialize and return the ModelRouter singleton.
+        Returns None if initialization fails (graceful degradation).
+        """
+        if self._model_router is not None:
+            return self._model_router
+        try:
+            from core.model_routing.defaults import get_model_router
+            from core.models.builtin_models import register_builtin_models
+            from core.models import MODEL_REGISTRY
+            # Ensure built-in models are registered
+            register_builtin_models(MODEL_REGISTRY)
+            # Build provider_instances from ProviderManager if available, else empty
+            provider_instances = {}
+            try:
+                from core.providers import PROVIDER_REGISTRY
+                for pname, pcls in PROVIDER_REGISTRY.items():
+                    # Reuse active provider instance if it matches
+                    if self._provider and self._provider.provider_name == pname:
+                        provider_instances[pname] = self._provider
+                    else:
+                        try:
+                            kwargs = {}
+                            if pname == "gemini":
+                                kwargs["model"] = self._config.get("gemini_model", "gemini-2.0-flash")
+                            elif pname == "ollama":
+                                kwargs["model"] = self._config.get("ollama_model", "llama3.2")
+                                kwargs["host"]  = self._config.get("ollama_host", "http://localhost:11434")
+                            provider_instances[pname] = pcls(**kwargs)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            self._model_router = get_model_router(
+                registry           = MODEL_REGISTRY,
+                provider_instances = provider_instances,
+                force_new          = False,
+            )
+            return self._model_router
+        except Exception as exc:
+            if self.verbose:
+                print(f"[LLM] Could not initialize ModelRouter: {exc}")
+            return None
+
+    def _ask_with_provider(self, provider: str, model_id: str, prompt: str) -> str:
+        """
+        Request-scoped execution: call a specific provider/model without
+        permanently switching the active engine provider.
+
+        For NVIDIA (which supports set_model()): temporarily switches the model.
+        For other providers: uses the active provider if it matches, else tries
+        a fresh instance. Falls back to self.ask() on any error.
+        """
+        # If the selected provider matches the active one, use it directly
+        if self._provider and self._provider.provider_name == provider:
+            # For NVIDIA: temporarily switch model if needed
+            if (hasattr(self._provider, "set_model")
+                    and self._provider.model_name != model_id):
+                old_model = self._provider.model_name
+                try:
+                    self._provider.set_model(model_id)
+                    result = self._provider.ask(prompt)
+                    return result
+                finally:
+                    self._provider.set_model(old_model)
+            else:
+                return self._provider.ask(prompt)
+
+        # Different provider — instantiate a fresh instance for this request
+        try:
+            from core.providers import PROVIDER_REGISTRY
+            pcls = PROVIDER_REGISTRY.get(provider)
+            if pcls is None:
+                raise ValueError(f"Unknown provider: {provider!r}")
+
+            kwargs: "Any" = {"verbose": False}
+            if provider == "gemini":
+                kwargs["model"] = self._config.get("gemini_model", "gemini-2.0-flash")
+            elif provider == "ollama":
+                kwargs["model"] = model_id
+                kwargs["host"]  = self._config.get("ollama_host", "http://localhost:11434")
+            elif provider == "nvidia":
+                nv_cfg = self._config.get("nvidia", {})
+                kwargs["model"]       = model_id
+                kwargs["base_url"]    = nv_cfg.get("base_url", "https://integrate.api.nvidia.com/v1")
+                kwargs["timeout"]     = int(nv_cfg.get("timeout_seconds", 30))
+                kwargs["max_retries"] = int(nv_cfg.get("max_retries", 2))
+            elif provider == "openai":
+                kwargs["model"] = model_id
+            elif provider == "claude":
+                kwargs["model"] = model_id
+
+            instance = pcls(**kwargs)
+            if not instance.is_available():
+                raise RuntimeError(f"Provider {provider!r} not available")
+            return instance.ask(prompt)
+
+        except Exception as exc:
+            raise RuntimeError(
+                f"_ask_with_provider({provider!r}, {model_id!r}) failed: {exc}"
+            ) from exc
 
     def __repr__(self) -> str:
         status = "ready" if self.is_available() else "unavailable"

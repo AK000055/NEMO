@@ -15,6 +15,7 @@ Run: python -m pytest tests/test_nvidia_metrics.py -v
 """
 import os
 import time
+import math
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -65,7 +66,7 @@ class TestProviderMetricsDataclass:
         assert m.total_requests == 1
         assert m.successful == 1
         assert m.failed == 0
-        assert m.total_latency_s == pytest.approx(0.5, abs=0.01)
+        assert math.isclose(m.total_latency_s, 0.5, abs_tol=0.01)
 
     def test_record_failure(self):
         from core.providers.nvidia import _ProviderMetrics
@@ -106,7 +107,7 @@ class TestProviderMetricsDataclass:
         m.record("m", True, 1.0)
         m.record("m", True, 2.0)
         d = m.to_dict()
-        assert d["avg_latency_s"] == pytest.approx(1.5, abs=0.01)
+        assert math.isclose(d["avg_latency_s"], 1.5, abs_tol=0.01)
 
     def test_avg_latency_zero_when_no_requests(self):
         from core.providers.nvidia import _ProviderMetrics

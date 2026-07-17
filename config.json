@@ -9,5 +9,30 @@
     "default_model": "meta/llama-3.1-70b-instruct",
     "timeout_seconds": 30,
     "max_retries": 2
+  },
+  "model_routing": {
+    "mode": "manual",
+    "max_fallback_attempts": 2,
+    "allow_experimental": false,
+    "weights": {
+      "capability": 100.0,
+      "provider_health": 30.0,
+      "priority": 20.0,
+      "preference": 25.0,
+      "reliability": 20.0,
+      "latency": 10.0,
+      "cost": 5.0
+    }
+  },
+  "cognitive": {
+    "enabled": true,
+    "clarification_threshold": 0.35,
+    "default_profile": "balanced",
+    "confidence_weights": {
+      "intent_confidence": 0.50,
+      "text_length": 0.15,
+      "ambiguity": 0.20,
+      "profile_match": 0.15
+    }
   }
 }

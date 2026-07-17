@@ -68,6 +68,8 @@ if TYPE_CHECKING:
     from core.execution_monitor  import ExecutionMonitor, ExecutionSession
     from core.memory_engine     import MemoryEngine
     from core.context_engine    import ContextEngine, OrbitContextEngine
+    from core.cognitive.engine  import CognitiveStrategyEngine
+    from core.cognitive.strategy import CognitiveDecision
 
 _log = logging.getLogger("orbit.agent_controller")
 
@@ -273,6 +275,8 @@ class AgentResponse:
     # Skill System — set when a Skill handled Stage 7.5 execution
     skill_name:          str              = ""     # name of skill used, or ""
     skill_used:          bool             = False  # True when a Skill ran Stage 7.5
+    # Phase 9 — Cognitive Strategy Engine decision
+    cognitive_decision:  Optional[Any]    = None   # CognitiveDecision or None
     # Full raw engine result dict — stored for CLI display via _print_result()
     _full_engine_result: Dict[str, Any]   = field(default_factory=dict)
 
@@ -337,6 +341,9 @@ class AgentMetrics:
     # ── Skill System metrics (updated by _record_metrics after Stage 7.5) ───
     skill_uses:            Dict[str, int]   = field(default_factory=dict)
     skill_failures:        Dict[str, int]   = field(default_factory=dict)
+    # ── Phase 9: Cognitive Strategy Engine metrics ───────────────────────────
+    cognitive_requests:            int            = 0
+    cognitive_profile_distribution: Dict[str, int] = field(default_factory=dict)
 
     @property
     def avg_latency_s(self) -> float:
@@ -457,6 +464,7 @@ class AgentController:
         verbose:                    bool          = False,
         clarification_threshold:    float         = CLARIFICATION_THRESHOLD,
         require_confirmation_for:   Optional[set] = None,
+        cognitive_engine:           Optional[Any] = None,  # CognitiveStrategyEngine
     ) -> None:
         self._router    = intent_router
         self._decision  = decision_router
@@ -473,6 +481,8 @@ class AgentController:
             if require_confirmation_for is not None
             else set(_DESTRUCTIVE_INTENTS)
         )
+        # Phase 9: Cognitive Strategy Engine (optional — None = backward compat)
+        self._cse: Optional[Any] = cognitive_engine
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -627,10 +637,48 @@ class AgentController:
                 f"method={intent_result.method}"
             )
 
+        # ── Stage 3.5: Cognitive Strategy Engine ─────────────────────────
+        _cognitive_decision: Optional[Any] = None
+        if self._cse is not None:
+            try:
+                _cognitive_decision = self._cse.analyze(
+                    text          = context_text,
+                    intent_result = intent_result,
+                )
+                # Update AgentMetrics cognitive counters
+                self._metrics.cognitive_requests += 1
+                _pk = _cognitive_decision.thinking_profile.value
+                self._metrics.cognitive_profile_distribution[_pk] = (
+                    self._metrics.cognitive_profile_distribution.get(_pk, 0) + 1
+                )
+                if self._verbose:
+                    print(
+                        f"[AGENT] Cognitive: profile={_cognitive_decision.thinking_profile.value}  "
+                        f"type={_cognitive_decision.strategy_type.value}  "
+                        f"mode={_cognitive_decision.execution_mode.value}  "
+                        f"conf={_cognitive_decision.confidence:.2f}  "
+                        f"complexity={_cognitive_decision.complexity.level.value}  "
+                        f"escalate={_cognitive_decision.should_escalate}"
+                    )
+            except Exception as exc:
+                _log.warning("[AGENT] CognitiveStrategyEngine failed (non-fatal): %s", exc)
+
         # ── Stage 4: Clarification gate ────────────────────────────────────
-        if self._needs_clarification(request, intent_result):
+        # CSE-informed when available; falls back to legacy logic otherwise.
+        if _cognitive_decision is not None:
+            _needs_clr = _cognitive_decision.requires_clarification
+            if _needs_clr:
+                _clr_question = (
+                    f"I need more information to proceed with \"{context_text[:60]}\". "
+                    "Could you be more specific?"
+                )
+        else:
+            _needs_clr    = self._needs_clarification(request, intent_result)
+            _clr_question = None
+
+        if _needs_clr:
             self._set_state(AgentState.WAITING_USER)
-            question = self._build_clarification(request, intent_result)
+            question = _clr_question or self._build_clarification(request, intent_result)
             duration = time.perf_counter() - t_start
             resp = AgentResponse(
                 success             = True,
@@ -643,6 +691,7 @@ class AgentController:
                 request_id          = request.request_id,
                 memory_consulted    = memory_consulted,
                 context_consulted   = context_consulted,
+                cognitive_decision  = _cognitive_decision,
                 metadata            = dict(request.metadata),
             )
             self._finalize(resp)
@@ -801,7 +850,16 @@ class AgentController:
             # ── Stage 8: Planning decision ─────────────────────────────────
             self._set_state(AgentState.PLANNING)
 
-            if self._should_plan(intent_result, decision_result):
+            # CSE-gated: only plan when CSE says so (or when CSE is absent)
+            _should_plan_flag = (
+                _cognitive_decision is None
+                and self._should_plan(intent_result, decision_result)
+            ) or (
+                _cognitive_decision is not None
+                and _cognitive_decision.requires_planner
+            )
+
+            if _should_plan_flag:
                 try:
                     plan = self._planner.plan(
                         goal            = context_text,
@@ -828,10 +886,14 @@ class AgentController:
                 "what's on", "show me", "look at",
             )
             _text_lower = request.text.lower()
-            vision_used = (
-                intent_result.intent in _VISION_INTENTS
-                or any(kw in _text_lower for kw in _VISION_KW)
-            )
+            # CSE-informed vision flag when available
+            if _cognitive_decision is not None:
+                vision_used = _cognitive_decision.requires_vision
+            else:
+                vision_used = (
+                    intent_result.intent in _VISION_INTENTS
+                    or any(kw in _text_lower for kw in _VISION_KW)
+                )
 
             # ── Stage 10: Execution ────────────────────────────────────────
             self._set_state(AgentState.EXECUTING)
@@ -923,6 +985,7 @@ class AgentController:
             planner_used        = planner_used,
             skill_name          = _skill_name_used,
             skill_used          = _skill_handled,
+            cognitive_decision  = _cognitive_decision,
             metadata            = dict(request.metadata),
             _full_engine_result = engine_result if runtime is not None else {},
         )

@@ -80,6 +80,7 @@ from core.context_awareness    import ContextAwarenessEngine
 from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 from core.voice_engine         import VoiceEngine
+from core.cognitive.engine     import CognitiveStrategyEngine  # Phase 9
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -205,6 +206,22 @@ class ORBITRuntime:
             verbose    = False,
         )
 
+        # ── Phase 9: Cognitive Strategy Engine ──────────────────────────────────
+        # Determines HOW ORBIT approaches every task before planning or
+        # model selection begins. Wired into AgentController as Stage 3.5.
+        _raw_cfg:   dict = {}
+        _cfg_path = _ROOT / "config.json"
+        if _cfg_path.exists():
+            import json as _json
+            try:
+                with open(_cfg_path, encoding="utf-8") as _f:
+                    _raw_cfg = _json.load(_f)
+            except Exception:
+                pass
+        _cog_cfg = _raw_cfg.get("cognitive", {})
+        self.cognitive_engine: CognitiveStrategyEngine = CognitiveStrategyEngine(
+            config=_cog_cfg
+        )
 
         # ── Context Awareness Engine (high-level situational awareness) ───────
         self.awareness = ContextAwarenessEngine(
@@ -245,6 +262,7 @@ class ORBITRuntime:
             context_engine     = self.context_engine,
             llm                = self.llm,
             verbose            = False,
+            cognitive_engine   = self.cognitive_engine,  # Phase 9
         )
 
         # ── Wire context engine into execution engine ─────────────────────────
@@ -1792,6 +1810,12 @@ _HELP_TEXT = """
   skill_info <name>       Show full detail for a skill (description, stats, actions)
   reload_skills           Hot-reload all skills without restarting ORBIT
 
+  Cognitive Strategy Engine (Phase 9)
+  --------------------------------------------------
+  strategy_status         Show CSE configuration, status, and summary metrics
+  strategy_explain <text> Explain how ORBIT would approach a specific request
+  strategy_metrics        Show full Cognitive Strategy Engine runtime metrics
+
   LLM Provider
   --------------------------------------------------
   llm_status              Show active provider, model, and availability
@@ -2064,6 +2088,169 @@ def _print_model_info(provider: str, model_id: str) -> None:
             print(dim(f"  │    {k}: {v}"))
     print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
     print()
+
+
+# ── Phase 8B: Model Routing CLI helpers ──────────────────────────────────────
+
+def _print_model_routing_status(llm: "LLMEngine") -> None:
+    """Print current model routing mode and statistics."""
+    mode = llm.get_routing_mode() if hasattr(llm, "get_routing_mode") else "manual"
+    stats = llm.get_routing_stats() if hasattr(llm, "get_routing_stats") else {}
+
+    print()
+    print(bold(cyan("  ┌─ Model Routing Status ─────────────────────────────────────┐")))
+    mode_color = green(mode.upper()) if mode == "manual" else bold(green(mode.upper()))
+    print(f"  │  Routing mode         : {mode_color}")
+    print(f"  │  Default              : MANUAL (safe — existing behavior)")
+    print(dim("  │"))
+    if stats:
+        print(f"  │  Total requests       : {stats.get('total_routing_requests', 0)}")
+        print(f"  │  Successes            : {stats.get('routing_successes', 0)}")
+        print(f"  │  Failures             : {stats.get('routing_failures', 0)}")
+        print(f"  │  Fallbacks triggered  : {stats.get('fallback_count', 0)}")
+        print(f"  │  Fallbacks succeeded  : {stats.get('fallback_success_count', 0)}")
+        ewma_ms = round(stats.get('routing_latency_ewma', 0.0) * 1000, 2)
+        print(f"  │  Routing latency EWMA : {ewma_ms} ms")
+    else:
+        print(dim("  │  No routing requests yet (router not yet initialized)"))
+    print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+    print()
+    print(dim("  Commands:"))
+    print(dim("    model_routing manual        — switch to MANUAL mode (default)"))
+    print(dim("    model_routing auto          — switch to AUTO mode"))
+    print(dim("    route_model <profile>       — show which model would be selected"))
+    print(dim("    route_model <profile> --explain — detailed routing explanation"))
+    print(dim("    model_performance           — show per-model reliability scores"))
+    print()
+
+
+def _route_model_command(llm: "LLMEngine", profile_name: str, explain: bool = False) -> None:
+    """Show which model the router would select for a given profile."""
+    try:
+        from core.model_routing.profiles import RoutingProfile, build_request_for_profile
+        from core.model_routing.defaults import get_model_router
+        from core.models.builtin_models import register_builtin_models
+        from core.models import MODEL_REGISTRY
+
+        # Normalize profile name
+        try:
+            profile = RoutingProfile(profile_name.lower().strip())
+        except ValueError:
+            valid = [p.value for p in RoutingProfile]
+            print(yellow(f"\n  Unknown profile: {profile_name!r}"))
+            print(yellow(f"  Valid profiles: {', '.join(valid)}\n"))
+            return
+
+        # Ensure models registered
+        register_builtin_models(MODEL_REGISTRY)
+
+        # Build provider instances (probe all known providers without API calls)
+        provider_instances = {}
+        try:
+            from core.providers import PROVIDER_REGISTRY
+            for pname, pcls in PROVIDER_REGISTRY.items():
+                if llm._provider and llm._provider.provider_name == pname:
+                    provider_instances[pname] = llm._provider
+                else:
+                    try:
+                        kwargs = {}
+                        if pname == "gemini":
+                            kwargs["model"] = llm._config.get("gemini_model", "gemini-2.0-flash")
+                        elif pname == "ollama":
+                            kwargs["model"] = llm._config.get("ollama_model", "llama3.2")
+                            kwargs["host"]  = llm._config.get("ollama_host", "http://localhost:11434")
+                        provider_instances[pname] = pcls(**kwargs)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        router = get_model_router(
+            registry           = MODEL_REGISTRY,
+            provider_instances = provider_instances,
+            force_new          = False,
+        )
+        router.update_provider_instances(provider_instances)
+
+        request = build_request_for_profile(profile)
+
+        if explain:
+            explanation = router.explain_routing(request)
+            print()
+            for line in explanation.splitlines():
+                print(f"  {line}")
+            print()
+        else:
+            result = router.route(request)
+            print()
+            print(bold(cyan("  ┌─ Model Routing Decision ───────────────────────────────────┐")))
+            print(f"  │  Profile     : {profile.value}")
+            if result.success:
+                print(f"  │  Selected    : {bold(result.provider)}/{bold(result.model_id)}")
+                print(f"  │  Score       : {result.score:.3f}")
+                print(f"  │  Reason      : {result.reason}")
+                if result.fallback_candidates:
+                    fb = result.fallback_candidates[0]
+                    print(dim(f"  │  1st Fallback: {fb.provider}/{fb.model_id} (score={fb.score:.3f})"))
+            else:
+                print(f"  │  Result      : {red('No eligible model')}")
+                print(f"  │  Reason      : {result.reason}")
+            lat_ms = round(result.routing_latency_s * 1000, 2)
+            print(dim(f"  │  Latency     : {lat_ms} ms"))
+            print(dim(f"  │  Rejected    : {len(result.rejected_candidates)} models"))
+            print(bold(cyan("  └───────────────────────────────────────────────────────────────┘")))
+            print()
+
+    except Exception as exc:
+        print(red(f"\n  [route_model] Error: {exc}\n"))
+
+
+def _print_model_performance(
+    llm: "LLMEngine",
+    provider: "Optional[str]" = None,
+    model_id: "Optional[str]" = None,
+) -> None:
+    """Print EWMA reliability scores for all models (or a specific one)."""
+    try:
+        router = getattr(llm, "_model_router", None)
+        if router is None:
+            print(yellow("\n  Model router not yet initialized. Use 'route_model <profile>' first.\n"))
+            return
+
+        perf_store = router._perf_store
+        if provider is not None and model_id is not None:
+            rec = perf_store.get_record(provider, model_id)
+            if rec is None:
+                print(yellow(f"\n  No performance data for {provider}/{model_id} yet.\n"))
+                return
+            records = [rec]
+        else:
+            records = perf_store.list_records()
+
+        if not records:
+            print(yellow("\n  No performance data yet. Performance is recorded after routed requests.\n"))
+            return
+
+        print()
+        print(bold(cyan("  ┌─ Model Performance (EWMA Reliability) ────────────────────────┐")))
+        for rec in records:
+            score_pct = round(rec["ewma_score"] * 100, 1)
+            score_str = (
+                green(f"{score_pct}%") if score_pct >= 80
+                else yellow(f"{score_pct}%") if score_pct >= 50
+                else red(f"{score_pct}%")
+            )
+            print(
+                f"  │  {rec['provider']}/{rec['model_id']:<45} "
+                f"EWMA={score_str}  "
+                f"reqs={rec['total_requests']}  "
+                f"lat={rec['avg_latency_s']}s"
+            )
+        print(bold(cyan("  └───────────────────────────────────────────────────────────────────┘")))
+        print()
+
+    except Exception as exc:
+        print(red(f"\n  [model_performance] Error: {exc}\n"))
 
 
 def _llm_ask(llm: "LLMEngine", prompt: str) -> None:
@@ -2850,11 +3037,81 @@ def _print_reload_skills(
         print(green(f"  ✔  All {len(loaded)} skill(s) reloaded successfully.\n"))
 
 
+def _print_strategy_status(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display Cognitive Strategy Engine configuration and status."""
+    cse = runtime.cognitive_engine
+    print()
+    print(bold(cyan("  ┌─ Cognitive Strategy Engine ──────────────────────────────────────┐")))
+    print(f"  │  Status      : {green('enabled') if cse.enabled else red('disabled')}")
+    print(f"  │  Clr threshold: {cse._clr_threshold:.2f}  (below → clarification requested)")
+    print(f"  │  Default profile: {cse._default_profile.value}")
+    m = cse.metrics
+    print(f"  │  Requests    : {m.strategy_requests}")
+    print(f"  │  Avg confidence: {m.avg_confidence:.0%}")
+    print(f"  │  Avg latency : {m.avg_latency_ms:.2f} ms")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print(f"  {dim('Use strategy_explain <text> to explain a decision.')}")
+    print(f"  {dim('Use strategy_metrics to view full metrics.')}\n")
+
+
+def _print_strategy_explain(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    text:    str,
+) -> None:
+    """Run CognitiveStrategyEngine.explain() on text and display the result."""
+    if not text:
+        print(yellow("\n  Usage: strategy_explain <your request text>\n"))
+        return
+    try:
+        intent_result = runtime.router.classify(text)
+        explanation   = runtime.cognitive_engine.explain(text, intent_result)
+        print()
+        print(bold(cyan(f"  ┌─ Strategy Explain: \"{text[:55]}\" {'…' if len(text) > 55 else ''}")))
+        for line in explanation.splitlines():
+            print(f"  │{line}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [CSE] explain error: {exc}\n"))
+
+
+def _print_strategy_metrics(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display full CognitiveMetrics from the Cognitive Strategy Engine."""
+    m = runtime.cognitive_engine.metrics
+    print()
+    print(bold(cyan("  ┌─ Cognitive Strategy Engine — Metrics ─────────────────────────────┐")))
+    print(f"  │  Total requests     : {m.strategy_requests}")
+    print(f"  │  Avg confidence     : {m.avg_confidence:.0%}")
+    print(f"  │  Avg latency        : {m.avg_latency_ms:.2f} ms")
+    print(f"  │  Clarifications     : {m.clarification_requests}")
+    print(f"  │  Escalations        : {m.escalation_count}")
+    print(f"  │  Hybrid strategies  : {m.hybrid_strategy_count}")
+    print(f"  │  Planning requests  : {m.planning_requests}")
+    print(f"  │  Research requests  : {m.research_requests}")
+    print(f"  │  System requests    : {m.system_requests}")
+    print(f"  │  Vision requests    : {m.vision_requests}")
+    if m.thinking_profile_usage:
+        print(f"  │  Profile usage      :")
+        for k, v in sorted(m.thinking_profile_usage.items(), key=lambda x: -x[1]):
+            print(f"  │    {k:<12} {v}")
+    if m.strategy_type_usage:
+        print(f"  │  Strategy types     :")
+        for k, v in sorted(m.strategy_type_usage.items(), key=lambda x: -x[1]):
+            print(f"  │    {k:<12} {v}")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+
+
+
 def _print_intent_history(
     runtime: "ORBITRuntime",  # type: ignore[name-defined]
 ) -> None:
-
-
     """Pretty-print the rolling intent history from runtime.intent_history."""
     print()
     history = list(runtime.intent_history)
@@ -3721,6 +3978,44 @@ def _run_interactive(debug: bool = False) -> None:
                 _print_model_info(parts[0].lower(), parts[1].strip())
             continue
 
+        # ── Phase 8B: Model Routing commands ─────────────────────────────────
+        if lower in ("model_routing manual", "model_routing auto"):
+            mode = lower.split()[-1]
+            ok = runtime.llm.set_routing_mode(mode)
+            if ok:
+                print(green(f"\n  ✓ Model routing mode set to {mode.upper()}.\n"))
+            else:
+                print(yellow(f"\n  Unknown routing mode: {mode!r}. Use 'manual' or 'auto'.\n"))
+            continue
+
+        if lower == "model_routing_status":
+            _print_model_routing_status(runtime.llm)
+            continue
+
+        if lower.startswith("route_model "):
+            parts = raw[12:].strip().split()
+            explain = "--explain" in parts
+            profile_name = next((p for p in parts if not p.startswith("--")), None)
+            if not profile_name:
+                print(yellow("\n  Usage: route_model <profile> [--explain]\n"))
+                print(yellow("  Profiles: general, coding, reasoning, planning, long_context,"))
+                print(yellow("            tool_use, summarization, vision, document_understanding, offline\n"))
+            else:
+                _route_model_command(runtime.llm, profile_name, explain=explain)
+            continue
+
+        if lower == "model_performance":
+            _print_model_performance(runtime.llm)
+            continue
+
+        if lower.startswith("model_performance "):
+            parts = raw[18:].strip().split(None, 1)
+            if len(parts) < 2:
+                print(yellow("\n  Usage: model_performance <provider> <model_id>\n"))
+            else:
+                _print_model_performance(runtime.llm, provider=parts[0], model_id=parts[1])
+            continue
+
         if lower.startswith("llm_ask "):
             prompt = raw[8:].strip()
             if not prompt:
@@ -3846,6 +4141,20 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "reload_skills":
             _print_reload_skills(runtime)
+            continue
+
+        # ── Phase 9: Cognitive Strategy Engine commands ────────────────────
+        if lower == "strategy_status":
+            _print_strategy_status(runtime)
+            continue
+
+        if lower.startswith("strategy_explain "):
+            _cse_text = raw[len("strategy_explain "):].strip()
+            _print_strategy_explain(runtime, _cse_text)
+            continue
+
+        if lower == "strategy_metrics":
+            _print_strategy_metrics(runtime)
             continue
 
         # ALL user commands pass through AgentController.handle() first.

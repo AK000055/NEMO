@@ -353,9 +353,12 @@ class NVIDIANIMProvider(LLMProvider):
         Returns True for: READY, DEGRADED, CONFIGURED
         Returns False for: UNAVAILABLE, RATE_LIMITED, QUOTA_EXHAUSTED
         """
-        if self._client is None:
+        if getattr(self, '_client', None) is None:
             return False
-        state = self._health.state
+        health = getattr(self, '_health', None)
+        if health is None:
+            return False
+        state = health.state
         return state in (
             ProviderHealthState.READY,
             ProviderHealthState.DEGRADED,
@@ -367,13 +370,15 @@ class NVIDIANIMProvider(LLMProvider):
         """Human-readable reason why the provider is unavailable."""
         if self.is_available():
             return ""
-        state = self._health.state
-        if state == ProviderHealthState.RATE_LIMITED:
-            remaining = max(0.0, self._health.rate_limit_until - time.monotonic())
-            return f"Rate limited — retry in {remaining:.0f}s"
-        if state == ProviderHealthState.QUOTA_EXHAUSTED:
-            return "API quota exhausted — check your NVIDIA account"
-        return self._reason or "NVIDIA NIM provider is unavailable"
+        health = getattr(self, '_health', None)
+        if health is not None:
+            state = health.state
+            if state == ProviderHealthState.RATE_LIMITED:
+                remaining = max(0.0, health.rate_limit_until - time.monotonic())
+                return f"Rate limited — retry in {remaining:.0f}s"
+            if state == ProviderHealthState.QUOTA_EXHAUSTED:
+                return "API quota exhausted — check your NVIDIA account"
+        return getattr(self, '_reason', '') or "NVIDIA NIM provider is unavailable"
 
     # ── Adapter-specific methods ───────────────────────────────────────────────
 
