@@ -277,6 +277,9 @@ class AgentResponse:
     skill_used:          bool             = False  # True when a Skill ran Stage 7.5
     # Phase 9 — Cognitive Strategy Engine decision
     cognitive_decision:  Optional[Any]    = None   # CognitiveDecision or None
+    # Phase 10A — Knowledge Engine output
+    knowledge_package:   Optional[Any]    = None   # KnowledgePackage or None
+    cognitive_feedback:  Optional[Any]    = None   # CognitiveFeedback or None
     # Full raw engine result dict — stored for CLI display via _print_result()
     _full_engine_result: Dict[str, Any]   = field(default_factory=dict)
 
@@ -342,8 +345,11 @@ class AgentMetrics:
     skill_uses:            Dict[str, int]   = field(default_factory=dict)
     skill_failures:        Dict[str, int]   = field(default_factory=dict)
     # ── Phase 9: Cognitive Strategy Engine metrics ───────────────────────────
-    cognitive_requests:            int            = 0
+    cognitive_requests:             int            = 0
     cognitive_profile_distribution: Dict[str, int] = field(default_factory=dict)
+    # ── Phase 10A: Knowledge Engine metrics ──────────────────────────────────
+    knowledge_requests:  int = 0
+    knowledge_packages:  int = 0
 
     @property
     def avg_latency_s(self) -> float:
@@ -483,6 +489,8 @@ class AgentController:
         )
         # Phase 9: Cognitive Strategy Engine (optional — None = backward compat)
         self._cse: Optional[Any] = cognitive_engine
+        # Phase 10A: Knowledge Engine (wired after construction via attach_knowledge_engine())
+        self._knowledge_engine: Optional[Any] = None
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -556,6 +564,22 @@ class AgentController:
         self._skill_manager = manager
         count = len(manager.registry) if manager else 0
         _log.info("[AGENT] SkillManager attached (%d skills).", count)
+
+    def attach_knowledge_engine(self, engine: Any) -> None:
+        """
+        Wire a KnowledgeEngine to this controller (Phase 10A).
+
+        When attached and strategy_type in _KNOWLEDGE_STRATEGIES,
+        Stage 3.7 runs knowledge acquisition before the clarification gate.
+        Only one KnowledgeEngine can be attached at a time.
+
+        Parameters
+        ----------
+        engine:
+            A :class:`~core.knowledge.engine.KnowledgeEngine` instance.
+        """
+        self._knowledge_engine = engine
+        _log.info("[AGENT] KnowledgeEngine attached (enabled=%s).", getattr(engine, 'enabled', False))
 
 
     # ── Main entry point ──────────────────────────────────────────────────────
@@ -663,15 +687,73 @@ class AgentController:
             except Exception as exc:
                 _log.warning("[AGENT] CognitiveStrategyEngine failed (non-fatal): %s", exc)
 
+        # ── Stage 3.7: Knowledge Engine ────────────────────────────────────
+        # Activated by AgentController when strategy_type warrants acquisition.
+        # KnowledgeEngine itself does NOT inspect strategy_type (Improvement 9).
+        _knowledge_package:  Optional[Any] = None
+        _cognitive_feedback: Optional[Any] = None
+        _KNOWLEDGE_STRATEGIES = {"research", "planning", "hybrid"}
+
+        if (
+            self._knowledge_engine is not None
+            and _cognitive_decision is not None
+            and _cognitive_decision.strategy_type.value in _KNOWLEDGE_STRATEGIES
+        ):
+            try:
+                _knowledge_package = self._knowledge_engine.acquire(
+                    goal          = context_text,
+                    intent_result = intent_result,
+                    cognitive     = _cognitive_decision,
+                    runtime       = runtime,
+                )
+                self._metrics.knowledge_requests += 1
+                if _knowledge_package is not None:
+                    self._metrics.knowledge_packages += 1
+                if self._verbose and _knowledge_package is not None:
+                    kq = _knowledge_package.knowledge_quality
+                    print(
+                        f"[AGENT] Knowledge: claims={len(_knowledge_package.claims)}  "
+                        f"quality={kq.score:.2f}  conf={_knowledge_package.confidence:.2f}  "
+                        f"coverage={kq.coverage_ratio:.0%}  "
+                        f"conflicts={len(_knowledge_package.conflicts)}"
+                    )
+
+                # ── Stage 3.8: CSE Feedback ───────────────────────────────
+                if self._cse is not None and _knowledge_package is not None:
+                    try:
+                        _cognitive_feedback = self._cse.feedback(
+                            package  = _knowledge_package,
+                            decision = _cognitive_decision,
+                        )
+                        if self._verbose:
+                            print(
+                                f"[AGENT] CSE Feedback: action={_cognitive_feedback.action}  "
+                                f"reason_code={_cognitive_feedback.reason_code.value}  "
+                                f"delta={_cognitive_feedback.confidence_delta:+.2f}"
+                            )
+                    except Exception as _fb_exc:
+                        _log.warning("[AGENT] CSE feedback() failed (non-fatal): %s", _fb_exc)
+
+            except Exception as exc:
+                _log.warning("[AGENT] KnowledgeEngine failed (non-fatal): %s", exc)
+
         # ── Stage 4: Clarification gate ────────────────────────────────────
-        # CSE-informed when available; falls back to legacy logic otherwise.
-        if _cognitive_decision is not None:
+        # Priority: cognitive_feedback > cognitive_decision > legacy logic.
+        if _cognitive_feedback is not None and _cognitive_feedback.action == "clarify":
+            _needs_clr    = True
+            _clr_question = (
+                f"I need more information before gathering knowledge "
+                f"for \"{context_text[:60]}\". Could you be more specific?"
+            )
+        elif _cognitive_decision is not None:
             _needs_clr = _cognitive_decision.requires_clarification
             if _needs_clr:
                 _clr_question = (
                     f"I need more information to proceed with \"{context_text[:60]}\". "
                     "Could you be more specific?"
                 )
+            else:
+                _clr_question = None
         else:
             _needs_clr    = self._needs_clarification(request, intent_result)
             _clr_question = None
@@ -986,6 +1068,8 @@ class AgentController:
             skill_name          = _skill_name_used,
             skill_used          = _skill_handled,
             cognitive_decision  = _cognitive_decision,
+            knowledge_package   = _knowledge_package,
+            cognitive_feedback  = _cognitive_feedback,
             metadata            = dict(request.metadata),
             _full_engine_result = engine_result if runtime is not None else {},
         )

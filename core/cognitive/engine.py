@@ -42,7 +42,7 @@ from core.cognitive.thinking_profiles import ThinkingProfile
 if TYPE_CHECKING:
     from core.intent_router import IntentResult
 
-__all__ = ["CognitiveStrategyEngine", "CognitiveMetrics"]
+__all__ = ["CognitiveStrategyEngine", "CognitiveMetrics", "CognitiveFeedback", "FeedbackReason"]
 
 _log = logging.getLogger("orbit.cognitive_engine")
 
@@ -395,3 +395,174 @@ class CognitiveStrategyEngine:
     def reset_metrics(self) -> None:
         """Reset all metrics counters to zero."""
         self._metrics.reset()
+
+    def feedback(
+        self,
+        package:  Any,
+        decision: "CognitiveDecision",
+    ) -> "CognitiveFeedback":
+        """
+        Evaluate a KnowledgePackage and return advisory CognitiveFeedback.
+
+        Called by AgentController at Stage 3.8 after Knowledge acquisition.
+        Never raises — returns NORMAL_CONTINUE on any error.
+
+        Decision rules (in priority order)
+        -----------------------------------
+        1. coverage_ratio < 0.30 and missing > 0  → research_later / INSUFFICIENT_EVIDENCE
+        2. conflict_count > 2                       → clarify      / HIGH_CONFLICT
+        3. quality.score < quality_threshold        → research_later / LOW_QUALITY
+        4. confidence >= 0.85 and quality >= 0.60  → memory_sufficient / MEMORY_SUFFICIENT
+        5. decision.should_escalate                → escalate      / COMPLEXITY_ESCALATION
+        6. default                                 → continue      / NORMAL_CONTINUE
+        """
+        try:
+            quality    = getattr(package, "knowledge_quality", None)
+            confidence = getattr(package, "confidence", 0.0)
+            conflicts  = getattr(package, "conflicts", ())
+
+            if quality is None:
+                return CognitiveFeedback(
+                    action           = "continue",
+                    reason_code      = FeedbackReason.NORMAL_CONTINUE,
+                    reason           = "No quality information in package",
+                    confidence_delta = 0.0,
+                )
+
+            q_score        = getattr(quality, "score", 0.0)
+            coverage       = getattr(quality, "coverage_ratio", 1.0)
+            missing_count  = getattr(quality, "missing_count", 0)
+            conflict_count = len(conflicts)
+            original_conf  = getattr(decision, "confidence", 0.0)
+            conf_delta     = round(confidence - original_conf, 4)
+
+            # Rule 1 — insufficient evidence
+            if coverage < 0.30 and missing_count > 0:
+                return CognitiveFeedback(
+                    action           = "research_later",
+                    reason_code      = FeedbackReason.INSUFFICIENT_EVIDENCE,
+                    reason           = (
+                        f"Coverage {coverage:.0%} below threshold; "
+                        f"{missing_count} required source(s) missing"
+                    ),
+                    confidence_delta = conf_delta,
+                )
+
+            # Rule 2 — high conflict
+            if conflict_count > 2:
+                return CognitiveFeedback(
+                    action           = "clarify",
+                    reason_code      = FeedbackReason.HIGH_CONFLICT,
+                    reason           = f"{conflict_count} conflicts detected in knowledge package",
+                    confidence_delta = conf_delta,
+                )
+
+            # Rule 3 — low quality
+            _quality_threshold = 0.30
+            if q_score < _quality_threshold:
+                return CognitiveFeedback(
+                    action           = "research_later",
+                    reason_code      = FeedbackReason.LOW_QUALITY,
+                    reason           = (
+                        f"Knowledge quality {q_score:.2f} below "
+                        f"threshold {_quality_threshold:.2f}"
+                    ),
+                    confidence_delta = conf_delta,
+                )
+
+            # Rule 4 — memory sufficient
+            if confidence >= 0.85 and q_score >= 0.60:
+                return CognitiveFeedback(
+                    action           = "memory_sufficient",
+                    reason_code      = FeedbackReason.MEMORY_SUFFICIENT,
+                    reason           = (
+                        f"Confidence {confidence:.2f} and quality {q_score:.2f} "
+                        "are both high — proceed without further acquisition"
+                    ),
+                    confidence_delta = conf_delta,
+                )
+
+            # Rule 5 — escalation
+            if getattr(decision, "should_escalate", False):
+                return CognitiveFeedback(
+                    action           = "escalate",
+                    reason_code      = FeedbackReason.COMPLEXITY_ESCALATION,
+                    reason           = "Task complexity requires escalation per CognitiveDecision",
+                    confidence_delta = conf_delta,
+                )
+
+            # Default — continue
+            return CognitiveFeedback(
+                action           = "continue",
+                reason_code      = FeedbackReason.NORMAL_CONTINUE,
+                reason           = (
+                    f"Knowledge quality {q_score:.2f} acceptable; "
+                    f"confidence {confidence:.2f}; proceed"
+                ),
+                confidence_delta = conf_delta,
+            )
+
+        except Exception as exc:
+            _log.warning("[CSE] feedback() failed (non-fatal): %s", exc)
+            return CognitiveFeedback(
+                action           = "continue",
+                reason_code      = FeedbackReason.NORMAL_CONTINUE,
+                reason           = f"Feedback evaluation error (safe default): {exc}",
+                confidence_delta = 0.0,
+            )
+
+
+# ── FeedbackReason  (Improvement 7) ──────────────────────────────────────────
+
+from enum import Enum   # noqa: E402 (must be after class bodies)
+
+
+class FeedbackReason(str, Enum):
+    """
+    Machine-testable reason codes for CognitiveFeedback.
+
+    Paired with a human-readable ``reason`` string for diagnostics.
+    Enables deterministic assertions in tests.
+    """
+    LOW_QUALITY           = "low_quality"
+    HIGH_CONFLICT         = "high_conflict"
+    MEMORY_SUFFICIENT     = "memory_sufficient"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    COMPLEXITY_ESCALATION = "complexity_escalation"
+    USER_CLARIFICATION    = "user_clarification"
+    NORMAL_CONTINUE       = "normal_continue"
+
+
+@dataclass(frozen=True)
+class CognitiveFeedback:
+    """
+    Advisory output of CognitiveStrategyEngine.feedback().
+
+    Produced at Stage 3.8 after Knowledge acquisition completes.
+    AgentController reads ``action`` to adjust the pipeline.
+    Never overrides execution — advisory only.
+
+    Attributes
+    ----------
+    action : str
+        One of: "continue" | "clarify" | "escalate"
+                "memory_sufficient" | "research_later"
+    reason_code : FeedbackReason
+        Machine-testable enum (Improvement 7).
+    reason : str
+        Human-readable explanation.
+    confidence_delta : float
+        Signed change in confidence estimate (package.confidence - decision.confidence).
+    """
+    action:           str
+    reason_code:      "FeedbackReason"
+    reason:           str
+    confidence_delta: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "action":           self.action,
+            "reason_code":      self.reason_code.value,
+            "reason":           self.reason,
+            "confidence_delta": round(self.confidence_delta, 4),
+        }

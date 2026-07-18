@@ -81,6 +81,7 @@ from modules.app_discovery     import DISCOVERY
 from modules.task_automation   import TaskAutomationEngine
 from core.voice_engine         import VoiceEngine
 from core.cognitive.engine     import CognitiveStrategyEngine  # Phase 9
+from core.knowledge.engine     import KnowledgeEngine           # Phase 10A
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -223,6 +224,13 @@ class ORBITRuntime:
             config=_cog_cfg
         )
 
+        # ── Phase 10A: Knowledge Engine ───────────────────────────────────────────────
+        # Acquires, normalises, evaluates, and synthesises knowledge from
+        # Memory and Context before the Decision Router runs.
+        # Activated by AgentController at Stage 3.7 for research/planning/hybrid.
+        _ke_cfg = _raw_cfg.get("knowledge_core", {})
+        self.knowledge_engine: KnowledgeEngine = KnowledgeEngine(config=_ke_cfg)
+
         # ── Context Awareness Engine (high-level situational awareness) ───────
         self.awareness = ContextAwarenessEngine(
             context        = self.context,
@@ -290,6 +298,9 @@ class ORBITRuntime:
         )
         self.skill_manager.load_builtin_skills()
         self.agent_controller.attach_skill_manager(self.skill_manager)
+
+        # ── Wire Knowledge Engine ───────────────────────────────────────────────────
+        self.agent_controller.attach_knowledge_engine(self.knowledge_engine)
 
         # ── Startup tool validation ───────────────────────────────────────────
         # Always run silently; in debug mode print each [TOOL VALIDATION] line.
@@ -1816,6 +1827,22 @@ _HELP_TEXT = """
   strategy_explain <text> Explain how ORBIT would approach a specific request
   strategy_metrics        Show full Cognitive Strategy Engine runtime metrics
 
+  Knowledge Engine (Phase 10A)
+  --------------------------------------------------
+  knowledge_status        Show Knowledge Engine configuration and status
+  knowledge_graph         Show Knowledge Graph statistics and version
+  knowledge_metrics       Show full Knowledge Engine runtime metrics
+  knowledge_explain <text>  Show KnowledgePlanner decomposition for a query
+  knowledge_package <text>  Run full pipeline (memory+context) and show package
+
+  Knowledge Acquisition Layer (Phase 10B)
+  --------------------------------------------------
+  knowledge_sources            List all registered adapters and their capabilities
+  knowledge_scan               Run LocalDocumentAdapter + LocalFileAdapter on configured paths
+  knowledge_search <query>     Run full acquisition pipeline and show evidence
+  knowledge_adapter_status     Show per-adapter health, latency, and failure counts
+  knowledge_acquisition_metrics  Show full AcquisitionMetrics table
+
   LLM Provider
   --------------------------------------------------
   llm_status              Show active provider, model, and availability
@@ -3106,6 +3133,352 @@ def _print_strategy_metrics(
     print()
 
 
+# ── Phase 10A: Knowledge Engine CLI helpers ───────────────────────────────────
+
+def _print_knowledge_status(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display KnowledgeEngine configuration and status."""
+    ke = runtime.knowledge_engine
+    m  = ke.metrics
+    print()
+    print(bold(cyan("  ┌─ Knowledge Engine (Phase 10A) ────────────────────────────────────┐")))
+    print(f"  │  Status          : {green('enabled') if ke.enabled else red('disabled')}")
+    print(f"  │  Requests        : {m.knowledge_requests}")
+    print(f"  │  Packages        : {m.knowledge_packages}")
+    print(f"  │  Avg quality     : {m.avg_quality:.0%}")
+    print(f"  │  Avg confidence  : {m.avg_confidence:.0%}")
+    print(f"  │  Avg acq time    : {m.avg_acquisition_time_ms:.2f} ms")
+    print(f"  │  Graph nodes     : {m.graph_nodes}  edges: {m.graph_edges}")
+    print(f"  │  Total claims    : {m.total_claims}")
+    print(f"  │  Total evidence  : {m.total_evidence}")
+    print(f"  │  Total conflicts : {m.total_conflicts}")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print(f"  {dim('Use knowledge_explain <text> to decompose a query.')}")
+    print(f"  {dim('Use knowledge_package <text> to run the full pipeline.')}\n")
+
+
+def _print_knowledge_graph(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display Knowledge Engine graph statistics."""
+    m = runtime.knowledge_engine.metrics
+    from core.knowledge.graph import KnowledgeGraph
+    print()
+    print(bold(cyan("  ┌─ Knowledge Graph Summary ─────────────────────────────────────────┐")))
+    print(f"  │  Graph version   : {KnowledgeGraph.GRAPH_VERSION}")
+    print(f"  │  Lifetime nodes  : {m.graph_nodes}  (cumulative across all packages)")
+    print(f"  │  Lifetime edges  : {m.graph_edges}  (cumulative across all packages)")
+    print(f"  │  Packages built  : {m.knowledge_packages}")
+    if m.source_usage:
+        print( "  │  Source usage    :")
+        for src, cnt in sorted(m.source_usage.items(), key=lambda x: -x[1]):
+            print(f"  │    {src:<14} {cnt}")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print(f"  {dim('Graph resets per request (in-memory only in Phase 10A).')}\n")
+
+
+def _print_knowledge_metrics(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display full KnowledgeMetrics from the Knowledge Engine."""
+    m = runtime.knowledge_engine.metrics
+    d = m.to_dict()
+    print()
+    print(bold(cyan("  ┌─ Knowledge Engine — Metrics ──────────────────────────────────────┐")))
+    for key, val in d.items():
+        if key == "source_usage":
+            continue
+        label = key.replace("_", " ").capitalize()
+        if isinstance(val, float):
+            print(f"  │  {label:<28} : {val:.4f}")
+        else:
+            print(f"  │  {label:<28} : {val}")
+    if d.get("source_usage"):
+        print( "  │  Source usage               :")
+        for src, cnt in sorted(d["source_usage"].items(), key=lambda x: -x[1]):
+            print(f"  │    {src:<20} {cnt}")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_knowledge_explain(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    text:    str,
+) -> None:
+    """Run KnowledgePlanner decomposition and display sub-questions."""
+    if not text:
+        print(yellow("\n  Usage: knowledge_explain <your request text>\n"))
+        return
+    try:
+        intent_result = runtime.router.classify(text)
+        explanation   = runtime.knowledge_engine.explain(text, intent_result)
+        print()
+        print(bold(cyan(f"  ┌─ Knowledge Explain: \"{text[:55]}\" {'…' if len(text) > 55 else ''}")))
+        for line in explanation.splitlines():
+            print(f"  │  {line}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [KE] explain error: {exc}\n"))
+
+
+def _print_knowledge_package(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    text:    str,
+) -> None:
+    """Run full KnowledgeEngine.acquire() pipeline and display the KnowledgePackage."""
+    if not text:
+        print(yellow("\n  Usage: knowledge_package <your request text>\n"))
+        return
+    try:
+        import time as _time
+        intent_result = runtime.router.classify(text)
+        t0     = _time.perf_counter()
+        package = runtime.knowledge_engine.acquire(
+            goal          = text,
+            intent_result = intent_result,
+            runtime       = runtime,
+        )
+        elapsed = (_time.perf_counter() - t0) * 1000
+        q = package.knowledge_quality
+        print()
+        print(bold(cyan(f"  ┌─ Knowledge Package: \"{text[:50]}\" {'…' if len(text) > 50 else ''}")))
+        print(f"  │  Package ID      : {package.package_id}")
+        print(f"  │  Summary         : {package.summary[:90]}")
+        print(f"  │  Confidence      : {package.confidence:.0%}")
+        print(f"  │  Quality score   : {q.score:.0%}  (coverage {q.coverage_ratio:.0%})")
+        print(f"  │  Sources         : {q.source_count}  evidence: {q.evidence_count}  claims: {len(package.claims)}")
+        print(f"  │  Conflicts       : {len(package.conflicts)}")
+        print(f"  │  Next step       : {package.recommended_next_step[:80]}")
+        print(f"  │  Analysis time   : {elapsed:.1f} ms")
+        if package.claims:
+            print( "  │  Claims          :")
+            for i, c in enumerate(package.claims[:3], 1):
+                print(f"  │    {i}. [{c.source.value}] {c.claim[:70]} (conf={c.confidence:.0%})")
+        if package.confidence_history:
+            print( "  │  Confidence trail:")
+            for snap in package.confidence_history:
+                print(f"  │    {snap.stage:<12} → {snap.value:.0%}  {snap.reason[:50]}")
+        print(f"  │  Graph           : v{package.graph_snapshot.get('graph_version', '?')}  "
+              f"nodes={package.graph_snapshot.get('node_count', 0)}  "
+              f"edges={package.graph_snapshot.get('edge_count', 0)}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [KE] package error: {exc}\n"))
+
+def _print_knowledge_sources(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Display AdapterRegistry — registered adapters, capabilities, enabled status."""
+    ke = runtime.knowledge_engine
+    try:
+        registry_dict = ke.registry.to_dict()
+        print()
+        print(bold(cyan("  ┌─ Knowledge Sources — Adapter Registry ────────────────────────────┐")))
+        print(f"  │  Registered : {registry_dict.get('registered', 0)}  "
+              f"Enabled : {registry_dict.get('enabled', 0)}")
+        print(dim("  │  " + "─" * 62))
+        adapters = registry_dict.get("adapters", {})
+        if adapters:
+            for name, info in adapters.items():
+                status = green("enabled") if info.get("enabled") else red("disabled")
+                health = green("✓") if info.get("health") else yellow("–")
+                print(
+                    f"  │  {health} {bold(name.ljust(14))} {status.ljust(14)} "
+                    f"prio={info.get('priority','?'):<4} "
+                    f"parallel={'✓' if info.get('supports_parallel') else '✗'}  "
+                    f"recency={'✓' if info.get('supports_recency') else '✗'}  "
+                    f"citations={'✓' if info.get('supports_citations') else '✗'}"
+                )
+                # Show search paths for document/file adapters
+                for path_key in ("search_paths",):
+                    paths = info.get(path_key, [])
+                    if paths:
+                        for p in paths[:2]:
+                            print(f"  │    {dim('→')} {dim(p)}")
+        else:
+            print(f"  │  {yellow('No adapters registered.')}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print(f"  {dim('Use knowledge_adapter_status for per-adapter health and latency.')}  \n")
+    except Exception as exc:
+        print(red(f"\n  [KE] sources error: {exc}\n"))
+
+
+def _print_knowledge_scan(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Run LocalDocumentAdapter + LocalFileAdapter and report results."""
+    import time as _time
+    ke = runtime.knowledge_engine
+    print()
+    print(bold(cyan("  ┌─ Knowledge Scan ───────────────────────────────────────────────────┐")))
+    try:
+        from core.knowledge.adapters.document import LocalDocumentAdapter
+        from core.knowledge.adapters.files    import LocalFileAdapter
+
+        doc_adapter  = ke.registry.get("document")
+        file_adapter = ke.registry.get("local_files")
+
+        for adapter, label in [
+            (doc_adapter,  "LocalDocumentAdapter"),
+            (file_adapter, "LocalFileAdapter"),
+        ]:
+            if adapter is None:
+                print(f"  │  {yellow(label)}: not registered")
+                continue
+            if not adapter.enabled:
+                print(f"  │  {yellow(label)}: disabled (no search_paths configured)")
+                continue
+            t0 = _time.perf_counter()
+            items = adapter.acquire(goal="", runtime=runtime)
+            elapsed = (_time.perf_counter() - t0) * 1000
+            status = green(f"{len(items)} items") if items else dim("0 items")
+            print(f"  │  {bold(label)}: {status} in {elapsed:.1f} ms")
+            for item in items[:3]:
+                print(f"  │    • {item.title[:70]}")
+            if len(items) > 3:
+                print(f"  │    … +{len(items) - 3} more")
+
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print(f"  {dim('Configure document_search_paths / file_search_paths in config.json')}\n")
+    except Exception as exc:
+        print(red(f"  [KE] scan error: {exc}"))
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+
+
+def _print_knowledge_search(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+    text:    str,
+) -> None:
+    """Run full acquisition pipeline for a query and display acquisition result."""
+    if not text:
+        print(yellow("\n  Usage: knowledge_search <your query text>\n"))
+        return
+    import time as _time
+    ke = runtime.knowledge_engine
+    try:
+        from core.knowledge.request  import KnowledgeRequest
+        from core.knowledge.defaults import KnowledgeSource
+
+        request = KnowledgeRequest(
+            request_id                  = KnowledgeRequest.make_id(),
+            goal                        = text,
+            sub_questions               = (text,),
+            required_sources            = (KnowledgeSource.MEMORY, KnowledgeSource.CONTEXT),
+            optional_sources            = (),
+            max_sources                 = 5,
+            requires_recency            = True,
+            requires_multiple_sources   = False,
+            requires_citations          = False,
+            requires_conflict_detection = False,
+            requires_validation         = False,
+        )
+        t0     = _time.perf_counter()
+        result = ke._acquisition_manager.run(request, runtime)
+        elapsed = (_time.perf_counter() - t0) * 1000
+
+        print()
+        print(bold(cyan(f"  ┌─ Knowledge Search: \"{text[:50]}\" {'…' if len(text) > 50 else ''}")))
+        print(f"  │  Total evidence  : {result.total_evidence}")
+        print(f"  │  Parallel used   : {'yes' if result.parallel_used else 'no'}")
+        print(f"  │  Total time      : {elapsed:.1f} ms")
+        if result.adapter_timings:
+            print("  │  Per-adapter     :")
+            for name, ms in sorted(result.adapter_timings.items()):
+                count  = result.adapter_evidence_counts.get(name, 0)
+                status = green(f"{count} items") if count else dim("0 items")
+                print(f"  │    {name:<20} {status} in {ms:.1f} ms")
+        if result.adapter_failures:
+            print("  │  Failures        :")
+            for name, err in result.adapter_failures.items():
+                print(f"  │    {red(name)}: {err[:60]}")
+        if result.items:
+            print("  │  Top evidence    :")
+            for item in result.items[:4]:
+                print(f"  │    [{item.source.value}] {item.title[:65]}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [KE] search error: {exc}\n"))
+
+
+def _print_knowledge_adapter_status(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Show per-adapter health, latency, and failure counts from AcquisitionMetrics."""
+    ke = runtime.knowledge_engine
+    try:
+        acq_m = ke.acquisition_metrics
+        d     = acq_m.to_dict()
+        print()
+        print(bold(cyan("  ┌─ Adapter Status ───────────────────────────────────────────────────┐")))
+        print(f"  │  Total runs      : {d['total_runs']}  "
+              f"(parallel={d['parallel_runs']}  sequential={d['sequential_runs']})")
+        print(f"  │  Parallel eff.   : {d['parallel_efficiency']:.0%}")
+        print(f"  │  Avg acq time    : {d['avg_acquisition_time_ms']:.2f} ms")
+        print(f"  │  Docs scanned    : {d['documents_scanned']}  "
+              f"Files scanned: {d['files_scanned']}")
+        per = d.get("per_adapter", {})
+        if per:
+            print(dim("  │  " + "─" * 62))
+            for name, info in sorted(per.items()):
+                fail_rate = info.get("failure_rate", 0)
+                status_fn = red if fail_rate > 0.5 else (yellow if fail_rate > 0 else green)
+                print(
+                    f"  │  {bold(name.ljust(18))}"
+                    f"  reqs={info['requests']:<5}"
+                    f"  fails={status_fn(str(info['failures'])):<5}"
+                    f"  evidence={info['evidence']:<6}"
+                    f"  avg={info['avg_latency_ms']:.1f}ms"
+                )
+        else:
+            print(f"  │  {dim('No adapter activity recorded yet.')}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [KE] adapter status error: {exc}\n"))
+
+
+def _print_knowledge_acquisition_metrics(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Show full AcquisitionMetrics table."""
+    ke = runtime.knowledge_engine
+    try:
+        d = ke.acquisition_metrics.to_dict()
+        print()
+        print(bold(cyan("  ┌─ Acquisition Metrics ──────────────────────────────────────────────┐")))
+        top_keys = [
+            "total_runs", "total_evidence", "parallel_runs",
+            "sequential_runs", "parallel_efficiency",
+            "avg_acquisition_time_ms", "documents_scanned", "files_scanned",
+        ]
+        for key in top_keys:
+            val = d.get(key, 0)
+            label = key.replace("_", " ").capitalize()
+            if isinstance(val, float):
+                print(f"  │  {label:<30} : {val:.4f}")
+            else:
+                print(f"  │  {label:<30} : {val}")
+        per = d.get("per_adapter", {})
+        if per:
+            print(dim("  │  " + "─" * 62))
+            print("  │  Per-adapter breakdown:")
+            for name, info in sorted(per.items()):
+                print(
+                    f"  │    {name:<18} "
+                    f"requests={info['requests']:<5}  "
+                    f"failures={info['failures']:<5}  "
+                    f"evidence={info['evidence']:<6}  "
+                    f"avg_latency={info['avg_latency_ms']:.1f}ms  "
+                    f"fail_rate={info['failure_rate']:.0%}"
+                )
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [KE] acquisition metrics error: {exc}\n"))
 
 
 
@@ -4155,6 +4528,51 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "strategy_metrics":
             _print_strategy_metrics(runtime)
+            continue
+
+        # ── Phase 10A: Knowledge Engine commands ──────────────────────────
+        if lower == "knowledge_status":
+            _print_knowledge_status(runtime)
+            continue
+
+        if lower == "knowledge_graph":
+            _print_knowledge_graph(runtime)
+            continue
+
+        if lower == "knowledge_metrics":
+            _print_knowledge_metrics(runtime)
+            continue
+
+        if lower.startswith("knowledge_explain "):
+            _ke_text = raw[len("knowledge_explain "):].strip()
+            _print_knowledge_explain(runtime, _ke_text)
+            continue
+
+        if lower.startswith("knowledge_package "):
+            _ke_text = raw[len("knowledge_package "):].strip()
+            _print_knowledge_package(runtime, _ke_text)
+            continue
+
+        # ── Phase 10B: Knowledge Acquisition Layer commands ────────────────
+        if lower == "knowledge_sources":
+            _print_knowledge_sources(runtime)
+            continue
+
+        if lower == "knowledge_scan":
+            _print_knowledge_scan(runtime)
+            continue
+
+        if lower.startswith("knowledge_search "):
+            _ke_text = raw[len("knowledge_search "):].strip()
+            _print_knowledge_search(runtime, _ke_text)
+            continue
+
+        if lower == "knowledge_adapter_status":
+            _print_knowledge_adapter_status(runtime)
+            continue
+
+        if lower == "knowledge_acquisition_metrics":
+            _print_knowledge_acquisition_metrics(runtime)
             continue
 
         # ALL user commands pass through AgentController.handle() first.

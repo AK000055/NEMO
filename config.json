@@ -34,5 +34,26 @@
       "ambiguity": 0.20,
       "profile_match": 0.15
     }
+  },
+  "knowledge_core": {
+    "enabled": true,
+    "quality_threshold": 0.30,
+    "minimum_confidence": 0.20,
+    "maximum_claims": 10,
+    "graph_enabled": true,
+    "knowledge_acquisition": {
+      "parallel_enabled": true,
+      "maximum_parallel": 4,
+      "adapter_timeout_ms": 2000,
+      "internet_enabled": false,
+      "document_extensions": [".txt", ".md", ".pdf", ".json", ".yaml", ".yml", ".csv"],
+      "document_search_paths": [],
+      "file_search_paths": [],
+      "max_document_size_kb": 500,
+      "max_documents_per_call": 20,
+      "max_files_per_call": 50,
+      "enabled_sources": ["memory", "context"],
+      "provider_order": ["memory", "context", "document", "local_files", "web"]
+    }
   }
 }
