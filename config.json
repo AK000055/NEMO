@@ -46,14 +46,25 @@
       "maximum_parallel": 4,
       "adapter_timeout_ms": 2000,
       "internet_enabled": false,
-      "document_extensions": [".txt", ".md", ".pdf", ".json", ".yaml", ".yml", ".csv"],
+      "document_extensions": [".txt", ".md", ".pdf", ".json", ".yaml", ".yml", ".csv", ".html", ".htm", ".xml"],
       "document_search_paths": [],
       "file_search_paths": [],
       "max_document_size_kb": 500,
       "max_documents_per_call": 20,
       "max_files_per_call": 50,
       "enabled_sources": ["memory", "context"],
-      "provider_order": ["memory", "context", "document", "local_files", "web"]
+      "provider_order": ["memory", "context", "document", "local_files", "web"],
+      "document_intelligence": {
+        "enabled": true,
+        "max_file_size_mb": 50,
+        "max_pages": 500,
+        "chunk_size": 1000,
+        "chunk_overlap": 100,
+        "extract_images": true,
+        "extract_tables": true,
+        "extract_citations": true,
+        "supported_formats": ["txt", "md", "pdf", "json", "yaml", "yml", "csv", "html", "htm", "xml"]
+      }
     }
   }
 }

@@ -3,15 +3,23 @@ core/knowledge/adapters/document.py
 =====================================
 LocalDocumentAdapter — reads local documents and converts them to EvidenceItems.
 
+Phase 10B: flat text extraction (single EvidenceItem per file).
+Phase 11:  DocumentIntelligenceEngine integration — N EvidenceItems per file
+           (one per chunk / section).  Falls back to Phase 10B behaviour if DIE
+           is disabled or fails.
+
 Supported formats
 -----------------
   .txt   — full text content
-  .md    — full markdown (as text)
-  .pdf   — title + metadata only (no third-party libs; reads PDF header)
-  .json  — flattened key-value pairs (max depth 2)
-  .yaml  — flattened key-value pairs (max depth 2; requires PyYAML or falls back)
+  .md    — full markdown
+  .pdf   — text + metadata (Phase 11: extended extraction; no OCR)
+  .json  — structured key-value pairs
+  .yaml  — structured key-value pairs
   .yml   — same as .yaml
-  .csv   — first 10 rows, column headers + values
+  .csv   — tabular data
+  .html  — (Phase 11) DOM text + tables + images
+  .htm   — same as .html
+  .xml   — (Phase 11) element hierarchy
 
 Security
 --------
@@ -49,10 +57,34 @@ __all__ = ["LocalDocumentAdapter"]
 
 _log = logging.getLogger("orbit.knowledge.adapters.document")
 
+# Phase 10B supported extensions (flat fallback)
 _SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".json", ".yaml", ".yml", ".csv"}
+# Phase 11 adds HTML and XML support via DIE
+_SUPPORTED_EXTENSIONS_DIE = _SUPPORTED_EXTENSIONS | {".html", ".htm", ".xml"}
+
 _DEFAULT_MAX_SIZE_KB  = 500
 _DEFAULT_MAX_DOCS     = 20
 _ADAPTER_VERSION      = "1.0"
+
+# Lazy import of DIE to avoid circular imports and missing-package errors
+_die_module_available: Optional[bool] = None
+
+
+def _load_die(config: Dict[str, Any]):
+    """Lazily load DocumentIntelligenceEngine. Returns None if unavailable."""
+    global _die_module_available
+    try:
+        from core.document_intelligence.engine import DocumentIntelligenceEngine
+        from core.document_intelligence.bridge import DocumentToEvidenceAdapter
+        _die_module_available = True
+        die_cfg = config.get("document_intelligence", {})
+        engine  = DocumentIntelligenceEngine(config=die_cfg)
+        bridge  = DocumentToEvidenceAdapter()
+        return engine, bridge
+    except Exception as exc:
+        _log.debug("[DOC-ADAPTER] DIE not available: %s", exc)
+        _die_module_available = False
+        return None, None
 
 
 class LocalDocumentAdapter(BaseAdapter):
@@ -81,8 +113,8 @@ class LocalDocumentAdapter(BaseAdapter):
             Path(p) for p in cfg.get("document_search_paths", []) if p
         ]
         self._extensions:    set = set(
-            cfg.get("document_extensions", list(_SUPPORTED_EXTENSIONS))
-        ) & _SUPPORTED_EXTENSIONS
+            cfg.get("document_extensions", list(_SUPPORTED_EXTENSIONS_DIE))
+        ) & _SUPPORTED_EXTENSIONS_DIE
         self._max_size_kb:   int = int(cfg.get("max_document_size_kb", _DEFAULT_MAX_SIZE_KB))
         self._max_documents: int = int(cfg.get("max_documents_per_call", _DEFAULT_MAX_DOCS))
 
@@ -90,6 +122,15 @@ class LocalDocumentAdapter(BaseAdapter):
         if not self._search_paths:
             self._enabled = False
             _log.debug("[DOC-ADAPTER] No document_search_paths — adapter disabled")
+
+        # Phase 11: Document Intelligence Engine
+        self._die, self._bridge = _load_die(cfg)
+        self._die_enabled = (
+            self._die is not None
+            and self._die.enabled
+            and bool(cfg.get("document_intelligence", {}).get("enabled", True))
+        )
+        _log.debug("[DOC-ADAPTER] DIE enabled=%s", self._die_enabled)
 
     # ── BaseAdapter contract ──────────────────────────────────────────────────
 
@@ -199,8 +240,29 @@ class LocalDocumentAdapter(BaseAdapter):
         goal:     str,
         keywords: List[str],
     ) -> List[EvidenceItem]:
-        ext  = path.suffix.lower()
-        now  = time.time()
+        """
+        Parse a single document file into EvidenceItems.
+
+        Phase 11: attempt DocumentIntelligenceEngine first.
+        Falls back to flat Phase 10B parsers on any error or if DIE disabled.
+        """
+        ext = path.suffix.lower()
+
+        # ── Phase 11: DIE path ────────────────────────────────────────────────
+        if self._die_enabled and self._die is not None and self._bridge is not None:
+            try:
+                doc   = self._die.process(path)
+                items = self._bridge.convert(doc, path)
+                if items:  # DIE succeeded
+                    # Stamp the adapter identity expected by downstream tests/tools
+                    for item in items:
+                        item.metadata["adapter_name"] = "LocalDocumentAdapter"
+                    return items
+            except Exception as exc:
+                _log.debug("[DOC-ADAPTER] DIE failed for %s: %s — falling back", path.name, exc)
+
+        # ── Phase 10B: flat fallback ──────────────────────────────────────────
+        now   = time.time()
         mtime = path.stat().st_mtime
 
         dispatch = {

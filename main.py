@@ -82,6 +82,8 @@ from modules.task_automation   import TaskAutomationEngine
 from core.voice_engine         import VoiceEngine
 from core.cognitive.engine     import CognitiveStrategyEngine  # Phase 9
 from core.knowledge.engine     import KnowledgeEngine           # Phase 10A
+from core.document_intelligence.engine  import DocumentIntelligenceEngine  # Phase 11
+from core.document_intelligence.bridge  import DocumentToEvidenceAdapter   # Phase 11
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -1843,6 +1845,14 @@ _HELP_TEXT = """
   knowledge_adapter_status     Show per-adapter health, latency, and failure counts
   knowledge_acquisition_metrics  Show full AcquisitionMetrics table
 
+  Document Intelligence Engine (Phase 11)
+  --------------------------------------------------
+  document_parse <path>        Parse a document and show full structured summary
+  document_summary <path>      Show title, author, sections, tables, images (brief)
+  document_structure <path>    Show full section hierarchy with levels
+  document_chunks <path>       Show all chunks with metadata and token counts
+  document_metrics             Show DocumentIntelligenceEngine runtime metrics
+
   LLM Provider
   --------------------------------------------------
   llm_status              Show active provider, model, and availability
@@ -3482,6 +3492,210 @@ def _print_knowledge_acquisition_metrics(
 
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Document Intelligence Engine CLI helpers  (Phase 11)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _get_die(runtime: "ORBITRuntime") -> "DocumentIntelligenceEngine":  # type: ignore[name-defined]
+    """Return the DIE instance from the document adapter (if available)."""
+    try:
+        ke  = runtime.knowledge_engine
+        doc = ke.registry.get("document")
+        if doc and hasattr(doc, "_die") and doc._die:
+            return doc._die
+    except Exception:
+        pass
+    # Fallback: create a fresh instance with default config
+    return DocumentIntelligenceEngine()
+
+
+def _print_document_parse(
+    path_str: str,
+) -> None:
+    """Parse a document with the DIE and display a full structured summary."""
+    import time as _time
+    from pathlib import Path as _Path
+
+    if not path_str:
+        print(yellow("\n  Usage: document_parse <path>\n"))
+        return
+
+    path = _Path(path_str)
+    die  = DocumentIntelligenceEngine()
+    t0   = _time.perf_counter()
+    doc  = die.process(path)
+    elapsed = (_time.perf_counter() - t0) * 1000
+
+    print()
+    print(bold(cyan("  ┌─ Document Intelligence — Full Parse ──────────────────────────────┐")))
+    print(f"  │  File     : {bold(path.name)}")
+    print(f"  │  Format   : {doc.fmt}   MIME: {doc.mime_type}")
+    print(f"  │  Title    : {doc.title[:70]}")
+    print(f"  │  Author   : {doc.author or dim('—')}")
+    print(f"  │  Language : {doc.language}   Pages: {doc.page_count}")
+    print(f"  │  Hash     : {doc.content_hash}")
+    print(f"  │  Sections : {doc.section_count}   Tables: {doc.table_count}  "
+          f"Images: {doc.image_count}   Chunks: {doc.chunk_count}")
+    print(f"  │  Parsed in: {elapsed:.1f} ms")
+    if doc.metadata:
+        print(dim("  │  " + "─" * 62))
+        for k, v in list(doc.metadata.items())[:6]:
+            print(f"  │  {k:<22}: {str(v)[:50]}")
+    if doc.is_empty:
+        print(yellow("  │  (empty document — no sections extracted)"))
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_document_summary(
+    path_str: str,
+) -> None:
+    """Show a brief human-readable summary of a document."""
+    from pathlib import Path as _Path
+
+    if not path_str:
+        print(yellow("\n  Usage: document_summary <path>\n"))
+        return
+
+    path = _Path(path_str)
+    die  = DocumentIntelligenceEngine()
+    doc  = die.process(path)
+
+    print()
+    print(bold(cyan("  ┌─ Document Summary ─────────────────────────────────────────────────┐")))
+    print(f"  │  {bold(doc.title[:68])}")
+    print(f"  │  {dim(path.name)} — {doc.fmt.upper()} — {doc.page_count} page(s) — lang: {doc.language}")
+    if doc.author:
+        print(f"  │  Author  : {doc.author[:68]}")
+    if doc.subject:
+        print(f"  │  Subject : {doc.subject[:68]}")
+    print(dim("  │  " + "─" * 62))
+    print(f"  │  Sections ({doc.section_count}):")
+    for s in doc.sections[:5]:
+        indent = "  " * max(0, s.level - 1)
+        lvl    = f"H{s.level}" if s.level > 0 else "body"
+        print(f"  │    {indent}[{dim(lvl)}] {(s.title or '(no title)')[:60]}")
+    if doc.section_count > 5:
+        print(f"  │    … +{doc.section_count - 5} more sections")
+    if doc.table_count:
+        print(dim("  │  " + "─" * 62))
+        print(f"  │  Tables ({doc.table_count}):")
+        for t in doc.tables[:3]:
+            print(f"  │    {t.row_count} rows × {t.col_count} cols  {('caption: ' + t.caption) if t.caption else ''}")
+    if doc.image_count:
+        print(dim("  │  " + "─" * 62))
+        print(f"  │  Images ({doc.image_count}):")
+        for img in doc.images[:3]:
+            print(f"  │    {(img.caption or img.alt_text or img.reference)[:70]}")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_document_structure(
+    path_str: str,
+) -> None:
+    """Show the full section hierarchy for a document."""
+    from pathlib import Path as _Path
+
+    if not path_str:
+        print(yellow("\n  Usage: document_structure <path>\n"))
+        return
+
+    path = _Path(path_str)
+    die  = DocumentIntelligenceEngine()
+    doc  = die.process(path)
+
+    print()
+    print(bold(cyan("  ┌─ Document Structure ───────────────────────────────────────────────┐")))
+    print(f"  │  {bold(doc.title[:68])}  ({doc.section_count} sections)")
+    print(dim("  │  " + "─" * 62))
+    if not doc.sections:
+        print(yellow("  │  No sections detected."))
+    for i, s in enumerate(doc.sections, 1):
+        indent  = "  " * max(0, s.level)
+        lvl_str = f"[H{s.level}]" if s.level > 0 else "[body]"
+        words   = len(s.content.split())
+        print(
+            f"  │  {dim(str(i).rjust(3))}.  {indent}{dim(lvl_str)} "
+            f"{(s.title or '(no title)')[:55]}  {dim(f'{words} words')}"
+        )
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_document_chunks(
+    path_str: str,
+) -> None:
+    """Show all chunks and their metadata."""
+    from pathlib import Path as _Path
+
+    if not path_str:
+        print(yellow("\n  Usage: document_chunks <path>\n"))
+        return
+
+    path = _Path(path_str)
+    die  = DocumentIntelligenceEngine()
+    doc  = die.process(path)
+
+    print()
+    print(bold(cyan("  ┌─ Document Chunks ──────────────────────────────────────────────────┐")))
+    print(f"  │  {bold(doc.title[:68])}  ({doc.chunk_count} chunks)")
+    print(dim("  │  " + "─" * 62))
+    if not doc.chunks:
+        print(yellow("  │  No chunks produced."))
+    for ch in doc.chunks[:30]:
+        flags: list[str] = []
+        if ch.is_table:
+            flags.append("table")
+        if ch.is_code:
+            flags.append("code")
+        if ch.is_list:
+            flags.append("list")
+        flag_str = f"  [{', '.join(flags)}]" if flags else ""
+        print(
+            f"  │  [{dim(str(ch.chunk_index).rjust(3))}] "
+            f"{(ch.section_title or '—')[:40].ljust(40)} "
+            f"~{ch.token_count}tok{flag_str}"
+        )
+    if doc.chunk_count > 30:
+        print(f"  │  … +{doc.chunk_count - 30} more chunks")
+    print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_document_metrics(
+    runtime: "ORBITRuntime",  # type: ignore[name-defined]
+) -> None:
+    """Show DocumentIntelligenceEngine runtime metrics."""
+    try:
+        die = _get_die(runtime)
+        d   = die.metrics.to_dict()
+        print()
+        print(bold(cyan("  ┌─ Document Intelligence Metrics ────────────────────────────────────┐")))
+        top_keys = [
+            "documents_parsed", "pages_processed", "sections_detected",
+            "tables_extracted", "images_extracted", "chunks_created",
+            "parse_failures", "avg_parse_time_ms",
+        ]
+        for key in top_keys:
+            val   = d.get(key, 0)
+            label = key.replace("_", " ").capitalize()
+            if isinstance(val, float):
+                print(f"  │  {label:<30} : {val:.3f}")
+            else:
+                print(f"  │  {label:<30} : {val}")
+        by_fmt = d.get("by_format", {})
+        if by_fmt:
+            print(dim("  │  " + "─" * 62))
+            print("  │  By format:")
+            for fmt, cnt in sorted(by_fmt.items()):
+                print(f"  │    {fmt:<18} : {cnt}")
+        print(bold(cyan("  └──────────────────────────────────────────────────────────────────┘")))
+        print()
+    except Exception as exc:
+        print(red(f"\n  [DIE] metrics error: {exc}\n"))
+
+
 def _print_intent_history(
     runtime: "ORBITRuntime",  # type: ignore[name-defined]
 ) -> None:
@@ -4573,6 +4787,27 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "knowledge_acquisition_metrics":
             _print_knowledge_acquisition_metrics(runtime)
+            continue
+
+        # ── Phase 11: Document Intelligence Engine commands ────────────────
+        if lower.startswith("document_parse "):
+            _print_document_parse(raw[len("document_parse "):].strip())
+            continue
+
+        if lower.startswith("document_summary "):
+            _print_document_summary(raw[len("document_summary "):].strip())
+            continue
+
+        if lower.startswith("document_structure "):
+            _print_document_structure(raw[len("document_structure "):].strip())
+            continue
+
+        if lower.startswith("document_chunks "):
+            _print_document_chunks(raw[len("document_chunks "):].strip())
+            continue
+
+        if lower == "document_metrics":
+            _print_document_metrics(runtime)
             continue
 
         # ALL user commands pass through AgentController.handle() first.
