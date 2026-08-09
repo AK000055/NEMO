@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     from core.context_engine    import ContextEngine, OrbitContextEngine
     from core.cognitive.engine  import CognitiveStrategyEngine
     from core.cognitive.strategy import CognitiveDecision
+    from core.reflection.engine  import ReflectionEngine
+    from core.reflection.report  import ReflectionReport
 
 _log = logging.getLogger("orbit.agent_controller")
 
@@ -280,12 +282,14 @@ class AgentResponse:
     # Phase 10A — Knowledge Engine output
     knowledge_package:   Optional[Any]    = None   # KnowledgePackage or None
     cognitive_feedback:  Optional[Any]    = None   # CognitiveFeedback or None
+    # Phase 12 — Reflection Engine report
+    reflection_report:   Optional[Any]    = None   # ReflectionReport or None
     # Full raw engine result dict — stored for CLI display via _print_result()
     _full_engine_result: Dict[str, Any]   = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serialisable summary for logging and CLI display."""
-        return {
+        d: Dict[str, Any] = {
             "request_id":          self.request_id[:8] if self.request_id else "",
             "success":             self.success,
             "response":            self.response[:120],
@@ -304,6 +308,17 @@ class AgentResponse:
             "skill_name":          self.skill_name,
             "skill_used":          self.skill_used,
         }
+        # Phase 12 — include reflection summary when present
+        if self.reflection_report is not None:
+            rr = self.reflection_report
+            d["reflection"] = {
+                "action":       rr.recommended_action.value,
+                "quality":      round(rr.quality_score, 3),
+                "confidence":   round(rr.confidence_score, 3),
+                "time_ms":      round(rr.reflection_time_ms, 2),
+                "report_id":    rr.report_id,
+            }
+        return d
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -350,6 +365,12 @@ class AgentMetrics:
     # ── Phase 10A: Knowledge Engine metrics ──────────────────────────────────
     knowledge_requests:  int = 0
     knowledge_packages:  int = 0
+    # ── Phase 12: Reflection Engine metrics ──────────────────────────────────
+    reflection_requests: int = 0
+    reflection_finalizes: int = 0
+    reflection_revises:   int = 0
+    reflection_escalates: int = 0
+    reflection_clarifications: int = 0
 
     @property
     def avg_latency_s(self) -> float:
@@ -491,6 +512,8 @@ class AgentController:
         self._cse: Optional[Any] = cognitive_engine
         # Phase 10A: Knowledge Engine (wired after construction via attach_knowledge_engine())
         self._knowledge_engine: Optional[Any] = None
+        # Phase 12: Reflection Engine (wired after construction via attach_reflection_engine())
+        self._reflection_engine: Optional[Any] = None
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -580,6 +603,31 @@ class AgentController:
         """
         self._knowledge_engine = engine
         _log.info("[AGENT] KnowledgeEngine attached (enabled=%s).", getattr(engine, 'enabled', False))
+
+    def attach_reflection_engine(self, engine: Any) -> None:
+        """
+        Wire a ReflectionEngine to this controller (Phase 12).
+
+        When attached, Stage 11.5 runs the Reflection Engine on the draft
+        response after execution and before the final AgentResponse is built.
+        The reflection report is stored on AgentResponse.reflection_report
+        and key metrics are recorded in AgentMetrics.
+
+        The reflection engine:
+        * Never modifies the draft response
+        * Never performs LLM calls or network access
+        * Never raises — always returns a ReflectionReport
+
+        Parameters
+        ----------
+        engine:
+            A :class:`~core.reflection.engine.ReflectionEngine` instance.
+        """
+        self._reflection_engine = engine
+        _log.info(
+            "[AGENT] ReflectionEngine attached (enabled=%s).",
+            getattr(engine, 'is_enabled', lambda: True)()
+        )
 
 
     # ── Main entry point ──────────────────────────────────────────────────────
@@ -1038,7 +1086,7 @@ class AgentController:
                 engine_result     = {}
                 execution_summary = {"status": "no_runtime", "planned": planner_used}
 
-        # ── Stage 11: Build response ────────────────────────────────────────
+        # ── Stage 11: Finalise timing + response text ──────────────────────────
         duration = time.perf_counter() - t_start
         final_state = AgentState.COMPLETED if success else AgentState.FAILED
 
@@ -1049,6 +1097,40 @@ class AgentController:
             intent_result, decision_result, plan
         )
 
+        # ── Stage 11.5: Reflection Engine ──────────────────────────────────────
+        # Runs AFTER response_text is built, NEVER modifies it.
+        # Attaches a ReflectionReport to the AgentResponse for downstream use.
+        _reflection_report: Optional[Any] = None
+        if self._reflection_engine is not None:
+            try:
+                _reflection_report = self._reflection_engine.reflect(
+                    goal     = request.text,
+                    response = response_text,
+                    package  = _knowledge_package,
+                )
+                # Record metrics
+                self._metrics.reflection_requests += 1
+                _ra = _reflection_report.recommended_action.value
+                if _ra == "finalize":
+                    self._metrics.reflection_finalizes += 1
+                elif _ra == "revise":
+                    self._metrics.reflection_revises += 1
+                elif _ra == "escalate":
+                    self._metrics.reflection_escalates += 1
+                elif _ra == "request_clarification":
+                    self._metrics.reflection_clarifications += 1
+
+                if self._verbose:
+                    print(
+                        f"[AGENT] Reflection: action={_ra}  "
+                        f"quality={_reflection_report.quality_score:.2f}  "
+                        f"confidence={_reflection_report.confidence_score:.2f}  "
+                        f"{_reflection_report.reflection_time_ms:.2f}ms"
+                    )
+            except Exception as exc:
+                _log.warning("[AGENT] ReflectionEngine failed (non-fatal): %s", exc)
+
+        # ── Stage 12: Build AgentResponse ──────────────────────────────────────
         resp = AgentResponse(
             success             = success,
             response            = response_text,
@@ -1070,6 +1152,7 @@ class AgentController:
             cognitive_decision  = _cognitive_decision,
             knowledge_package   = _knowledge_package,
             cognitive_feedback  = _cognitive_feedback,
+            reflection_report   = _reflection_report,
             metadata            = dict(request.metadata),
             _full_engine_result = engine_result if runtime is not None else {},
         )

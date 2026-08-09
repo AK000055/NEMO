@@ -84,6 +84,7 @@ from core.cognitive.engine     import CognitiveStrategyEngine  # Phase 9
 from core.knowledge.engine     import KnowledgeEngine           # Phase 10A
 from core.document_intelligence.engine  import DocumentIntelligenceEngine  # Phase 11
 from core.document_intelligence.bridge  import DocumentToEvidenceAdapter   # Phase 11
+from core.reflection                    import ReflectionEngine              # Phase 12
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -233,6 +234,12 @@ class ORBITRuntime:
         _ke_cfg = _raw_cfg.get("knowledge_core", {})
         self.knowledge_engine: KnowledgeEngine = KnowledgeEngine(config=_ke_cfg)
 
+        # ── Phase 12: Reflection Engine ──────────────────────────────────────────
+        # Quality-control layer executed after response generation.
+        # Evaluates, never generates.  Reports, never modifies.
+        _ref_cfg = _raw_cfg.get("reflection", {})
+        self.reflection_engine: ReflectionEngine = ReflectionEngine(config=_ref_cfg)
+
         # ── Context Awareness Engine (high-level situational awareness) ───────
         self.awareness = ContextAwarenessEngine(
             context        = self.context,
@@ -303,6 +310,9 @@ class ORBITRuntime:
 
         # ── Wire Knowledge Engine ───────────────────────────────────────────────────
         self.agent_controller.attach_knowledge_engine(self.knowledge_engine)
+
+        # ── Wire Reflection Engine (Phase 12) ──────────────────────────────────────
+        self.agent_controller.attach_reflection_engine(self.reflection_engine)
 
         # ── Startup tool validation ───────────────────────────────────────────
         # Always run silently; in debug mode print each [TOOL VALIDATION] line.
@@ -1852,6 +1862,13 @@ _HELP_TEXT = """
   document_structure <path>    Show full section hierarchy with levels
   document_chunks <path>       Show all chunks with metadata and token counts
   document_metrics             Show DocumentIntelligenceEngine runtime metrics
+
+  Reflection Engine (Phase 12)
+  --------------------------------------------------
+  reflection_status            Show Reflection Engine configuration and status
+  reflection_metrics           Show reflection counters and quality distribution
+  reflection_explain "<text>"  Reflect on a response text and show full report
+  reflection_validate "<text>" Quick pass/fail validation of a response text
 
   LLM Provider
   --------------------------------------------------
@@ -3509,6 +3526,85 @@ def _get_die(runtime: "ORBITRuntime") -> "DocumentIntelligenceEngine":  # type: 
     return DocumentIntelligenceEngine()
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 12 — Reflection Engine CLI helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _print_reflection_status(runtime: "ORBITRuntime") -> None:
+    """Print Reflection Engine configuration and rule list."""
+    status = runtime.reflection_engine.status()
+    print()
+    print(bold("  Reflection Engine — Status"))
+    print(dim("  " + "─" * 60))
+    print(f"  Enabled           : {status['enabled']}")
+    print(f"  Version           : {status['version']}")
+    print(f"  Minimum quality   : {status['minimum_quality']}")
+    print(f"  Minimum confidence: {status['minimum_confidence']}")
+    print(f"  Require citations : {status['require_citations']}")
+    print(f"  Strict mode       : {status['strict_mode']}")
+    print()
+    print(bold("  Rules (evaluated in priority order):"))
+    for r in status.get("rules", []):
+        print(f"    {r['name']:<30} {dim(r['description'])}")
+    print()
+
+
+def _print_reflection_metrics(runtime: "ORBITRuntime") -> None:
+    """Print Reflection Engine runtime counters."""
+    m = runtime.reflection_engine.metrics.to_dict()
+    print()
+    print(bold("  Reflection Engine — Metrics"))
+    print(dim("  " + "─" * 60))
+    print(f"  Reflections       : {m['reflections']}")
+    print(f"  Avg quality       : {m['avg_quality']:.4f}")
+    print(f"  Avg time          : {m['avg_reflection_time_ms']:.3f} ms")
+    print()
+    print(bold("  Action Distribution:"))
+    for action, count in m.get("action_distribution", {}).items():
+        print(f"    {action:<25} {count}")
+    print()
+    print(bold("  Quality Distribution:"))
+    for tier, count in m.get("quality_distribution", {}).items():
+        print(f"    {tier:<25} {count}")
+    print()
+
+
+def _print_reflection_explain(runtime: "ORBITRuntime", text: str) -> None:
+    """Run a full reflection on the provided text and print the report."""
+    if not text:
+        print(yellow("\n  Usage: reflection_explain \"<response text>\"\n"))
+        return
+    goal = text[:120]   # Use beginning of text as synthetic goal
+    print()
+    print(bold("  Reflection Engine — Explain"))
+    print(dim("  " + "─" * 60))
+    explanation = runtime.reflection_engine.explain(goal, text)
+    for line in explanation.splitlines():
+        print(f"  {line}")
+    print()
+
+
+def _print_reflection_validate(runtime: "ORBITRuntime", text: str) -> None:
+    """Run a quick pass/fail validation on the provided text."""
+    if not text:
+        print(yellow("\n  Usage: reflection_validate \"<response text>\"\n"))
+        return
+    goal   = text[:120]
+    result = runtime.reflection_engine.validate(goal, text)
+    status = green("PASS") if result["passed"] else red("FAIL")
+    print()
+    print(bold("  Reflection Engine — Validate"))
+    print(dim("  " + "─" * 60))
+    print(f"  Result            : [{status}]")
+    print(f"  Action            : {result['action'].upper()}")
+    print(f"  Quality score     : {result['quality_score']:.4f}")
+    print(f"  Goal satisfied    : {result['goal_satisfied']}")
+    print(f"  Conflicts found   : {result['conflicts_found']}")
+    print(f"  Missing citations : {result['missing_citations']}")
+    print(f"  Reflection time   : {result['reflection_time_ms']:.3f} ms")
+    print()
+
+
 def _print_document_parse(
     path_str: str,
 ) -> None:
@@ -4808,6 +4904,23 @@ def _run_interactive(debug: bool = False) -> None:
 
         if lower == "document_metrics":
             _print_document_metrics(runtime)
+            continue
+
+        # ── Phase 12: Reflection Engine commands ──────────────────────────────
+        if lower == "reflection_status":
+            _print_reflection_status(runtime)
+            continue
+
+        if lower == "reflection_metrics":
+            _print_reflection_metrics(runtime)
+            continue
+
+        if lower.startswith("reflection_explain "):
+            _print_reflection_explain(runtime, raw[len("reflection_explain "):].strip().strip('"'))
+            continue
+
+        if lower.startswith("reflection_validate "):
+            _print_reflection_validate(runtime, raw[len("reflection_validate "):].strip().strip('"'))
             continue
 
         # ALL user commands pass through AgentController.handle() first.

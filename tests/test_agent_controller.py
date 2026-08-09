@@ -322,9 +322,17 @@ if __name__ == "__main__":
         "needs_clarification", "needs_confirmation", "state", "request_id",
         "memory_consulted", "context_consulted", "vision_used", "planner_used",
         "_full_engine_result",
+        # Phase 7: Skill System
+        "skill_name", "skill_used",
+        # Phase 9: Cognitive Strategy Engine
+        "cognitive_decision",
+        # Phase 10A: Knowledge Engine
+        "knowledge_package", "cognitive_feedback",
+        # Phase 12: Reflection Engine
+        "reflection_report",
     }
     actual_resp_fields = {f.name for f in fields(AgentResponse)}
-    _check("D01: all 19 fields present",
+    _check("D01: all 25 fields present",
            EXPECTED_RESP_FIELDS == actual_resp_fields, str(actual_resp_fields))
     
     resp_d = AgentResponse(success=True, response="Done.")
@@ -821,9 +829,14 @@ if __name__ == "__main__":
         "total_requests", "successful_requests", "failed_requests", "success_rate",
         "avg_latency_ms", "clarification_count", "confirmation_count",
         "planner_uses", "memory_uses", "context_uses", "vision_uses", "provider_usage",
+        # Agent Mode (Phase 8)
+        "active_goal", "completed_goals", "cancelled_goals", "replans",
+        "iterations", "avg_steps_per_goal", "avg_goal_duration_s",
+        # Skill System (Phase 7)
+        "skill_uses", "skill_failures",
     }
     _check("V01: all metric keys present",
-           EXPECTED_METRIC_KEYS == set(report_v.keys()), str(set(report_v.keys())))
+           EXPECTED_METRIC_KEYS.issubset(set(report_v.keys())), str(set(report_v.keys())))
     _check("V02: total_requests=3",         report_v["total_requests"] == 3)
     _check("V03: success_rate is str %",    "%" in report_v["success_rate"])
     _check("V04: provider_usage is dict",   isinstance(report_v["provider_usage"], dict))

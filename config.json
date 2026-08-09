@@ -29,16 +29,16 @@
     "clarification_threshold": 0.35,
     "default_profile": "balanced",
     "confidence_weights": {
-      "intent_confidence": 0.50,
+      "intent_confidence": 0.5,
       "text_length": 0.15,
-      "ambiguity": 0.20,
+      "ambiguity": 0.2,
       "profile_match": 0.15
     }
   },
   "knowledge_core": {
     "enabled": true,
-    "quality_threshold": 0.30,
-    "minimum_confidence": 0.20,
+    "quality_threshold": 0.3,
+    "minimum_confidence": 0.2,
     "maximum_claims": 10,
     "graph_enabled": true,
     "knowledge_acquisition": {
@@ -46,14 +46,34 @@
       "maximum_parallel": 4,
       "adapter_timeout_ms": 2000,
       "internet_enabled": false,
-      "document_extensions": [".txt", ".md", ".pdf", ".json", ".yaml", ".yml", ".csv", ".html", ".htm", ".xml"],
+      "document_extensions": [
+        ".txt",
+        ".md",
+        ".pdf",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".html",
+        ".htm",
+        ".xml"
+      ],
       "document_search_paths": [],
       "file_search_paths": [],
       "max_document_size_kb": 500,
       "max_documents_per_call": 20,
       "max_files_per_call": 50,
-      "enabled_sources": ["memory", "context"],
-      "provider_order": ["memory", "context", "document", "local_files", "web"],
+      "enabled_sources": [
+        "memory",
+        "context"
+      ],
+      "provider_order": [
+        "memory",
+        "context",
+        "document",
+        "local_files",
+        "web"
+      ],
       "document_intelligence": {
         "enabled": true,
         "max_file_size_mb": 50,
@@ -63,8 +83,26 @@
         "extract_images": true,
         "extract_tables": true,
         "extract_citations": true,
-        "supported_formats": ["txt", "md", "pdf", "json", "yaml", "yml", "csv", "html", "htm", "xml"]
+        "supported_formats": [
+          "txt",
+          "md",
+          "pdf",
+          "json",
+          "yaml",
+          "yml",
+          "csv",
+          "html",
+          "htm",
+          "xml"
+        ]
       }
     }
+  },
+  "reflection": {
+    "enabled": true,
+    "minimum_quality": 0.5,
+    "minimum_confidence": 0.3,
+    "require_citations": false,
+    "strict_mode": false
   }
 }
