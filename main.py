@@ -85,6 +85,7 @@ from core.knowledge.engine     import KnowledgeEngine           # Phase 10A
 from core.document_intelligence.engine  import DocumentIntelligenceEngine  # Phase 11
 from core.document_intelligence.bridge  import DocumentToEvidenceAdapter   # Phase 11
 from core.reflection                    import ReflectionEngine              # Phase 12
+from core.user_intelligence             import LearningEngine                # Phase 13
 
 # ── Type alias ────────────────────────────────────────────────────────────────
 Result   = Dict[str, Any]
@@ -313,6 +314,93 @@ class ORBITRuntime:
 
         # ── Wire Reflection Engine (Phase 12) ──────────────────────────────────────
         self.agent_controller.attach_reflection_engine(self.reflection_engine)
+
+        # ── Phase 13: User Intelligence & Personalization ────────────────────────
+        # Local, deterministic, privacy-first learning engine.
+        # Observes user behaviour (habits, preferences, workflows) without LLMs.
+        # Never delays or breaks any command. Errors are silently discarded.
+        _ui_cfg = _raw_cfg.get("user_intelligence", {})
+
+        self.learning_engine: LearningEngine = LearningEngine(config=_ui_cfg)
+
+        # ── Phase 14: Multimodal Intelligence ────────────────────────────────────
+        # Provider-independent multimodal processing layer.
+        # Routing deferred to ModelRouter (sole model-selection authority).
+        # NVIDIA specialized models are registered as disabled by default
+        # (self-hosted NIM containers) or enabled (hosted API).
+        # Failure to init any part of multimodal NEVER fails NEMO startup.
+        self.multimodal: Optional["Any"] = None  # MultimodalCoordinator or None
+        try:
+            from core.multimodal import (
+                MultimodalRouter,
+                MultimodalMetrics,
+                DocumentEnrichmentBridge,
+                register_nvidia_specialized_models,
+                create_pipelines,
+            )
+            from core.models.registry  import ModelRegistry as _MR
+            from core.model_routing.router      import ModelRouter as _ModelRouter
+            from core.model_routing.policy      import SelectionPolicy as _SP
+            from core.model_routing.reliability import ModelPerformanceStore as _MPS
+
+            # Build a dedicated ModelRegistry for multimodal models.
+            # Separate from provider_manager's internal registry so Phase 14
+            # models don't mix with Phase 5 provider scoring.
+            self._mm_registry = _MR()
+            register_nvidia_specialized_models(self._mm_registry)
+
+            # Build a MultimodalRouter backed by a fresh ModelRouter.
+            # This router shares the same policy/perf logic as the main router.
+            _mm_model_router = _ModelRouter(
+                registry           = self._mm_registry,
+                policy             = _SP(),
+                perf_store         = _MPS(),
+                provider_instances = self.provider_manager.get_provider_instances()
+                                     if hasattr(self.provider_manager, "get_provider_instances")
+                                     else {},
+                verbose            = debug,
+            )
+            self.mm_router: MultimodalRouter = MultimodalRouter(
+                model_router      = _mm_model_router,
+                user_intelligence = self.learning_engine,
+                verbose           = debug,
+            )
+
+            # Multimodal pipeline registry
+            self.mm_pipelines = create_pipelines(
+                mm_router        = self.mm_router,
+                provider_manager = self.provider_manager,
+            )
+
+            # Thread-safe multimodal metrics
+            self.mm_metrics: MultimodalMetrics = MultimodalMetrics()
+
+            # Document enrichment bridge (additive over DocumentIntelligenceEngine)
+            self.doc_enrichment: DocumentEnrichmentBridge = DocumentEnrichmentBridge(
+                mm_router        = self.mm_router,
+                provider_manager = self.provider_manager,
+            )
+
+            if debug:
+                import logging as _mmlog
+                _mmlog.getLogger("orbit.multimodal").info(
+                    "[MULTIMODAL] Phase 14 initialized: %d pipelines, "
+                    "%d models in mm_registry",
+                    len(self.mm_pipelines),
+                    len(self._mm_registry.list_models()),
+                )
+
+        except Exception as _mm_exc:
+            import logging as _mmlog
+            _mmlog.getLogger("orbit.multimodal").warning(
+                "[MULTIMODAL] Phase 14 init failed (non-fatal): %s", _mm_exc
+            )
+            # Graceful degradation — NEMO continues without multimodal
+            self.mm_router     = None  # type: ignore[assignment]
+            self.mm_pipelines  = {}
+            self.mm_metrics    = None  # type: ignore[assignment]
+            self.doc_enrichment = None  # type: ignore[assignment]
+
 
         # ── Startup tool validation ───────────────────────────────────────────
         # Always run silently; in debug mode print each [TOOL VALIDATION] line.
@@ -616,6 +704,22 @@ class ORBITRuntime:
         # ── Step 9: Record to RoutineEngine (behavioral log + recording mode) ─
         self.routine.record_action(command, executable, result)
 
+        # ── Step 10: User Intelligence observation (Phase 13) ────────────────
+        # Non-blocking: any failure is silently discarded — learning NEVER
+        # delays or breaks the user's command.
+        # Real wall-clock timestamp is passed so hour/weekday distributions
+        # and confidence decay calculations are accurate.
+        _ui_ts = time.time()
+        try:
+            self.learning_engine.observe(
+                command   = command,
+                intent    = str(result.get("intent", "")),
+                result    = result,
+                timestamp = _ui_ts,
+            )
+        except Exception:
+            pass  # user intelligence errors are always non-fatal
+
         return result
 
     def run_workflow(self, workflow: Workflow, name: str = "Manual Workflow") -> Result:
@@ -652,7 +756,7 @@ class ORBITRuntime:
 def _print_banner() -> None:
     print()
     print(bold(cyan("  ╔══════════════════════════════════════════════╗")))
-    print(bold(cyan("  ║          ORBIT  AI  Assistant  v1.0          ║")))
+    print(bold(cyan("  ║          NEMO   AI  Assistant  v1.0          ║")))
     print(bold(cyan("  ║   NLP → Workflow → Execution  Pipeline       ║")))
     print(bold(cyan("  ╚══════════════════════════════════════════════╝")))
     print()
@@ -782,7 +886,7 @@ def _print_plan_debug(
 
     if result.confidence == "LOW":
         print()
-        print(yellow("  ⚠  LOW confidence — ORBIT will use NLP parser fallback instead."))
+        print(yellow("  ⚠  LOW confidence — NEMO will use NLP parser fallback instead."))
     print()
 
 
@@ -1095,7 +1199,7 @@ def _run_context_engine_diagnostics(engine: "OrbitContextEngine") -> None:
 
     print()
     print(bold(cyan("  ╔══════════════════════════════════════════════════╗")))
-    print(bold(cyan("  ║     ORBIT Context Engine — Diagnostic Report     ║")))
+    print(bold(cyan("  ║     NEMO Context Engine — Diagnostic Report     ║")))
     print(bold(cyan("  ╚══════════════════════════════════════════════════╝")))
     print()
 
@@ -1141,7 +1245,7 @@ def _print_tools(registry: "ToolRegistry") -> None:
     """Pretty-print all tools grouped by category."""
     stats = registry.stats()
     print()
-    print(bold(cyan("  ORBIT Tool Registry")))
+    print(bold(cyan("  NEMO Tool Registry")))
     print(dim("  " + "-" * 60))
     print(dim(f"  {stats['total']} tools registered  |  "
               f"categories: {', '.join(registry.list_categories())}"))
@@ -1245,7 +1349,7 @@ def _print_apps(discovery: "ApplicationDiscovery", type_filter: Optional[str] = 
 
     flt_label = f" (filter: {type_filter})" if type_filter else ""
     print()
-    print(bold(cyan(f"  ORBIT App Registry{flt_label}")))
+    print(bold(cyan(f"  NEMO App Registry{flt_label}")))
     print(dim("  " + "-" * 60))
     print(dim(f"  {stats['total']} total  |  "
               + "  ".join(f"{t}: {n}" for t, n in sorted(stats["by_type"].items()))))
@@ -1292,7 +1396,7 @@ def _print_memories(memory: "MemoryEngine") -> None:
     data = memory.list_memories()
 
     print()
-    print(bold(cyan("  ORBIT Long-Term Memory")))
+    print(bold(cyan("  NEMO Long-Term Memory")))
     print(dim("  " + "─" * 56))
 
     _CAT_ICONS = {
@@ -1359,7 +1463,7 @@ def _print_routines(routine) -> None:
     routines = routine.list_routines()
 
     print()
-    print(bold(cyan("  ORBIT Saved Routines")))
+    print(bold(cyan("  NEMO Saved Routines")))
     print(dim("  " + "─" * 56))
 
     if not routines:
@@ -1535,7 +1639,7 @@ def _print_plans(tp: "TaskPlanner") -> None:
     stats = tp.plan_stats()
 
     print()
-    print(bold(cyan("  ORBIT Plan History")))
+    print(bold(cyan("  NEMO Plan History")))
     print(dim("  " + "─" * 60))
 
     if stats.get("total", 0) > 0:
@@ -1587,7 +1691,7 @@ def _print_awareness(awareness: "ContextAwarenessEngine", *, show_project: bool 
         return
 
     print()
-    print(bold(cyan("  ┌─ ORBIT Situational Awareness ───────────────────────────")))
+    print(bold(cyan("  ┌─ NEMO Situational Awareness ────────────────────────────")))
     print(bold(f"  │  {summary.headline}"))
     print(dim(  "  └────────────────────────────────────────────────────────────"))
 
@@ -1663,7 +1767,7 @@ def _print_context_project(engine: "OrbitContextEngine") -> None:
         return
 
     print()
-    print(bold(cyan("  ┌─ ORBIT Context Engine — Active Project ────────────────")))
+    print(bold(cyan("  ┌─ NEMO Context Engine — Active Project ─────────────────")))
 
     if proj is None:
         print(bold(f"  │  {yellow('No active project detected.')}"))
@@ -1718,7 +1822,7 @@ SYSTEM_COMMANDS: Dict[str, str] = {
 
 
 _HELP_TEXT = """
-  ORBIT Commands
+  NEMO Commands
   --------------------------------------------------
   <any English command>   Parse and execute directly
 
@@ -1726,7 +1830,7 @@ _HELP_TEXT = """
   history                 Show this session's history
   context                 Show current session context
   context clear           Wipe session context
-  tools                   List all registered ORBIT tools
+  tools                   List all registered NEMO tools
   tool <name>             Inspect a specific tool
   search tools <query>    Search tools by keyword
   plan <goal>             Debug planner: show tools + reasoning (no execution)
@@ -1735,12 +1839,12 @@ _HELP_TEXT = """
   plans                   Show TaskPlanner history from data/plans.json
   debug                   Toggle debug/verbose mode
   demo                    Run built-in demo commands
-  quit / exit / q         Shutdown ORBIT
+  quit / exit / q         Shutdown NEMO
 
   Long-Term Memory
   --------------------------------------------------
   memories                Show all stored long-term memories
-  remember <text>         Teach ORBIT something (NLP extracted)
+  remember <text>         Teach NEMO something (NLP extracted)
   forget <key>            Delete a stored memory by key
 
   Routines & Proactive Intelligence
@@ -1802,7 +1906,7 @@ _HELP_TEXT = """
   listen                  One-shot listen without wake-word
   stop listening          Stop active one-shot listen
 
-  ORBIT Brain — Intent + Decision + Planning + Execution
+  NEMO Brain — Intent + Decision + Planning + Execution
   --------------------------------------------------
   intent_debug <text>     Classify intent and print full breakdown
   intent_history          Show rolling last-25 classified intents
@@ -1831,12 +1935,12 @@ _HELP_TEXT = """
   --------------------------------------------------
   skills                  List all loaded skills (name, version, health, intents)
   skill_info <name>       Show full detail for a skill (description, stats, actions)
-  reload_skills           Hot-reload all skills without restarting ORBIT
+  reload_skills           Hot-reload all skills without restarting NEMO
 
   Cognitive Strategy Engine (Phase 9)
   --------------------------------------------------
   strategy_status         Show CSE configuration, status, and summary metrics
-  strategy_explain <text> Explain how ORBIT would approach a specific request
+  strategy_explain <text> Explain how NEMO would approach a specific request
   strategy_metrics        Show full Cognitive Strategy Engine runtime metrics
 
   Knowledge Engine (Phase 10A)
@@ -1869,6 +1973,21 @@ _HELP_TEXT = """
   reflection_metrics           Show reflection counters and quality distribution
   reflection_explain "<text>"  Reflect on a response text and show full report
   reflection_validate "<text>" Quick pass/fail validation of a response text
+
+  User Intelligence & Personalization (Phase 13)
+  --------------------------------------------------
+  user_status              Show User Intelligence System status and counters
+  user_profile             Show learned user profile (habits, preferences, apps)
+  user_habits              Show all detected behavioural habits with confidence
+  user_preferences         Show all learned preferences with confidence
+  user_workflows           Show detected command-sequence workflows
+  user_predictions         Show predicted next actions (advisory only)
+  user_recommendations     Show current non-intrusive recommendations
+  user_metrics             Show full User Intelligence runtime metrics
+  user_model_signals       Show task-scoped model preference signals (advisory)
+  user_reset               Wipe all learned user data (privacy control)
+  user_export              Export all learned data to JSON
+  user_import <json>       Import previously exported learning data
 
   LLM Provider
   --------------------------------------------------
@@ -1930,7 +2049,7 @@ def _print_llm_status(llm: "LLMEngine") -> None:
         return
 
     print()
-    print(bold(cyan("  ┌─ ORBIT LLM Status ──────────────────────────────────────┐")))
+    print(bold(cyan("  ┌─ NEMO LLM Status ───────────────────────────────────────┐")))
 
     # Active provider
     pname  = st.get("active_provider", "none")
@@ -1960,7 +2079,7 @@ def _print_llm_status(llm: "LLMEngine") -> None:
     print(bold(cyan("  └──────────────────────────────────────────────────────────┘")))
     if not avail:
         print(yellow("  ℹ  LLM features disabled — rule-based pipeline active."))
-        print(dim("     Set a provider key in orbit/.env and restart ORBIT."))
+        print(dim("     Set a provider key in nemo/.env and restart NEMO."))
     print()
 
 
@@ -2079,7 +2198,7 @@ def _print_model_registry() -> None:
         return
 
     print()
-    print(bold(cyan("  ┌─ ORBIT Model Registry ──────────────────────────────────┐")))
+    print(bold(cyan("  ┌─ NEMO Model Registry ───────────────────────────────────┐")))
     if not models:
         print(dim("  │  No models registered."))
     else:
@@ -3605,6 +3724,215 @@ def _print_reflection_validate(runtime: "ORBITRuntime", text: str) -> None:
     print()
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 13 — User Intelligence & Personalization display helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _print_user_status(runtime: "ORBITRuntime") -> None:
+    """Show User Intelligence System status and summary counters."""
+    le  = runtime.learning_engine
+    met = le.get_metrics()
+    print()
+    print(bold(cyan("  ┌─ NEMO User Intelligence — Status ──────────────────────┐")))
+    print(f"  │  Enabled               : {green('yes') if le.enabled else red('no')}")
+    print(f"  │  Learning active       : {green('yes') if le.learning_enabled else red('no')}")
+    print(f"  │  UI Version            : {met.get('ui_version', '?')}")
+    print(dim("  │"))
+    print(f"  │  Observations          : {met.get('observations', 0)}")
+    print(f"  │  Stable patterns       : {met.get('stable_patterns', 0)}")
+    print(f"  │  Verified patterns     : {met.get('verified_patterns', 0)}")
+    print(f"  │  Candidate patterns    : {met.get('candidate_patterns', 0)}")
+    print(f"  │  Preferences updated   : {met.get('preference_updates', 0)}")
+    print(f"  │  Model pref. updates   : {met.get('model_preference_updates', 0)}")
+    print(f"  │  Avg learning latency  : {met.get('avg_learning_latency_ms', 0.0):.3f} ms")
+    print(f"  │  Storage failures      : {met.get('storage_failures', 0)}")
+    print(f"  │  Redactions            : {met.get('redactions', 0)}")
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_profile(runtime: "ORBITRuntime") -> None:
+    """Show the learned user profile snapshot."""
+    profile = runtime.learning_engine.get_profile()
+    p       = profile.to_dict()
+    print()
+    print(bold(cyan("  ┌─ NEMO User Profile ─────────────────────────────────────────┐")))
+
+    def row(label: str, value: object) -> None:
+        v = str(value) if value else dim("(not yet learned)")
+        print(f"  │  {label:<26} {v}")
+
+    row("Preferred browser",   p.get("preferred_browser"))
+    row("Preferred editor",    p.get("preferred_editor"))
+    row("Preferred terminal",  p.get("preferred_terminal"))
+    row("Preferred music app", p.get("preferred_music_app"))
+    row("Preferred shell",     p.get("preferred_shell"))
+    row("Preferred workspace", p.get("preferred_workspace"))
+
+    favs = p.get("favorite_commands") or []
+    if favs:
+        print(dim("  │"))
+        print(dim("  │  Favourite commands (by frequency):"))
+        for i, cmd in enumerate(favs[:7], 1):
+            print(f"  │    {i}. {cmd}")
+
+    model_prefs = p.get("model_preferences") or {}
+    if model_prefs:
+        print(dim("  │"))
+        print(dim("  │  Task-scoped model preferences (advisory):"))
+        for cap, sig in model_prefs.items():
+            prov = sig.get("preferred_provider", "?")
+            conf = sig.get("confidence", 0.0)
+            obs  = sig.get("observations", 0)
+            print(f"  │    {cap:<16} provider={prov}  confidence={conf:.2f}  obs={obs}")
+
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_habits(runtime: "ORBITRuntime") -> None:
+    """Show all detected behavioural habits with confidence."""
+    from core.user_intelligence.defaults import PatternState
+    habits = runtime.learning_engine._habits.get_active_habits(PatternState.CANDIDATE)
+    print()
+    print(bold(cyan("  ┌─ NEMO Learned Habits ───────────────────────────────────────┐")))
+    if not habits:
+        print(dim("  │  No habits detected yet."))
+    else:
+        print(f"  │  {'Action':<32} {'State':<10} {'Freq':>5} {'Confidence':>10}")
+        print(dim("  │  " + "─" * 62))
+        for h in habits[:20]:
+            state_color = (
+                green  if h.state.value == "stable"   else
+                yellow if h.state.value == "verified" else
+                dim
+            )
+            print(f"  │  {h.action:<32} {state_color(h.state.value):<10}  {h.frequency:>4}  {h.confidence:>9.2%}")
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_preferences(runtime: "ORBITRuntime") -> None:
+    """Show all learned preferences with confidence lifecycle state."""
+    prefs = runtime.learning_engine._preferences.get_all()
+    print()
+    print(bold(cyan("  ┌─ NEMO Learned Preferences ──────────────────────────────────┐")))
+    if not prefs:
+        print(dim("  │  No preferences detected yet."))
+    else:
+        print(f"  │  {'Key':<24} {'Value':<20} {'State':<10} {'Conf':>6}  {'Obs':>4}")
+        print(dim("  │  " + "─" * 70))
+        for key, pref in sorted(prefs.items()):
+            state_color = (
+                green  if pref.state.value == "stable"   else
+                yellow if pref.state.value == "verified" else
+                dim
+            )
+            val = pref.value[:18]
+            print(
+                f"  │  {key:<24} {val:<20} "
+                f"{state_color(pref.state.value):<10} "
+                f"{pref.confidence:>5.2%}  {pref.observations:>4}"
+            )
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_workflows(runtime: "ORBITRuntime") -> None:
+    """Show detected command-sequence workflows."""
+    from core.user_intelligence.defaults import PatternState
+    workflows = runtime.learning_engine._workflows.get_all_workflows()
+    print()
+    print(bold(cyan("  ┌─ NEMO Detected Workflows ───────────────────────────────────┐")))
+    if not workflows:
+        print(dim("  │  No workflows detected yet."))
+    else:
+        for wf in workflows[:15]:
+            state_color = (
+                green  if wf.state.value == "stable"   else
+                yellow if wf.state.value == "verified" else
+                dim
+            )
+            steps = " → ".join(s.command for s in wf.steps[:4])
+            destructive = red(" [DESTRUCTIVE]") if wf.has_destructive else ""
+            print(f"  │  {bold(wf.name)}{destructive}")
+            print(f"  │    Steps     : {steps}")
+            print(f"  │    State     : {state_color(wf.state.value)}  Confidence: {wf.confidence:.2%}  Freq: {wf.frequency}")
+            print(dim("  │"))
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_predictions(runtime: "ORBITRuntime") -> None:
+    """Show predicted next actions (advisory only — never executed automatically)."""
+    preds = runtime.learning_engine.get_predictions()
+    print()
+    print(bold(cyan("  ┌─ NEMO Next-Action Predictions (advisory) ───────────────────┐")))
+    if not preds:
+        print(dim("  │  No predictions available yet. Keep using NEMO to learn."))
+    else:
+        for i, p in enumerate(preds[:10], 1):
+            print(f"  │  {i}. {bold(p.action)}")
+            print(f"  │     Confidence : {p.confidence:.2%}  Source: {p.source}")
+            print(f"  │     Reason     : {dim(p.reason[:80])}")
+            print(dim("  │"))
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print(dim("  ℹ  Predictions are advisory only. NEMO never executes them automatically."))
+    print()
+
+
+def _print_user_recommendations(runtime: "ORBITRuntime") -> None:
+    """Show current non-intrusive recommendations."""
+    recs = runtime.learning_engine.get_recommendations()
+    print()
+    print(bold(cyan("  ┌─ NEMO User Recommendations (advisory) ──────────────────────┐")))
+    if not recs:
+        print(dim("  │  No recommendations available yet."))
+    else:
+        for i, r in enumerate(recs, 1):
+            print(f"  │  {i}. [{r.rec_type.label()}] {bold(r.text)}")
+            print(f"  │     Confidence : {r.confidence:.2%}  Action: {dim(r.action[:50])}")
+            print(f"  │     Reason     : {dim(r.reason[:70])}")
+            print(dim("  │"))
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print(dim("  ℹ  Recommendations are advisory only. They are never executed automatically."))
+    print()
+
+
+def _print_user_metrics(runtime: "ORBITRuntime") -> None:
+    """Show full User Intelligence runtime metrics."""
+    met = runtime.learning_engine.get_metrics()
+    print()
+    print(bold(cyan("  ┌─ NEMO User Intelligence Metrics ────────────────────────────┐")))
+    for key, val in met.items():
+        print(f"  │  {key:<36} {val}")
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
+def _print_user_model_signals(runtime: "ORBITRuntime") -> None:
+    """Show task-scoped model preference signals (advisory — ModelRouter is authoritative)."""
+    signals = runtime.learning_engine._preferences.get_all_model_signals()
+    print()
+    print(bold(cyan("  ┌─ NEMO Model Preference Signals (advisory) ──────────────────┐")))
+    if not signals:
+        print(dim("  │  No model preference signals learned yet."))
+    else:
+        print(dim("  │  These are advisory signals. ModelRouter remains the sole authority."))
+        print(dim("  │"))
+        print(f"  │  {'Capability':<16} {'Provider':<12} {'Model':<32} {'Conf':>6} {'Obs':>5}")
+        print(dim("  │  " + "─" * 72))
+        for cap, sig in sorted(signals.items()):
+            prov  = (sig.preferred_provider or "?")[:10]
+            model = (sig.preferred_model    or "?")[:30]
+            print(
+                f"  │  {cap:<16} {prov:<12} {model:<32} "
+                f"{sig.confidence:>5.2%} {sig.observations:>5}"
+            )
+    print(bold(cyan("  └────────────────────────────────────────────────────────────┘")))
+    print()
+
+
 def _print_document_parse(
     path_str: str,
 ) -> None:
@@ -3833,7 +4161,7 @@ def _print_voice_status(voice: Optional["VoiceEngine"]) -> None:
         print()
         return
     s = voice.status()
-    print(bold(cyan("  ORBIT Voice Engine  v2")))
+    print(bold(cyan("  NEMO Voice Engine  v2")))
     print(dim("  " + "─" * 52))
 
     def row(label: str, value: object) -> None:
@@ -4022,9 +4350,9 @@ def _run_interactive(debug: bool = False) -> None:
                     print(yellow("  [WATCHDOG] Type 'voice off' then 'voice on' to restart."))
 
         try:
-            raw = input(bold(cyan("  ORBIT")) + " › ").strip()
+            raw = input(bold(cyan("  NEMO")) + " › ").strip()
         except (KeyboardInterrupt, EOFError):
-            print(f"\n{dim('  Shutting down ORBIT…')}")
+            print(f"\n{dim('  Shutting down NEMO…')}")
             if _voice is not None:
                 _voice.stop()
             runtime.shutdown()
@@ -4037,7 +4365,7 @@ def _run_interactive(debug: bool = False) -> None:
 
         # ── Meta commands ──────────────────────────────────────────────────
         if lower in ("quit", "exit", "q"):
-            print(dim("\n  Closing browser and shutting down ORBIT. Goodbye!\n"))
+            print(dim("\n  Closing browser and shutting down NEMO. Goodbye!\n"))
             if _voice is not None:
                 _voice.stop()
             runtime.shutdown()
@@ -4310,7 +4638,7 @@ def _run_interactive(debug: bool = False) -> None:
             try:
                 report = runtime.context_engine.summarize_context()
                 print()
-                print(bold(cyan("  ┌─ ORBIT Context Engine ─────────────────────────────────")))
+                print(bold(cyan("  ┌─ NEMO Context Engine ──────────────────────────────────")))
                 print(bold(f"  │  {report.headline}"))
                 print(dim(  "  └────────────────────────────────────────────────────────────"))
             except Exception:
@@ -4338,7 +4666,7 @@ def _run_interactive(debug: bool = False) -> None:
             try:
                 report = runtime.context_engine.summarize_context()
                 print()
-                print(bold(cyan("  ┌─ ORBIT Context Engine — Full Summary ────────────────")))
+                print(bold(cyan("  ┌─ NEMO Context Engine — Full Summary ──────────────────")))
                 print(bold(f"  │  {report.headline}"))
                 print(dim(  "  └────────────────────────────────────────────────────────────"))
             except Exception as exc:
@@ -4407,7 +4735,7 @@ def _run_interactive(debug: bool = False) -> None:
             try:
                 report = runtime.context_engine.summarize_context()
                 print()
-                print(bold(cyan("  ┌─ ORBIT Context Engine ─────────────────────────────────")))
+                print(bold(cyan("  ┌─ NEMO Context Engine ──────────────────────────────────")))
                 print(bold(f"  │  {report.headline}"))
                 print(dim(  "  └────────────────────────────────────────────────────────────"))
             except Exception:
@@ -4923,6 +5251,72 @@ def _run_interactive(debug: bool = False) -> None:
             _print_reflection_validate(runtime, raw[len("reflection_validate "):].strip().strip('"'))
             continue
 
+        # ── Phase 13: User Intelligence commands ─────────────────────────────
+        if lower == "user_status":
+            _print_user_status(runtime)
+            continue
+
+        if lower == "user_profile":
+            _print_user_profile(runtime)
+            continue
+
+        if lower == "user_habits":
+            _print_user_habits(runtime)
+            continue
+
+        if lower == "user_preferences":
+            _print_user_preferences(runtime)
+            continue
+
+        if lower == "user_workflows":
+            _print_user_workflows(runtime)
+            continue
+
+        if lower == "user_predictions":
+            _print_user_predictions(runtime)
+            continue
+
+        if lower == "user_recommendations":
+            _print_user_recommendations(runtime)
+            continue
+
+        if lower == "user_metrics":
+            _print_user_metrics(runtime)
+            continue
+
+        if lower == "user_model_signals":
+            _print_user_model_signals(runtime)
+            continue
+
+        if lower == "user_reset":
+            runtime.learning_engine.reset()
+            print(green("\n  ✔  All User Intelligence data wiped.\n"))
+            continue
+
+        if lower == "user_export":
+            import json as _json_ui
+            data = runtime.learning_engine.export_data()
+            print()
+            print(bold("  User Intelligence Export:"))
+            print("  " + _json_ui.dumps(data, indent=2, ensure_ascii=False, default=str)
+                  .replace("\n", "\n  "))
+            print()
+            continue
+
+        if lower.startswith("user_import "):
+            import json as _json_ui
+            raw_json = raw[len("user_import "):].strip()
+            try:
+                data = _json_ui.loads(raw_json)
+                ok   = runtime.learning_engine.import_data(data)
+                if ok:
+                    print(green("\n  ✔  User Intelligence data imported successfully.\n"))
+                else:
+                    print(red("\n  ✘  Import failed: invalid data format.\n"))
+            except Exception as exc:
+                print(red(f"\n  ✘  Import failed: {exc}\n"))
+            continue
+
         # ALL user commands pass through AgentController.handle() first.
         # The controller runs Intent → Decision → Provider → Planner →
         # Execution Monitor → runtime.run() and returns an AgentResponse.
@@ -4977,8 +5371,8 @@ def _run_interactive(debug: bool = False) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="orbit",
-        description="ORBIT AI Assistant — NLP-driven workflow runtime",
+        prog="nemo",
+        description="NEMO AI Assistant — NLP-driven workflow runtime",
     )
     ap.add_argument(
         "--debug", action="store_true",
@@ -5041,6 +5435,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     finally:
         runtime.shutdown()
 
+
+# ── NEMO compatibility alias ───────────────────────────────────────────────────
+# NEMORuntime is the public-facing name for the runtime.
+# ORBITRuntime remains as a backward-compatible internal identifier.
+NEMORuntime = ORBITRuntime
 
 if __name__ == "__main__":
     main()

@@ -56,6 +56,27 @@ class ModelCapability(Enum):
     Special
     -------
     UNKNOWN            — Capability not yet verified or classified
+
+    Phase 14 additions
+    ------------------
+    TABLE_STRUCTURE    — Structural decomposition: rows, columns, cells,
+                         merged cells, bounding coordinates. Distinct from
+                         TABLE_EXTRACTION (which yields text values).
+    GRAPHIC_DETECTION  — Object-level detection of charts, diagrams,
+                         figures, illustrations within images / pages.
+                         Distinct from VISION (semantic QA) and
+                         CHART_UNDERSTANDING (semantic chart reasoning).
+    CHART_UNDERSTANDING — Semantic understanding of chart content: axes,
+                          legends, data points, trend interpretation.
+                          Requires multimodal reasoning, not just detection.
+    VIDEO_UNDERSTANDING — Temporal frame analysis, scene understanding,
+                          action recognition. Distinct from VIDEO_GENERATION.
+    RERANKING          — Re-rank a list of retrieved passages/evidence by
+                         relevance to a query. Distinct from EMBEDDINGS
+                         (which generates vector representations).
+    SPEECH_UNDERSTANDING — Semantic understanding of spoken content beyond
+                           raw transcription; includes intent, sentiment,
+                           dialogue state. Distinct from SPEECH_TO_TEXT.
     """
     # Text / language
     GENERAL_CHAT        = auto()
@@ -86,3 +107,11 @@ class ModelCapability(Enum):
 
     # Special
     UNKNOWN             = auto()
+
+    # ── Phase 14 additions (appended — existing ordinals unchanged) ───────────
+    TABLE_STRUCTURE      = auto()   # cell/row/col layout detection
+    GRAPHIC_DETECTION    = auto()   # chart/diagram/figure bounding-box detection
+    CHART_UNDERSTANDING  = auto()   # semantic chart reasoning
+    VIDEO_UNDERSTANDING  = auto()   # temporal frame / scene analysis
+    RERANKING            = auto()   # passage relevance re-ranking
+    SPEECH_UNDERSTANDING = auto()   # intent/sentiment/dialogue from speech

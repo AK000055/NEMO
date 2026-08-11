@@ -104,5 +104,30 @@
     "minimum_confidence": 0.3,
     "require_citations": false,
     "strict_mode": false
+  },
+  "user_intelligence": {
+    "enabled": true,
+    "learning_enabled": true,
+    "profile_enabled": true,
+    "habits_enabled": true,
+    "preferences_enabled": true,
+    "workflows_enabled": true,
+    "model_preference_learning_enabled": true,
+    "recommendations_enabled": true,
+    "habit_min_occurrences": 1,
+    "habit_verified_threshold": 3,
+    "habit_stable_threshold": 7,
+    "preference_min_observations": 1,
+    "preference_verified_threshold": 3,
+    "preference_stable_threshold": 7,
+    "workflow_min_length": 2,
+    "workflow_min_occurrences": 3,
+    "workflow_stable_threshold": 7,
+    "confidence_decay_rate": 0.05,
+    "prediction_threshold": 0.40,
+    "recommendation_limit": 3,
+    "storage_path": "data/user_intelligence",
+    "max_history_entries": 1000,
+    "max_workflow_history": 200
   }
 }
