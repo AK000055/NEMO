@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "nemo-assistant"
+version = "1.7.0"
+description = "NEMO — Windows-first AI assistant (Phases 1-15)"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { text = "Proprietary" }
+keywords = ["ai", "assistant", "nemo", "windows", "llm"]
+
+dependencies = [
+    "openai>=1.30.0",
+    "requests>=2.31.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.7.1",
+    "psutil>=5.9.8",
+]
+
+[project.optional-dependencies]
+voice = [
+    "faster-whisper>=1.0.0",
+    "SpeechRecognition>=3.10.0",
+    "sounddevice>=0.4.6",
+    "numpy>=1.24.0",
+    "pyttsx3>=2.90",
+    "edge-tts>=6.1.9",
+    "pyaudio>=0.2.14",
+]
+vision = [
+    "mss>=9.0.1",
+    "Pillow>=10.0.0",
+    "easyocr>=1.7.0",
+    "pygetwindow>=0.0.9",
+    "opencv-python>=4.8.0",
+    "pyautogui>=0.9.54",
+]
+dev = [
+    "pytest>=9.0",
+    "pytest-anyio",
+]
+
+[project.scripts]
+# Primary packaged entry point. `python main.py` also remains functional.
+nemo = "main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "modules*", "utils*"]
+exclude = [".venv*", ".venv-1*", "tests*", "scripts*", "data*", "logs*", "temp*", "backups*", "cache*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.yaml", "*.yml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

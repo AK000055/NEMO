@@ -60,6 +60,20 @@ try:
 except ImportError:
     pass  # python-dotenv not installed — env vars must be set manually
 
+# ── Phase 15: Production subsystem (loaded early, before ORBIT core imports) ──
+try:
+    from core.production.logging_config import configure_logging as _configure_logging
+    from core.production.paths import ensure_directories as _ensure_dirs
+    from core.production.version import NEMO_VERSION as _NEMO_VERSION, get_version_info as _get_version_info
+    from core.production.first_run import is_first_run as _is_first_run, run_first_run_setup as _run_first_run_setup
+    from core.production.startup_diagnostics import run_startup_diagnostics as _run_startup_diagnostics, format_startup_banner as _format_startup_banner
+    from core.production.metrics import PRODUCTION_METRICS as _PROD_METRICS
+    from core.production.cleanup import startup_cleanup as _startup_cleanup, register_shutdown_cleanup as _reg_shutdown_cleanup
+    from core.production.resource_limits import load_resource_limits as _load_resource_limits
+    _PRODUCTION_AVAILABLE = True
+except Exception as _prod_import_err:
+    _PRODUCTION_AVAILABLE = False
+
 # ── ORBIT core imports ────────────────────────────────────────────────────────
 from core.nlp_workflow_parser  import NLPWorkflowParser
 from core.context_engine       import ContextEngine, OrbitContextEngine
@@ -429,6 +443,16 @@ class ORBITRuntime:
             print(dim(f"  [LLM] {status}"))
             print(dim(f"  [MEMORY] {self.memory}"))
             print(dim(f"  [ROUTINE] {self.routine}"))
+
+        # ── Phase 15: Attach production subsystem ─────────────────────────────
+        self._config = _raw_cfg  # expose config dict for diagnostics
+        if _PRODUCTION_AVAILABLE:
+            try:
+                self.production_metrics = _PROD_METRICS
+                self.resource_limits    = _load_resource_limits(_raw_cfg)
+                self._system_health     = None   # populated by run_startup_diagnostics
+            except Exception:
+                pass
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -4363,6 +4387,185 @@ def _run_interactive(debug: bool = False) -> None:
 
         lower = raw.lower()
 
+        # ── Phase 15: NEMO production commands ────────────────────────────
+        if lower == "nemo_version":
+            if _PRODUCTION_AVAILABLE:
+                try:
+                    vi = _get_version_info()
+                    print()
+                    print(vi.format_table())
+                    print()
+                except Exception as exc:
+                    print(red(f"  [NEMO VERSION] Error: {exc}\n"))
+            else:
+                print(yellow("  [NEMO VERSION] Production subsystem not available.\n"))
+            continue
+
+        if lower in ("nemo_status", "nemo_health"):
+            if _PRODUCTION_AVAILABLE:
+                try:
+                    health = _run_startup_diagnostics(runtime)
+                    runtime._system_health = health
+                    print()
+                    print(health.format_table())
+                    print()
+                except Exception as exc:
+                    print(red(f"  [NEMO STATUS] Error: {exc}\n"))
+            else:
+                print(yellow("  [NEMO STATUS] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_diagnostics":
+            if _PRODUCTION_AVAILABLE:
+                try:
+                    health = _run_startup_diagnostics(runtime)
+                    runtime._system_health = health
+                    print()
+                    print(health.to_json(indent=2))
+                    print()
+                except Exception as exc:
+                    print(red(f"  [NEMO DIAGNOSTICS] Error: {exc}\n"))
+            else:
+                print(yellow("  [NEMO DIAGNOSTICS] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_config":
+            if _PRODUCTION_AVAILABLE:
+                try:
+                    import json as _json
+                    from core.production.config_schema import validate_config as _validate_cfg
+                    from core.production.paths import get_config_path as _get_cfg_path
+                    cfg_path = _get_cfg_path()
+                    if cfg_path.exists():
+                        raw_cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
+                        result  = _validate_cfg(raw_cfg)
+                        print()
+                        print(result.format_report())
+                        print()
+                    else:
+                        print(yellow("  config.json not found.\n"))
+                except Exception as exc:
+                    print(red(f"  [NEMO CONFIG] Error: {exc}\n"))
+            else:
+                print(yellow("  [NEMO CONFIG] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_doctor" or lower == "nemo_doctor --save":
+            _save_report = (lower == "nemo_doctor --save")
+            if _PRODUCTION_AVAILABLE:
+                try:
+                    from core.production.doctor import run_doctor as _run_doctor, save_doctor_report as _save_doctor
+                    _, report_text = _run_doctor(runtime=runtime)
+                    print()
+                    print(report_text)
+                    print()
+                    if _save_report:
+                        saved = _save_doctor(report_text)
+                        if saved:
+                            print(green(f"  Report saved to: {saved}\n"))
+                        else:
+                            print(red("  Failed to save report. Check logs.\n"))
+                except Exception as exc:
+                    print(red(f"  [NEMO DOCTOR] Error: {exc}\n"))
+            else:
+                print(yellow("  [NEMO DOCTOR] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_reset_config":
+            if _PRODUCTION_AVAILABLE:
+                print(yellow("  This will restore config.json to defaults."))
+                try:
+                    answer = input("  Confirm reset? [yes/no]: ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    answer = "no"
+                if answer == "yes":
+                    from core.production.paths import get_config_path as _gcp, get_project_root as _gpr
+                    from core.production.backup import backup_config as _bkup
+                    _bkup()  # backup first
+                    default_cfg = _gpr() / "config.json.default"
+                    cfg = _gcp()
+                    if default_cfg.exists():
+                        import shutil
+                        shutil.copy2(default_cfg, cfg)
+                        print(green("  Config reset from config.json.default.\n"))
+                    else:
+                        print(yellow("  config.json.default not found. Config unchanged.\n"))
+                else:
+                    print(dim("  Reset cancelled.\n"))
+            else:
+                print(yellow("  [NEMO RESET CONFIG] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_reset_cache":
+            if _PRODUCTION_AVAILABLE:
+                print(yellow("  This will clear the cache/ directory."))
+                try:
+                    answer = input("  Confirm reset? [yes/no]: ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    answer = "no"
+                if answer == "yes":
+                    from core.production.paths import get_cache_dir as _gcd
+                    import shutil
+                    cache_d = _gcd()
+                    if cache_d.exists():
+                        shutil.rmtree(cache_d, ignore_errors=True)
+                        cache_d.mkdir(exist_ok=True)
+                        print(green("  Cache cleared.\n"))
+                    else:
+                        print(yellow("  cache/ directory does not exist.\n"))
+                else:
+                    print(dim("  Reset cancelled.\n"))
+            else:
+                print(yellow("  [NEMO RESET CACHE] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_reset_learning":
+            if _PRODUCTION_AVAILABLE:
+                print(red("  WARNING: This will permanently delete all learned user data."))
+                print(yellow("  Type exactly 'yes' to confirm. Anything else cancels."))
+                try:
+                    answer = input("  Confirm reset? [yes/no]: ").strip()
+                except (KeyboardInterrupt, EOFError):
+                    answer = "no"
+                if answer == "yes":
+                    from core.production.paths import get_data_dir as _gdd
+                    from core.production.backup import backup_user_intelligence as _bkup_ui
+                    import shutil
+                    _bkup_ui()  # backup before delete
+                    ui_dir = _gdd() / "user_intelligence"
+                    if ui_dir.exists():
+                        shutil.rmtree(ui_dir, ignore_errors=True)
+                        ui_dir.mkdir(exist_ok=True)
+                        print(green("  User intelligence data cleared. Backup created.\n"))
+                    else:
+                        print(yellow("  No user intelligence data to clear.\n"))
+                else:
+                    print(dim("  Reset cancelled.\n"))
+            else:
+                print(yellow("  [NEMO RESET LEARNING] Production subsystem not available.\n"))
+            continue
+
+        if lower == "nemo_reset_state":
+            if _PRODUCTION_AVAILABLE:
+                print(yellow("  This will clear session state (data/session.json)."))
+                try:
+                    answer = input("  Confirm reset? [yes/no]: ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    answer = "no"
+                if answer == "yes":
+                    from core.production.paths import get_data_dir as _gdd2
+                    session_file = _gdd2() / "session.json"
+                    if session_file.exists():
+                        session_file.unlink()
+                        print(green("  Session state cleared.\n"))
+                    else:
+                        print(yellow("  No session state to clear.\n"))
+                else:
+                    print(dim("  Reset cancelled.\n"))
+            else:
+                print(yellow("  [NEMO RESET STATE] Production subsystem not available.\n"))
+            continue
+
         # ── Meta commands ──────────────────────────────────────────────────
         if lower in ("quit", "exit", "q"):
             print(dim("\n  Closing browser and shutting down NEMO. Goodbye!\n"))
@@ -5390,11 +5593,59 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    args    = _build_arg_parser().parse_args(argv)
+    import time as _time
+    _startup_t0 = _time.monotonic()
+
+    args = _build_arg_parser().parse_args(argv)
+
+    # ── Phase 15: Startup sequence ────────────────────────────────────────────
+    if _PRODUCTION_AVAILABLE:
+        try:
+            # Step 1: Configure logging (before anything else)
+            from core.production.paths import get_log_dir as _get_log_dir
+            _configure_logging(debug=args.debug, log_dir=_get_log_dir())
+            # Step 2: Ensure directories exist
+            _ensure_dirs()
+            # Step 3-4: First-run detection (setup deferred until after runtime init)
+            _first_run = _is_first_run()
+            # Step 13: Register shutdown cleanup
+            _reg_shutdown_cleanup()
+            # Step 13: Startup cleanup of temp files
+            _startup_cleanup()
+        except Exception:
+            pass  # Never block startup
+
     runtime = ORBITRuntime(debug=args.debug)
+
+    # ── Phase 15: Post-init startup diagnostics and banner ────────────────────
+    if _PRODUCTION_AVAILABLE:
+        try:
+            # Record startup time
+            _startup_ms = (_time.monotonic() - _startup_t0) * 1000
+            _PROD_METRICS.record_startup_time(_startup_ms)
+
+            if _first_run:
+                # Step 3-4: First-run setup
+                fr_result = _run_first_run_setup(runtime)
+                print()
+                print(fr_result.setup_report)
+                print()
+            else:
+                # Step 6: Non-fatal startup diagnostics
+                _health = _run_startup_diagnostics(runtime)
+                runtime._system_health = _health
+                # Step 7-8: Show banner per Q3 rules
+                banner = _format_startup_banner(_health, first_run=False)
+                if banner:
+                    print()
+                    print(banner)
+                    print()
+        except Exception:
+            pass  # Never block startup
 
     try:
         if args.run:
+
             # Non-interactive single-command mode — through Agent Controller
             print()
             from core.agent_controller import AgentRequest as _AgentRequest
