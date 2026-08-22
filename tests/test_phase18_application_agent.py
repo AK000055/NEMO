@@ -686,7 +686,12 @@ class TestHPowerPointAdapter:
 class TestIExcelAdapter:
     @pytest.fixture(autouse=True)
     def skip_if_no_openpyxl(self):
-        pytest.importorskip("openpyxl", reason="openpyxl not installed")
+        # openpyxl may fail to import with AttributeError on NumPy 2.x
+        # (numpy.short was removed). Treat any import failure as "not available".
+        try:
+            import openpyxl  # noqa: F401
+        except (ImportError, AttributeError, Exception) as exc:
+            pytest.skip(f"openpyxl not available: {exc}")
 
     def test_create_workbook(self, tmp_path):
         from core.application_agent.adapters.excel import ExcelAdapter

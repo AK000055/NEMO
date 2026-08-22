@@ -29,8 +29,10 @@ def _has_openpyxl() -> bool:
     try:
         import openpyxl  # noqa: F401
         return True
-    except ImportError:
+    except (ImportError, AttributeError):
+        # AttributeError: numpy 2.x removed numpy.short; old openpyxl breaks on import
         return False
+
 
 
 def _has_com() -> bool:
