@@ -107,6 +107,14 @@ INTENT_REGISTRY: Dict[str, str] = {
     "context.query":        "Ask about current context or activity",
     # Automation
     "automation.workflow":  "Multi-step workflow or macro",
+    # Application Agent (Phase 18) — Universal Desktop Agent
+    "application.task":     "Accomplish a computer task using the universal desktop agent",
+    "application.create":   "Create a document, presentation, spreadsheet, or file",
+    "application.open":     "Open a file in an appropriate application",
+    "application.edit":     "Edit an existing document or file",
+    "application.save":     "Save the current document or file",
+    "application.status":   "Query the status of the active application task",
+    "application.cancel":   "Cancel the active application task",
     # Productivity
     "calendar":             "Calendar or scheduling operation",
     "communication":        "Email, chat, or messaging",
@@ -121,6 +129,7 @@ INTENT_REGISTRY: Dict[str, str] = {
     "unknown":              "No matching intent found",
     "ambiguous":            "Confidence below classification threshold",
 }
+
 
 # All valid intent keys (frozen for fast membership tests)
 _VALID_INTENTS: frozenset = frozenset(INTENT_REGISTRY.keys())

@@ -1,0 +1,469 @@
+"""
+core/application_agent/__init__.py
+=====================================
+NEMO Phase 18 -- Universal Desktop Agent
+
+The UniversalDesktopAgent is NEMO's primary interface for accomplishing
+arbitrary computer tasks given in natural language.
+
+PRIMARY ABSTRACTION: THE GOAL (not the application).
+
+Architecture:
+  User Goal
+    ↓
+  UniversalDesktopAgent.run(goal)
+    ↓
+  GoalAnalysis (understand goal + capabilities needed)
+    ↓
+  CapabilityRegistry (discover available providers)
+    ↓
+  ApplicationTaskPlanner (plan steps)
+    ↓
+  TaskExecutor (ACT → OBSERVE → VERIFY → REPLAN loop)
+    ↓
+  ActionDispatcher → Adapters / ComputerController
+    ↓
+  Verification
+    ↓
+  TaskResult
+
+The agent NEVER requires a specialized adapter to operate an application.
+Specialized adapters (Word, PowerPoint, Excel) are OPTIMIZATIONS, not
+prerequisites. Unknown applications are handled via the generic ComputerUse layer.
+
+SECURITY:
+  All dangerous actions go through AppPermissionGate + AgentController confirmation.
+  Model-generated actions are treated as untrusted proposals requiring validation.
+  No secrets in task state or logs.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from core.application_agent.application import ComputerCapability
+from core.application_agent.planner import ApplicationTaskPlanner, GoalAnalysis, PlanRequest, analyze_goal
+from core.application_agent.registry import CAPABILITY_REGISTRY, CapabilityRegistry
+from core.application_agent.task import ApplicationTask, TaskState
+
+log = logging.getLogger("orbit.application_agent")
+
+
+# =============================================================================
+# TaskResult
+# =============================================================================
+
+@dataclass
+class TaskResult:
+    """
+    Result of a UniversalDesktopAgent.run() call.
+
+    Attributes
+    ----------
+    success : bool
+    goal : str
+    task_id : str
+    state : str
+    message : str
+    steps_total : int
+    steps_completed : int
+    steps_failed : int
+    duration_s : float
+    output_file : str or None
+        Path to any file created/modified by the task.
+    clarification_needed : str or None
+        Non-empty if the agent stopped because it needs user input.
+    context : dict
+        Shared task context (no secrets).
+    """
+    success:             bool
+    goal:                str
+    task_id:             str              = ""
+    state:               str              = ""
+    message:             str              = ""
+    steps_total:         int              = 0
+    steps_completed:     int              = 0
+    steps_failed:        int              = 0
+    duration_s:          float            = 0.0
+    output_file:         Optional[str]    = None
+    clarification_needed: Optional[str]  = None
+    context:             Dict[str, Any]   = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return self.success
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "success":             self.success,
+            "goal":                self.goal,
+            "task_id":             self.task_id,
+            "state":               self.state,
+            "message":             self.message,
+            "steps_total":         self.steps_total,
+            "steps_completed":     self.steps_completed,
+            "steps_failed":        self.steps_failed,
+            "duration_s":          round(self.duration_s, 2),
+            "output_file":         self.output_file,
+            "clarification_needed": self.clarification_needed,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"TaskResult(success={self.success}, "
+            f"state={self.state!r}, "
+            f"steps={self.steps_completed}/{self.steps_total})"
+        )
+
+
+# =============================================================================
+# UniversalDesktopAgent
+# =============================================================================
+
+class UniversalDesktopAgent:
+    """
+    NEMO's Universal Desktop Agent.
+
+    Accomplishes arbitrary natural language goals by:
+      1. Analyzing the goal to identify required capabilities
+      2. Discovering the best available provider
+      3. Planning execution steps
+      4. Executing with verification and recovery
+      5. Returning a structured result
+
+    The agent does NOT require specialized adapters for all applications.
+    Unknown applications are handled via the generic ComputerUse layer.
+
+    Parameters
+    ----------
+    registry : CapabilityRegistry, optional
+        Capability-to-provider registry. Defaults to the module singleton.
+    model_router : Any, optional
+        Existing ModelRouter instance for AI content generation.
+    config : dict, optional
+        Configuration from config.json "application_agent" section.
+    permission_gate : Any, optional
+        AppPermissionGate for pre-action checks.
+    state_tracker : Any, optional
+        ApplicationStateTracker for runtime state.
+    max_recovery_attempts : int
+        Maximum recovery attempts per step (default 2).
+    observe_after_action : bool
+        Take screen observation after every action (default False -- lightweight mode).
+    """
+
+    def __init__(
+        self,
+        registry: Optional[CapabilityRegistry] = None,
+        model_router: Optional[Any] = None,
+        config: Optional[Dict[str, Any]] = None,
+        permission_gate: Optional[Any] = None,
+        state_tracker: Optional[Any] = None,
+        max_recovery_attempts: int = 2,
+        observe_after_action: bool = False,
+    ) -> None:
+        self._registry  = registry or CAPABILITY_REGISTRY
+        self._router    = model_router
+        self._config    = config or {}
+        self._perm_gate = permission_gate
+        self._state     = state_tracker
+        self._max_rec   = max_recovery_attempts
+        self._observe   = observe_after_action
+
+        # Lazy planner / computer
+        self._planner:  Optional[ApplicationTaskPlanner] = None
+        self._computer: Optional[Any] = None
+
+    # -------------------------------------------------------------------------
+    # Primary API
+    # -------------------------------------------------------------------------
+
+    def run(
+        self,
+        goal: str,
+        application_hint: Optional[str] = None,
+        output_path: Optional[str] = None,
+        on_confirm: Optional[Callable[[str, Dict], bool]] = None,
+        on_progress: Optional[Callable] = None,
+        use_ai_content: bool = True,
+    ) -> TaskResult:
+        """
+        Execute an arbitrary natural language goal.
+
+        Parameters
+        ----------
+        goal : str
+            Natural language goal, e.g.:
+              "Research autonomous AI agents and create a case study in Word"
+              "Open Chrome and find the latest AI news"
+              "Create a 10-slide presentation about machine learning"
+              "Open AppXYZ and do the thing"
+        application_hint : str, optional
+            Hint for which application to use. If not provided, auto-discovered.
+        output_path : str, optional
+            Suggested output file path.
+        on_confirm : callable, optional
+            Confirmation callback for dangerous actions.
+        on_progress : callable, optional
+            Progress callback: on_progress(task, step, result).
+        use_ai_content : bool
+            If True, use ModelRouter for content generation.
+
+        Returns
+        -------
+        TaskResult
+        """
+        t0 = time.perf_counter()
+
+        if not goal or not goal.strip():
+            return TaskResult(
+                success=False, goal=goal or "",
+                message="Goal cannot be empty.",
+                state="failed",
+            )
+
+        log.info("[AGENT] Goal: %r", goal[:100])
+
+        try:
+            # 1. Analyze goal
+            analysis = analyze_goal(goal)
+
+            # 2. Resolve provider (user hint > goal analysis > capability discovery)
+            provider_info = None
+            if application_hint:
+                provider_info = self._registry.find(application_hint, auto_register_unknown=True)
+            if not provider_info and analysis.preferred_app_hint:
+                provider_info = self._registry.find(
+                    analysis.preferred_app_hint, auto_register_unknown=True
+                )
+            if not provider_info and analysis.required_caps:
+                provider_info = self._registry.best_provider_for(analysis.required_caps)
+
+            provider_id = provider_info.application_id if provider_info else "generic"
+
+            log.info(
+                "[AGENT] Provider: %s (%s) | task_type: %s | caps: %d",
+                provider_id,
+                provider_info.display_name if provider_info else "generic",
+                analysis.task_type,
+                len(analysis.required_caps),
+            )
+
+            # 3. Plan
+            planner = self._get_planner()
+            request = PlanRequest(
+                goal=goal,
+                application_id=provider_id,
+                application_info=provider_info,
+                output_path=output_path,
+                use_ai_content=use_ai_content,
+                model_router=self._router,
+                analysis=analysis,
+            )
+            task = planner.plan(request)
+
+            # 4. Execute
+            from core.application_agent.actions import ActionDispatcher
+            from core.application_agent.executor import TaskExecutor
+
+            dispatcher = ActionDispatcher(
+                config=self._config,
+                model_router=self._router,
+            )
+            computer = self._get_computer()
+
+            executor = TaskExecutor(
+                dispatcher=dispatcher,
+                computer=computer,
+                permission_gate=self._perm_gate,
+                state_tracker=self._state,
+                on_progress=on_progress,
+                observe_after_action=self._observe,
+                verify_all_steps=True,
+            )
+
+            summary = executor.execute(task, on_confirm=on_confirm)
+
+            # 5. Build result
+            duration = time.perf_counter() - t0
+            output_file = task.context.get("file_path")
+            clarification = task.context.get("clarification_needed")
+
+            success = task.state in (TaskState.SUCCESS,) or (
+                task.completed_steps > 0 and task.state != TaskState.FAILED
+            )
+
+            message = self._build_completion_message(task, output_file)
+
+            return TaskResult(
+                success=success,
+                goal=goal,
+                task_id=task.task_id,
+                state=task.state.value,
+                message=message,
+                steps_total=task.total_steps,
+                steps_completed=task.completed_steps,
+                steps_failed=task.failed_steps,
+                duration_s=duration,
+                output_file=output_file,
+                clarification_needed=clarification,
+                context={
+                    k: v for k, v in task.context.items()
+                    if not k.startswith("_") and isinstance(v, (str, int, float, bool))
+                },
+            )
+
+        except Exception as exc:
+            log.error("[AGENT] Unhandled exception for goal %r: %s", goal[:50], exc, exc_info=True)
+            return TaskResult(
+                success=False,
+                goal=goal,
+                message=f"Internal error: {exc}",
+                state="failed",
+                duration_s=time.perf_counter() - t0,
+            )
+
+    # -------------------------------------------------------------------------
+    # Introspection
+    # -------------------------------------------------------------------------
+
+    def analyze(self, goal: str) -> GoalAnalysis:
+        """Analyze a goal without executing it. Useful for debugging and testing."""
+        return analyze_goal(goal)
+
+    def capabilities_for(self, goal: str) -> List[ComputerCapability]:
+        """Return the capabilities NEMO would need to execute this goal."""
+        analysis = analyze_goal(goal)
+        return list(analysis.required_caps)
+
+    def provider_for(self, goal: str) -> Optional[Any]:
+        """Return the ApplicationInfo of the provider NEMO would select."""
+        analysis = analyze_goal(goal)
+        if analysis.preferred_app_hint:
+            info = self._registry.find(analysis.preferred_app_hint)
+            if info:
+                return info
+        if analysis.required_caps:
+            return self._registry.best_provider_for(analysis.required_caps)
+        return None
+
+    def list_capabilities(self) -> List[str]:
+        """Return all capabilities available in the registry."""
+        return [c.value for c in self._registry.list_capabilities()]
+
+    def list_providers(self) -> List[Dict]:
+        """Return all registered providers as dicts."""
+        return [p.to_dict() for p in self._registry.list_all()]
+
+    def availability_report(self) -> Dict[str, Any]:
+        """Return what's available on this system."""
+        computer = self._get_computer()
+        return {
+            "registry_apps": len(self._registry),
+            "computer_use":  computer.availability_report() if computer else {},
+            "model_router":  self._router is not None,
+            "permission_gate": self._perm_gate is not None,
+            "state_tracker": self._state is not None,
+        }
+
+    # -------------------------------------------------------------------------
+    # Private helpers
+    # -------------------------------------------------------------------------
+
+    def _get_planner(self) -> ApplicationTaskPlanner:
+        if self._planner is None:
+            self._planner = ApplicationTaskPlanner(
+                registry=self._registry,
+                model_router=self._router,
+                max_recovery_attempts=self._max_rec,
+            )
+        return self._planner
+
+    def _get_computer(self) -> Optional[Any]:
+        if self._computer is None:
+            try:
+                from core.computer_use.controller import ComputerController
+                self._computer = ComputerController(
+                    max_recovery_attempts=self._max_rec
+                )
+            except Exception as exc:
+                log.warning("[AGENT] ComputerController init failed: %s", exc)
+        return self._computer
+
+    def _build_completion_message(
+        self,
+        task: ApplicationTask,
+        output_file: Optional[str],
+    ) -> str:
+        """Build a natural language completion message for the user."""
+        state = task.state
+
+        if state == TaskState.SUCCESS:
+            msg = f"Task completed successfully: {task.goal[:80]!r}"
+            if output_file:
+                msg += f"\nFile saved to: {output_file}"
+            return msg
+
+        if state == TaskState.FAILED:
+            failed = [s for s in task.steps if s.status.value == "failed"]
+            reasons = [f.error for f in failed[:3] if f.error]
+            msg = f"Task failed: {task.goal[:80]!r}"
+            if reasons:
+                msg += f"\nReasons: {'; '.join(reasons)}"
+            return msg
+
+        if task.completed_steps > 0:
+            return (
+                f"Task partially completed ({task.completed_steps}/{task.total_steps} steps). "
+                f"Goal: {task.goal[:80]!r}"
+            )
+
+        return f"Task {state.value}: {task.goal[:80]!r}"
+
+    def __repr__(self) -> str:
+        return (
+            f"<UniversalDesktopAgent "
+            f"providers={len(self._registry)} "
+            f"ai={'yes' if self._router else 'no'}>"
+        )
+
+
+# =============================================================================
+# Module-level singleton
+# =============================================================================
+_AGENT: Optional[UniversalDesktopAgent] = None
+
+
+def get_agent(
+    model_router: Optional[Any] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> UniversalDesktopAgent:
+    """
+    Get or create the module-level UniversalDesktopAgent singleton.
+
+    Parameters
+    ----------
+    model_router : Any, optional
+        Existing ModelRouter (injected at startup via main.py wiring).
+    config : dict, optional
+        Configuration from config.json.
+    """
+    global _AGENT
+    if _AGENT is None:
+        _AGENT = UniversalDesktopAgent(
+            model_router=model_router,
+            config=config or {},
+        )
+    return _AGENT
+
+
+__all__ = [
+    "UniversalDesktopAgent",
+    "TaskResult",
+    "get_agent",
+    "ComputerCapability",
+    "CAPABILITY_REGISTRY",
+    "CapabilityRegistry",
+]

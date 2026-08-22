@@ -39,30 +39,30 @@ class TestLifecycle:
         m  = SkillManager()
         result = m.load_builtin_skills()
         assert result["failed"] == [], f"Failed: {result['failed']}"
-        assert len(m.registry) == 5
+        assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
 
     def test_initialize_idempotent_no_double_load(self):
         """load_builtin_skills() twice must not duplicate registrations."""
         m = SkillManager()
         r1 = m.load_builtin_skills()
         r2 = m.load_builtin_skills()
-        assert len(r1["loaded"]) == 5
+        assert len(r1["loaded"]) == 6  # Phase 18: +ApplicationAgentSkill
         assert len(r2["loaded"]) == 0   # idempotent — all already registered
-        assert len(m.registry) == 5
+        assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
 
     def test_transactional_reload_swaps_registry(self):
         """reload() must swap the registry atomically (D2)."""
         m = SkillManager()
         m.load_builtin_skills()
-        assert len(m.registry) == 5
+        assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
         old_reg_id = id(m.registry)
         result = m.reload()
         assert result["swapped"] is True
-        assert len(result["loaded"]) == 5
+        assert len(result["loaded"]) == 6  # Phase 18: +ApplicationAgentSkill
         assert result["failed"] == []
         # Registry object replaced
         assert id(m.registry) != old_reg_id
-        assert len(m.registry) == 5
+        assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
 
     def test_transactional_reload_preserves_registry_on_failure(self):
         """If a candidate skill fails to load, active registry is untouched."""

@@ -61,9 +61,9 @@ def test_manager_empty_on_creation():
 def test_load_builtin_skills_loads_all():
     m      = SkillManager()
     result = m.load_builtin_skills()
-    assert len(result["loaded"]) == 5
+    assert len(result["loaded"]) == 6  # Phase 18: +ApplicationAgentSkill
     assert result["failed"] == []
-    assert len(m.registry) == 5
+    assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
 
 
 def test_load_builtin_skills_idempotent():
@@ -71,7 +71,7 @@ def test_load_builtin_skills_idempotent():
     m.load_builtin_skills()
     r2 = m.load_builtin_skills()
     assert r2["loaded"] == []   # already registered — skipped
-    assert len(m.registry) == 5
+    assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
 
 
 def test_load_builtin_calls_initialize():
@@ -81,7 +81,7 @@ def test_load_builtin_calls_initialize():
     result = m.load_builtin_skills()
     # All 5 builtins must have loaded (initialize() didn't raise for any of them)
     assert result["failed"] == [], f"Some skills failed: {result['failed']}"
-    assert len(m.registry) == 5
+    assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
     # Each skill must return True from health_check (initialization worked)
     for name, skill in m.registry._skills.items():
         assert hasattr(skill, "initialize"), f"{name} missing initialize()"
@@ -119,9 +119,9 @@ def test_reload_calls_shutdown_and_reload_hooks():
 def test_reload_re_registers_builtins():
     m = SkillManager()
     m.load_builtin_skills()
-    assert len(m.registry) == 5
+    assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
     result = m.reload()
-    assert len(m.registry) == 5
+    assert len(m.registry) == 6  # Phase 18: +ApplicationAgentSkill
     assert "unloaded" in result
 
 
@@ -134,7 +134,7 @@ def test_health_report_structure():
     assert "overall_ok" in report
     assert "healthy"    in report
     assert "skills"     in report
-    assert len(report["skills"]) == 5
+    assert len(report["skills"]) == 6  # Phase 18: +ApplicationAgentSkill
 
 
 # ── get_skill / list_skills ───────────────────────────────────────────────────
@@ -155,6 +155,6 @@ def test_list_skills_returns_all():
     m = SkillManager()
     m.load_builtin_skills()
     lst = m.list_skills()
-    assert len(lst) == 5
+    assert len(lst) == 6  # Phase 18: +ApplicationAgentSkill
     names = {d["name"] for d in lst}
-    assert names == {"browser", "filesystem", "system", "vision", "memory"}
+    assert names == {"browser", "filesystem", "system", "vision", "memory", "application_agent"}  # Phase 18

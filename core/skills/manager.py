@@ -27,11 +27,12 @@ _log = logging.getLogger("orbit.skill_manager")
 
 # Module path -> class name for every built-in skill
 _BUILTIN_SKILLS = [
-    ("core.skills.browser_skill",    "BrowserSkill"),
-    ("core.skills.filesystem_skill", "FileSystemSkill"),
-    ("core.skills.system_skill",     "SystemSkill"),
-    ("core.skills.vision_skill",     "VisionSkill"),
-    ("core.skills.memory_skill",     "MemorySkill"),
+    ("core.skills.browser_skill",      "BrowserSkill"),
+    ("core.skills.filesystem_skill",   "FileSystemSkill"),
+    ("core.skills.system_skill",       "SystemSkill"),
+    ("core.skills.vision_skill",       "VisionSkill"),
+    ("core.skills.memory_skill",       "MemorySkill"),
+    ("core.skills.application_skill",  "ApplicationAgentSkill"),  # Phase 18: Universal Desktop Agent
 ]
 
 
