@@ -192,28 +192,8 @@ class UniversalDesktopAgent:
         """
         Execute an arbitrary natural language goal.
 
-        Parameters
-        ----------
-        goal : str
-            Natural language goal, e.g.:
-              "Research autonomous AI agents and create a case study in Word"
-              "Open Chrome and find the latest AI news"
-              "Create a 10-slide presentation about machine learning"
-              "Open AppXYZ and do the thing"
-        application_hint : str, optional
-            Hint for which application to use. If not provided, auto-discovered.
-        output_path : str, optional
-            Suggested output file path.
-        on_confirm : callable, optional
-            Confirmation callback for dangerous actions.
-        on_progress : callable, optional
-            Progress callback: on_progress(task, step, result).
-        use_ai_content : bool
-            If True, use ModelRouter for content generation.
-
-        Returns
-        -------
-        TaskResult
+        Phase 19: Automatically detects cross-application workflows and
+        delegates to run_workflow() when needed.
         """
         t0 = time.perf_counter()
 
@@ -225,6 +205,22 @@ class UniversalDesktopAgent:
             )
 
         log.info("[AGENT] Goal: %r", goal[:100])
+
+        # Phase 19: detect cross-app workflow
+        try:
+            from core.application_agent.workflow import detect_cross_app_workflow
+            is_cross, detected_apps = detect_cross_app_workflow(goal)
+            if is_cross and len(detected_apps) >= 2:
+                log.info("[AGENT] Cross-app workflow detected: %s", detected_apps)
+                return self.run_workflow(
+                    goal=goal,
+                    output_path=output_path,
+                    on_confirm=on_confirm,
+                    on_progress=on_progress,
+                    use_ai_content=use_ai_content,
+                )
+        except Exception as wf_exc:
+            log.debug("[AGENT] Workflow detection skipped: %s", wf_exc)
 
         try:
             # 1. Analyze goal
@@ -325,6 +321,147 @@ class UniversalDesktopAgent:
                 duration_s=time.perf_counter() - t0,
             )
 
+    def run_workflow(
+        self,
+        goal: str,
+        output_path: Optional[str] = None,
+        on_confirm: Optional[Callable[[str, Dict], bool]] = None,
+        on_progress: Optional[Callable] = None,
+        use_ai_content: bool = True,
+    ) -> TaskResult:
+        """
+        Execute a cross-application workflow goal.
+
+        Phase 19: Decomposes multi-app goals into sequenced sub-tasks,
+        executes them in order, and threads shared context between steps.
+
+        Examples
+        --------
+        "Research AI on the web, write a Word case study, then make a PowerPoint"
+        "Analyze Excel sales data and create a PowerPoint summary"
+        """
+        t0 = time.perf_counter()
+        log.info("[AGENT] Workflow mode: %r", goal[:100])
+
+        try:
+            from core.application_agent.workflow import WorkflowPlanner, WorkflowResult
+            from core.application_agent.actions import ActionDispatcher
+            from core.application_agent.executor import TaskExecutor
+
+            wf_planner = WorkflowPlanner(registry=self._registry)
+            wf_plan = wf_planner.plan(goal, use_ai_content=use_ai_content)
+
+            dispatcher = ActionDispatcher(config=self._config, model_router=self._router)
+            computer   = self._get_computer()
+            executor   = TaskExecutor(
+                dispatcher=dispatcher,
+                computer=computer,
+                permission_gate=self._perm_gate,
+                state_tracker=self._state,
+                on_progress=on_progress,
+                observe_after_action=self._observe,
+                verify_all_steps=True,
+            )
+
+            # Execute each step, threading shared context
+            shared_ctx: Dict[str, Any] = {}
+            step_results: List[Dict] = []
+            all_output_files: List[str] = []
+            steps_done = 0
+
+            for step in wf_plan.steps:
+                # Inject outputs from previous steps
+                step_goal = step.goal
+
+                # Plan the sub-goal as a single-app task
+                sub_analysis = analyze_goal(step_goal)
+                provider_info = None
+                if step.application_id:
+                    provider_info = self._registry.find(step.application_id, auto_register_unknown=True)
+                if not provider_info and sub_analysis.preferred_app_hint:
+                    provider_info = self._registry.find(
+                        sub_analysis.preferred_app_hint, auto_register_unknown=True
+                    )
+                if not provider_info and sub_analysis.required_caps:
+                    provider_info = self._registry.best_provider_for(sub_analysis.required_caps)
+
+                provider_id = provider_info.application_id if provider_info else "generic"
+
+                planner = self._get_planner()
+                req = PlanRequest(
+                    goal=step_goal,
+                    application_id=provider_id,
+                    application_info=provider_info,
+                    output_path=output_path,
+                    use_ai_content=use_ai_content,
+                    model_router=self._router,
+                    analysis=sub_analysis,
+                )
+                task = planner.plan(req)
+
+                # Seed task context with shared context from previous steps
+                task.context.update(shared_ctx)
+
+                # Execute
+                executor.execute(task, on_confirm=on_confirm)
+
+                # Harvest outputs into shared context
+                shared_ctx.update({
+                    k: v for k, v in task.context.items()
+                    if k in step.context_output_keys or k in (
+                        "browser_content", "browser_summary",
+                        "word_file_path", "pptx_file_path", "excel_file_path",
+                        "generated_content", "document_content", "presentation_content",
+                        "file_path",
+                    )
+                })
+
+                if task.context.get("file_path"):
+                    all_output_files.append(task.context["file_path"])
+
+                steps_done += 1
+                step_results.append({
+                    "step": step.step_index,
+                    "goal": step_goal[:60],
+                    "provider": provider_id,
+                    "success": task.state in (TaskState.SUCCESS,) or task.completed_steps > 0,
+                    "steps_done": task.completed_steps,
+                })
+
+            duration = time.perf_counter() - t0
+            success = all(r["success"] for r in step_results)
+            output_file = all_output_files[-1] if all_output_files else None
+
+            return TaskResult(
+                success=success,
+                goal=goal,
+                task_id=f"workflow_{int(t0)}",
+                state="success" if success else "partial",
+                message=(
+                    f"Workflow complete: {steps_done}/{wf_plan.total_steps} steps. "
+                    f"Files: {', '.join(all_output_files) or 'none'}"
+                ),
+                steps_total=wf_plan.total_steps,
+                steps_completed=steps_done,
+                steps_failed=wf_plan.total_steps - steps_done,
+                duration_s=duration,
+                output_file=output_file,
+                context={
+                    k: str(v) for k, v in shared_ctx.items()
+                    if isinstance(v, (str, int, float, bool))
+                },
+            )
+
+        except Exception as exc:
+            log.error("[AGENT] Workflow error: %s", exc, exc_info=True)
+            return TaskResult(
+                success=False,
+                goal=goal,
+                message=f"Workflow error: {exc}",
+                state="failed",
+                duration_s=time.perf_counter() - t0,
+            )
+
     # -------------------------------------------------------------------------
     # Introspection
     # -------------------------------------------------------------------------
@@ -349,6 +486,12 @@ class UniversalDesktopAgent:
             return self._registry.best_provider_for(analysis.required_caps)
         return None
 
+    def is_cross_app_workflow(self, goal: str) -> bool:
+        """Return True if the goal requires multiple applications."""
+        from core.application_agent.workflow import detect_cross_app_workflow
+        is_cross, _ = detect_cross_app_workflow(goal)
+        return is_cross
+
     def list_capabilities(self) -> List[str]:
         """Return all capabilities available in the registry."""
         return [c.value for c in self._registry.list_capabilities()]
@@ -360,13 +503,27 @@ class UniversalDesktopAgent:
     def availability_report(self) -> Dict[str, Any]:
         """Return what's available on this system."""
         computer = self._get_computer()
-        return {
-            "registry_apps": len(self._registry),
-            "computer_use":  computer.availability_report() if computer else {},
-            "model_router":  self._router is not None,
+        report: Dict[str, Any] = {
+            "registry_apps":   len(self._registry),
+            "computer_use":    computer.availability_report() if computer else {},
+            "model_router":    self._router is not None,
             "permission_gate": self._perm_gate is not None,
-            "state_tracker": self._state is not None,
+            "state_tracker":   self._state is not None,
         }
+        # Phase 19: accessibility + browser
+        try:
+            from core.computer_use.accessibility import AccessibilityController
+            acc = AccessibilityController()
+            report["accessibility"] = acc.availability_report()
+        except Exception:
+            report["accessibility"] = {"available": False}
+        try:
+            from core.computer_use.browser import BrowserController
+            br = BrowserController()
+            report["browser"] = br.availability_report()
+        except Exception:
+            report["browser"] = {"available": False}
+        return report
 
     # -------------------------------------------------------------------------
     # Private helpers
@@ -430,6 +587,7 @@ class UniversalDesktopAgent:
         )
 
 
+
 # =============================================================================
 # Module-level singleton
 # =============================================================================
@@ -466,4 +624,8 @@ __all__ = [
     "ComputerCapability",
     "CAPABILITY_REGISTRY",
     "CapabilityRegistry",
+    # Phase 19
+    "WorkflowPlanner",
+    "WorkflowPlan",
+    "WorkflowResult",
 ]

@@ -48,7 +48,22 @@ _DANGEROUS_APP_ACTIONS: FrozenSet[str] = frozenset({
     "generic.delete_file",
     "generic.overwrite_file",
     "generic.clear_content",
+    # Phase 19: filesystem, system control, browser sensitive ops
+    "filesystem.delete",
+    "filesystem.overwrite",
+    "filesystem.format",
+    "filesystem.wipe",
+    "system.control",
+    "system.shutdown",
+    "system.restart",
+    "system.kill_process",
+    "system.format_disk",
+    "browser.upload",
+    "browser.download",
+    "browser.submit_form",
+    "browser.send_message",
 })
+
 
 # Actions that are sensitive but not always destructive
 _SENSITIVE_APP_ACTIONS: FrozenSet[str] = frozenset({

@@ -656,30 +656,221 @@ class ActionDispatcher:
         return ActionResult.fail(f"Unknown computer method: {method!r}")
 
     # -------------------------------------------------------------------------
-    # Browser handler
+    # Browser handler — Phase 19: real Playwright-based browser automation
     # -------------------------------------------------------------------------
+
+    def _get_browser(self, browser_hint: str = "") -> Any:
+        key = f"browser_{browser_hint or 'default'}"
+        if key not in self._adapters:
+            from core.computer_use.browser import BrowserController
+            self._adapters[key] = BrowserController(browser_hint=browser_hint)
+        return self._adapters[key]
 
     def _handle_browser(self, method: str, params: Dict, ctx: Dict) -> ActionResult:
         t0 = time.perf_counter()
-        try:
-            from modules.browser_automation import BrowserAutomation
-            browser = BrowserAutomation()
-        except ImportError:
-            return ActionResult.unavailable("modules.browser_automation not available")
+        hint   = params.get("browser_hint", ctx.get("browser_hint", ""))
+        browser = self._get_browser(hint)
 
+        if method in ("launch", "open"):
+            result = browser.launch(
+                browser_hint=params.get("browser_hint", hint),
+                headless=params.get("headless", False),
+            )
+            ctx["browser_launched"] = result.success
+            return ActionResult.ok(result.message, data=result.data) if result else ActionResult.fail(result.message)
+
+        if method == "navigate":
+            url = params.get("url", params.get("goal", ""))
+            result = browser.navigate(url)
+            if result:
+                ctx["browser_url"] = url
+                return ActionResult.ok(result.message, data=result.data)
+            return ActionResult.fail(result.message)
+
+        if method == "search":
+            query  = params.get("query", params.get("goal", ctx.get("topic", "")))
+            engine = params.get("engine", "google")
+            result = browser.search(query, engine=engine)
+            if result and result.page_state:
+                content = result.page_state.visible_text
+                ctx[params.get("context_key", "browser_content")] = content
+                ctx["browser_summary"] = content[:1000]
+                return ActionResult.ok(
+                    f"Search complete: {query!r}",
+                    data={"query": query, "content_chars": len(content)},
+                )
+            return ActionResult.fail(result.message if result else "Search returned no results")
+
+        if method == "extract":
+            result = browser.extract_content(max_chars=params.get("max_chars", 5000))
+            if result:
+                ctx[params.get("context_key", "browser_content")] = result.data.get("content", "")
+                ctx["browser_summary"] = result.data.get("content", "")[:1000]
+                return ActionResult.ok(result.message, data=result.data)
+            return ActionResult.fail(result.message)
+
+        if method == "verify":
+            result = browser.verify_page(
+                url_contains=params.get("url_contains", ""),
+                title_contains=params.get("title_contains", ""),
+                text_contains=params.get("text_contains", ""),
+            )
+            return ActionResult.ok(result.message) if result else ActionResult.fail(result.message)
+
+        if method == "click":
+            result = browser.click(params.get("selector", params.get("text", "")))
+            return ActionResult.ok(result.message) if result else ActionResult.fail(result.message)
+
+        if method == "type":
+            result = browser.type_text(params.get("selector", ""), params.get("text", ""))
+            return ActionResult.ok(result.message) if result else ActionResult.fail(result.message)
+
+        if method == "scroll":
+            result = browser.scroll(params.get("direction", "down"), params.get("amount", 3))
+            return ActionResult.ok(result.message) if result else ActionResult.fail(result.message)
+
+        if method == "close":
+            result = browser.close()
+            return ActionResult.ok(result.message) if result else ActionResult.fail(result.message)
+
+        # Legacy: "execute" → smart dispatch
         if method == "execute":
             goal = params.get("goal", "")
-            try:
-                result = browser.search(goal) if "search" in goal.lower() else browser.navigate(goal)
-                content = str(result) if result else ""
-                context_key = params.get("context_key", "browser_content")
-                ctx[context_key] = content
-                return ActionResult.ok(f"Browser task complete: {goal[:50]!r}",
-                                       data={context_key: context_key})
-            except Exception as exc:
-                return ActionResult.fail(str(exc))
+            gl = goal.lower()
+            if "search" in gl or "find" in gl or "look up" in gl:
+                return self._handle_browser("search", {"query": goal, **params}, ctx)
+            elif any(u in gl for u in ["http", "https", "www.", ".com", ".org"]):
+                return self._handle_browser("navigate", {"url": goal, **params}, ctx)
+            else:
+                return self._handle_browser("search", {"query": goal, **params}, ctx)
 
         return ActionResult.fail(f"Unknown browser method: {method!r}")
+
+    # -------------------------------------------------------------------------
+    # Accessibility handler — Phase 19: Windows UI Automation discovery
+    # -------------------------------------------------------------------------
+
+    def _handle_accessibility(self, method: str, params: Dict, ctx: Dict) -> ActionResult:
+        t0 = time.perf_counter()
+        from core.computer_use.accessibility import get_accessibility
+        acc = get_accessibility()
+
+        if not acc.is_available():
+            return ActionResult.unavailable("Accessibility (win32gui) not available on this system")
+
+        if method == "discover_windows":
+            result = acc.discover_windows()
+            ctx["discovered_windows"] = [w.to_dict() for w in result.windows[:20]]
+            return ActionResult.ok(
+                result.message,
+                data={"window_count": len(result.windows),
+                      "titles": [w.name for w in result.windows[:10]]},
+            )
+
+        if method == "find_window":
+            title = params.get("title", params.get("window_title", ""))
+            win = acc.find_window(title)
+            if win:
+                ctx["found_window"] = win.to_dict()
+                return ActionResult.ok(
+                    f"Found window: {win.name!r}",
+                    data=win.to_dict(),
+                )
+            return ActionResult.fail(f"Window containing {title!r} not found")
+
+        if method == "get_focused":
+            win = acc.get_focused_window()
+            if win:
+                ctx["focused_window"] = win.to_dict()
+                return ActionResult.ok(f"Focused: {win.name!r}", data=win.to_dict())
+            return ActionResult.fail("No focused window detected")
+
+        if method == "describe":
+            description = acc.describe_active_window()
+            ctx["window_description"] = description
+            return ActionResult.ok(description, data={"description": description})
+
+        if method == "is_open":
+            title = params.get("title", "")
+            is_open = acc.is_window_open(title)
+            return ActionResult.ok(
+                f"Window {'found' if is_open else 'not found'}: {title!r}",
+                data={"is_open": is_open, "title": title},
+            )
+
+        if method == "find_control":
+            hwnd = params.get("hwnd", ctx.get("found_window", {}).get("hwnd", 0))
+            ctrl = acc.find_control(
+                hwnd,
+                name=params.get("name"),
+                control_type=params.get("control_type"),
+            )
+            if ctrl:
+                return ActionResult.ok(f"Found control: {ctrl.name!r}", data=ctrl.to_dict())
+            return ActionResult.fail("Control not found")
+
+        return ActionResult.fail(f"Unknown accessibility method: {method!r}")
+
+    # -------------------------------------------------------------------------
+    # Content generation handler — Phase 19: uses ContentGenerator
+    # -------------------------------------------------------------------------
+
+    def _handle_content(self, method: str, params: Dict, ctx: Dict) -> ActionResult:
+        """Route to ContentGenerator for professional document/slide/spreadsheet content."""
+        t0 = time.perf_counter()
+        from core.application_agent.content_generator import ContentGenerator
+        gen = ContentGenerator(model_router=self._model_router)
+
+        topic     = params.get("topic") or ctx.get("topic", "the requested subject")
+        task_type = params.get("task_type", ctx.get("task_type", "report"))
+
+        if method in ("document", "generate_document"):
+            result = gen.generate_document(
+                topic=topic,
+                task_type=task_type,
+                num_sections=params.get("num_sections", 6),
+                include_references=params.get("include_references", True),
+            )
+            if result.success and result.document:
+                ctx["document_content"] = result.document
+                ctx["generated_content"] = result
+                return ActionResult.ok(
+                    f"Document content generated: {len(result.document.sections)} sections",
+                    data={"ai_used": result.ai_used, "sections": len(result.document.sections)},
+                )
+            return ActionResult.fail(result.message or "Document generation failed")
+
+        if method in ("presentation", "generate_presentation"):
+            n = params.get("num_slides", ctx.get("max_slides", 10))
+            result = gen.generate_presentation(topic=topic, num_slides=n, task_type=task_type)
+            if result.success and result.presentation:
+                ctx["presentation_content"] = result.presentation
+                ctx["generated_content"] = result
+                return ActionResult.ok(
+                    f"Presentation content generated: {len(result.presentation.slides)} slides",
+                    data={"ai_used": result.ai_used, "slides": len(result.presentation.slides)},
+                )
+            return ActionResult.fail(result.message or "Presentation generation failed")
+
+        if method in ("spreadsheet", "generate_spreadsheet"):
+            result = gen.generate_spreadsheet(topic=topic, task_type=task_type)
+            if result.success and result.spreadsheet:
+                ctx["spreadsheet_content"] = result.spreadsheet
+                ctx["generated_content"] = result
+                return ActionResult.ok(
+                    f"Spreadsheet content generated: {len(result.spreadsheet.sheets)} sheets",
+                    data={"ai_used": result.ai_used},
+                )
+            return ActionResult.fail(result.message or "Spreadsheet generation failed")
+
+        if method == "summary":
+            source = ctx.get("browser_content", ctx.get("browser_summary", ""))
+            summary = gen.generate_research_summary(topic=topic, source_text=source)
+            ctx[params.get("context_key", "research_summary")] = summary
+            return ActionResult.ok(f"Research summary generated ({len(summary)} chars)",
+                                   data={"summary_len": len(summary)})
+
+        return ActionResult.fail(f"Unknown content method: {method!r}")
 
     # -------------------------------------------------------------------------
     # Generic adapter handler
@@ -719,10 +910,14 @@ class ActionDispatcher:
     # -------------------------------------------------------------------------
 
     def shutdown(self) -> None:
-        """Shutdown all initialized adapters."""
-        for adapter in self._adapters.values():
+        """Shutdown all initialized adapters and controllers."""
+        for key, adapter in list(self._adapters.items()):
             try:
-                adapter.shutdown()
+                if hasattr(adapter, "shutdown"):
+                    adapter.shutdown()
+                elif hasattr(adapter, "close"):
+                    adapter.close()
             except Exception:
                 pass
         self._adapters.clear()
+
