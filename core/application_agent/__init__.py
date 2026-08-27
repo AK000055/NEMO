@@ -523,7 +523,120 @@ class UniversalDesktopAgent:
             report["browser"] = br.availability_report()
         except Exception:
             report["browser"] = {"available": False}
+        # Phase 19B: dynamic discovery registry
+        try:
+            from core.application_discovery import APP_REGISTRY
+            stats = APP_REGISTRY.stats()
+            report["dynamic_discovery"] = {
+                "available": True,
+                "total_discovered": stats["total"],
+                "available_apps": stats["available"],
+                "unknown_apps": stats["unknown"],
+            }
+        except Exception:
+            report["dynamic_discovery"] = {"available": False}
         return report
+
+    # -------------------------------------------------------------------------
+    # Phase 19B: Application Discovery Integration
+    # -------------------------------------------------------------------------
+
+    def resolve_application(self, name: str) -> Optional[Any]:
+        """
+        Resolve an application name to an ApplicationRecord via DynamicAppRegistry.
+
+        Flow:
+          1. Check CapabilityRegistry (fast)
+          2. Check DynamicAppRegistry (loaded from cache, fast)
+          3. Targeted refresh if not found (moderate, < 5s)
+          4. Return None if genuinely unavailable
+
+        Returns ApplicationRecord or None.
+        Does NOT launch anything — resolve only.
+        """
+        # 1. Already in CapabilityRegistry?
+        known = self._registry.find(name, auto_register_unknown=False)
+        if known:
+            # Try to get richer record from DynamicAppRegistry
+            try:
+                from core.application_discovery import APP_REGISTRY
+                rich = APP_REGISTRY.find_by_name(name)
+                if rich:
+                    return rich
+            except Exception:
+                pass
+            return known  # Return ApplicationInfo as fallback
+
+        # 2. DynamicAppRegistry lookup (cache, fast)
+        try:
+            from core.application_discovery import APP_DISCOVERY
+            record = APP_DISCOVERY.find_or_refresh(name)
+            if record:
+                # Also register in CapabilityRegistry for planner access
+                try:
+                    from core.application_discovery.synchronizer import AppDiscoverySynchronizer
+                    sync = AppDiscoverySynchronizer(
+                        dynamic_registry=None,
+                        capability_registry=self._registry,
+                    )
+                    from core.application_discovery import APP_REGISTRY
+                    sync._register_in_capability_registry(self._registry, record)
+                except Exception as e:
+                    log.debug("[AGENT] Could not sync record to CapabilityRegistry: %s", e)
+                return record
+        except Exception as exc:
+            log.debug("[AGENT] resolve_application failed for %r: %s", name, exc)
+
+        return None
+
+    def startup_discovery_sync(self) -> dict:
+        """
+        Fast startup sync of application discovery (cache-only, no OS scan).
+
+        Should be called once at startup. Safe to call multiple times.
+        Never blocks for more than ~200ms.
+        """
+        try:
+            from core.application_discovery import APP_DISCOVERY
+            result = APP_DISCOVERY.startup_sync()
+            # Also run legacy enrichment
+            try:
+                from core.application_agent.discovery import enrich_registry_from_discovery
+                enrich_registry_from_discovery(self._registry)
+            except Exception:
+                pass
+            return result
+        except Exception as exc:
+            log.debug("[AGENT] startup_discovery_sync failed: %s", exc)
+            return {"status": "error", "error": str(exc)}
+
+    def refresh_app_discovery(self) -> dict:
+        """
+        Trigger a full application discovery refresh.
+
+        Scans all Windows sources (registry, Start Menu, UWP, PATH).
+        Syncs results into CapabilityRegistry.
+        May take 10-30 seconds. Consider calling in a background thread.
+        """
+        try:
+            from core.application_discovery import APP_DISCOVERY
+            result = APP_DISCOVERY.refresh()
+            # Re-enrich CapabilityRegistry after full scan
+            try:
+                from core.application_discovery import APP_REGISTRY
+                from core.application_discovery.synchronizer import AppDiscoverySynchronizer
+                sync = AppDiscoverySynchronizer(
+                    dynamic_registry=APP_REGISTRY,
+                    capability_registry=self._registry,
+                )
+                sync._sync_to_capability_registry(APP_REGISTRY)
+            except Exception as e:
+                log.debug("[AGENT] Post-refresh sync failed: %s", e)
+            return result
+        except Exception as exc:
+            log.debug("[AGENT] refresh_app_discovery failed: %s", exc)
+            return {"status": "error", "error": str(exc)}
+
 
     # -------------------------------------------------------------------------
     # Private helpers
@@ -628,4 +741,8 @@ __all__ = [
     "WorkflowPlanner",
     "WorkflowPlan",
     "WorkflowResult",
+    # Phase 19B — Application Discovery
+    "resolve_application",
+    "startup_discovery_sync",
+    "refresh_app_discovery",
 ]
