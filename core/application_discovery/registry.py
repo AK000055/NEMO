@@ -246,15 +246,23 @@ class DynamicAppRegistry:
         if alias_id and alias_id in candidates:
             return candidates[alias_id]
 
-        # 3+4. Normalized name exact / substring
+        # 3. Normalized name exact match
         for rec in candidates.values():
             if rec.normalized_name == query:
                 return rec
 
+        # 4. Substring containment — only if query is a meaningful fraction of the name
+        #    Prevents "steam" matching "vpn unlimited steam" or "anydesk" matching "node.js"
         for rec in candidates.values():
             all_names = [rec.normalized_name] + [normalize_name(a) for a in rec.aliases]
             for n in all_names:
-                if query in n or n in query:
+                if not n:
+                    continue
+                # Query contained in name: only accept if query >= 40% of name length
+                if query in n and len(query) >= max(3, len(n) * 0.4):
+                    return rec
+                # Name contained in query: only if name >= 40% of query length
+                if n in query and len(n) >= max(3, len(query) * 0.4):
                     return rec
 
         # 5. Fuzzy
@@ -270,6 +278,7 @@ class DynamicAppRegistry:
         if best_rec and best_score >= threshold:
             return best_rec
         return None
+
 
     def find_by_alias(self, alias: str) -> Optional[ApplicationRecord]:
         """Return record for an exact alias match."""

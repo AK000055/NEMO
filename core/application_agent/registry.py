@@ -586,27 +586,107 @@ class CapabilityRegistry:
 
     def _try_discover_and_register(self, name: str) -> Optional[ApplicationInfo]:
         """
-        Attempt to find an unknown app via ApplicationDiscovery and
-        auto-register it with generic capabilities.
+        Attempt to find an unknown app via discovery and auto-register it.
+
+        Priority:
+          1. DynamicAppRegistry (Phase 19B — OS-level, accurate)
+          2. Legacy DISCOVERY.search_app() (fallback, higher threshold)
+
+        Returns None if no confident match found.
         """
+        # 1. DynamicAppRegistry — accurate, no wrong fuzzy matches
+        try:
+            from core.application_discovery import APP_REGISTRY, APP_DISCOVERY
+            # Ensure cache is loaded
+            if len(APP_REGISTRY) == 0:
+                APP_REGISTRY.load_from_cache()
+
+            # Use a high threshold (0.70) for auto-registration to avoid wrong matches
+            record = APP_REGISTRY.find_by_name(name, threshold=0.70, available_only=False)
+            if record and record.availability.value != "unavailable":
+                # Verify the record normalised name is close to query
+                from core.application_discovery.normalizer import normalize_name
+                from difflib import SequenceMatcher
+                query_norm = normalize_name(name)
+                rec_norm = record.normalized_name
+                score = SequenceMatcher(None, query_norm, rec_norm).ratio()
+                if score >= 0.65:
+                    app_id = record.id
+                    display = record.name
+                    path = record.best_launch_target()
+                    info = self.register_discovered_app(
+                        application_id=app_id,
+                        display_name=display,
+                        aliases=[record.normalized_name] + record.aliases[:3],
+                        executable_path=path,
+                        extra_capabilities={
+                            "resolved_path": path,
+                            "source": record.source.value,
+                            "app_user_model_id": record.app_user_model_id,
+                        },
+                    )
+                    log.info("[REGISTRY] Auto-registered via DynamicAppRegistry: %s (score=%.2f)",
+                             display, score)
+                    return info
+        except Exception as exc:
+            log.debug("[REGISTRY] DynamicAppRegistry lookup failed for %r: %s", name, exc)
+
+        # 2. Legacy DISCOVERY — use higher threshold (0.75) to avoid wrong matches
         try:
             from modules.app_discovery import DISCOVERY
-            entry = DISCOVERY.search_app(name)
+            entry = DISCOVERY.search_app(name, threshold=0.75)
             if entry:
-                app_id = _normalise(name).replace(" ", "_")
+                # Verify the display name actually matches the query
+                from difflib import SequenceMatcher
+                from core.application_discovery.normalizer import normalize_name
                 display = entry.get("display", name.title())
-                path = entry.get("path") or entry.get("appid", "")
-                info = self.register_discovered_app(
-                    application_id=app_id,
-                    display_name=display,
-                    aliases=[_normalise(name)],
-                    executable_path=path,
-                )
-                log.info("[REGISTRY] Auto-discovered and registered: %s", display)
-                return info
+                query_norm = normalize_name(name)
+                disp_norm = normalize_name(display)
+                score = SequenceMatcher(None, query_norm, disp_norm).ratio()
+                if score >= 0.60:
+                    app_id = _normalise(name).replace(" ", "_")
+                    path = entry.get("path") or entry.get("appid", "")
+                    info = self.register_discovered_app(
+                        application_id=app_id,
+                        display_name=display,
+                        aliases=[_normalise(name)],
+                        executable_path=path,
+                    )
+                    log.info("[REGISTRY] Auto-discovered (legacy): %s (score=%.2f)", display, score)
+                    return info
+                else:
+                    log.debug("[REGISTRY] Legacy match rejected (score=%.2f): %r -> %r",
+                              score, name, display)
         except Exception as exc:
-            log.debug("[REGISTRY] Auto-discovery failed for %r: %s", name, exc)
+            log.debug("[REGISTRY] Legacy auto-discovery failed for %r: %s", name, exc)
+
+        # 3. Trigger targeted refresh for genuinely unknown apps
+        try:
+            from core.application_discovery import APP_DISCOVERY
+            record = APP_DISCOVERY.find_or_refresh(name)
+            if record and record.availability.value != "unavailable":
+                from core.application_discovery.normalizer import normalize_name
+                from difflib import SequenceMatcher
+                query_norm = normalize_name(name)
+                score = SequenceMatcher(None, query_norm, record.normalized_name).ratio()
+                if score >= 0.65:
+                    app_id = record.id
+                    display = record.name
+                    path = record.best_launch_target()
+                    info = self.register_discovered_app(
+                        application_id=app_id,
+                        display_name=display,
+                        aliases=[record.normalized_name] + record.aliases[:3],
+                        executable_path=path,
+                    )
+                    log.info("[REGISTRY] Auto-registered via targeted refresh: %s (score=%.2f)",
+                             display, score)
+                    return info
+        except Exception as exc:
+            log.debug("[REGISTRY] Targeted refresh failed for %r: %s", name, exc)
+
         return None
+
 
     # -------------------------------------------------------------------------
     # Listing / inspection
