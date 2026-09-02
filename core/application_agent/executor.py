@@ -1,22 +1,31 @@
 """
 core/application_agent/executor.py
 =====================================
-NEMO Phase 18 -- Universal Desktop Agent: Task Executor
+NEMO Phase 20 -- Universal Desktop Agent: Task Executor (hardened)
 
 Executes an ApplicationTask step-by-step using the ACT→OBSERVE→VERIFY→REPLAN loop.
 
 Loop for each step:
   1. Check permission gate
   2. ACT: dispatch action via ActionDispatcher
-  3. OBSERVE: capture screen state
+  3. OBSERVE: capture screen state (rich on verify failure)
   4. VERIFY: check expected outcome
-  5. If failed: DIAGNOSE → RECOVER → RETRY or REPLAN
+  5. If failed: DIAGNOSE → RECOVER → merge context_updates → RETRY or REPLAN
   6. Continue to next step
+
+Phase 20 additions:
+  - State tracker fully wired: step timing, recovery_attempt, recovery_action,
+    verification_status, final_result, current_application updates
+  - Recovery context_updates merged into task context after each recovery
+  - Rich observation (capture_screenshot=True) enabled when verify fails
+  - _should_continue_after_failure: real logic based on allow_failure flag
+  - WorkflowPlanner.replan() called when recovery signals replan
+  - set_final_result() called at task end with structured summary
 
 Design principles:
   - Bounded: max_recovery_attempts per step is enforced
   - Safe: permission gate checked before every action
-  - Observable: screen state captured after each significant action
+  - Observable: screen state captured; all steps logged to state tracker
   - Recoverable: multiple recovery strategies tried before failing
   - Non-destructive: dangerous actions require pre-confirmation (caller's responsibility)
 
@@ -47,14 +56,19 @@ class TaskExecutor:
     ----------
     dispatcher : ActionDispatcher
         Routes actions to adapters.
-    computer : ComputerController
+    computer : ComputerController, optional
         Generic computer interaction (observation, verification, recovery).
     permission_gate : AppPermissionGate, optional
         Pre-action permission checker.
     state_tracker : ApplicationStateTracker, optional
-        Mutable state tracker.
+        Mutable state tracker — receives step timing, recovery, verification events.
     on_progress : callable, optional
         Called after each step: on_progress(task, step, result).
+    observe_after_action : bool
+        If True, take a lightweight observation after every successful action.
+        Rich observation (screenshot+OCR) is always taken on verify failure.
+    verify_all_steps : bool
+        If True, attempt verification for every step (default: True).
     """
 
     def __init__(
@@ -116,6 +130,10 @@ class TaskExecutor:
                     step.mark_skipped("Task was cancelled")
                     continue
 
+                # Update current application in state tracker if known
+                if self._state and step.parameters.get("application_id"):
+                    self._state.set_application(step.parameters["application_id"])
+
                 # Execute step with retry loop
                 self._execute_step_with_recovery(step, task, on_confirm)
 
@@ -147,8 +165,20 @@ class TaskExecutor:
             task.mark_failed(f"Unexpected executor exception: {exc}")
 
         finally:
+            # Record final result in state tracker
             if self._state:
+                summary = task.summary()
+                final = (
+                    f"Task {task.state.value}: "
+                    f"{task.completed_steps}/{task.total_steps} steps succeeded"
+                )
+                if task.context.get("output_file"):
+                    final += f". Output: {task.context['output_file']}"
+                elif task.context.get("output_path"):
+                    final += f". Output: {task.context['output_path']}"
+                self._state.set_final_result(final)
                 self._state.complete_task(task)
+
             # Shutdown adapters
             try:
                 self._dispatcher.shutdown()
@@ -175,6 +205,11 @@ class TaskExecutor:
     ) -> None:
         """Execute a step with bounded retry/recovery."""
         max_attempts = task.max_recovery_attempts + 1
+        step_id = getattr(step, "step_id", step.label)
+
+        # Record step start timing
+        if self._state:
+            self._state.record_step_start(step_id)
 
         for attempt in range(1, max_attempts + 1):
             # 1. Permission gate
@@ -185,6 +220,8 @@ class TaskExecutor:
                     log.info("[EXECUTOR] Step cancelled by user: %r", step.label)
                     if self._on_progress:
                         self._on_progress(task, step, None)
+                    if self._state:
+                        self._state.record_step_end(step_id)
                     return
 
             # 2. Check permission gate for this specific action
@@ -194,6 +231,8 @@ class TaskExecutor:
                     confirmed = self._request_confirmation(step, on_confirm)
                     if not confirmed:
                         step.mark_skipped("Permission gate: confirmation denied")
+                        if self._state:
+                            self._state.record_step_end(step_id)
                         return
 
             # 3. ACT
@@ -209,18 +248,24 @@ class TaskExecutor:
                     if k not in ("content",) and isinstance(v, (str, int, float, bool, list, dict)):
                         task.context[k] = v
 
-            # 5. OBSERVE (lightweight — only when enabled or on failure)
+            # 5. OBSERVE (lightweight after action; rich if verify may fail)
             if self._observe_after or not action_result.success:
-                self._observe(task.context)
+                self._observe(task.context, rich=not action_result.success)
 
             # 6. VERIFY
             verified = self._verify(step, action_result, task.context)
+
+            # Record verification status in state tracker
+            if verified is not None and self._state:
+                self._state.record_verification(step_id, verified.passed)
 
             # 7. Assess outcome
             if action_result.success and (verified is None or verified.passed):
                 step.mark_success(action_result.to_dict())
                 if self._on_progress:
                     self._on_progress(task, step, action_result)
+                if self._state:
+                    self._state.record_step_end(step_id)
                 return
 
             # 8. RECOVER
@@ -233,6 +278,18 @@ class TaskExecutor:
             if attempt <= task.max_recovery_attempts:
                 recovery = self._recover(step, failure_reason, attempt, task.context)
 
+                # Update state tracker with recovery info
+                if self._state:
+                    self._state.record_recovery_attempt(step_id)
+                    if recovery.action_taken:
+                        self._state.record_recovery_action(step_id, recovery.action_taken)
+
+                # Merge recovery context updates into task context
+                if recovery.context_updates:
+                    task.context.update(recovery.context_updates)
+                    log.debug("[EXECUTOR] Merged recovery context: %s",
+                              list(recovery.context_updates.keys()))
+
                 if recovery.should_fail:
                     step.mark_failed(recovery.message)
                     break
@@ -244,18 +301,30 @@ class TaskExecutor:
                     break
 
                 if recovery.should_replan:
-                    # Mark as failed but allow task-level handling
-                    step.mark_failed(f"Needs replanning: {recovery.message}")
+                    # Attempt real replanning via WorkflowPlanner
+                    replanned = self._replan(step, recovery.message, task)
+                    if not replanned:
+                        step.mark_failed(f"Needs replanning (replan unavailable): {recovery.message}")
+                    else:
+                        step.mark_failed(f"Step replanned: {recovery.message}")
                     break
 
-                # should_retry — continue loop
+                # should_retry — take rich observation and continue loop
                 log.info("[EXECUTOR] Recovery %d: %s", attempt, recovery.message)
+
+                # On retry: take a rich observation to inform next attempt
+                if recovery.context_updates.get("recovery_hint") == "enable_rich_observation":
+                    self._observe(task.context, rich=True)
+
                 time.sleep(0.5 * attempt)  # backoff
                 continue
 
             # Max attempts exhausted
             step.mark_failed(f"Failed after {attempt} attempts: {failure_reason}")
             break
+
+        if self._state:
+            self._state.record_step_end(step_id)
 
         if self._on_progress:
             self._on_progress(task, step, None)
@@ -276,13 +345,31 @@ class TaskExecutor:
             from core.application_agent.adapters.base import ActionResult
             return ActionResult.fail(f"Dispatcher exception: {exc}")
 
-    def _observe(self, context: Dict) -> None:
-        """Take a lightweight screen observation and update context."""
+    def _observe(self, context: Dict, rich: bool = False) -> None:
+        """
+        Take a screen observation and update context.
+
+        Parameters
+        ----------
+        rich : bool
+            If True, capture screenshot and extract OCR text.
+            If False, lightweight mode (no screenshot, no OCR).
+        """
         if self._computer:
             try:
-                obs = self._computer.observe(capture_screenshot=False, extract_text=False)
+                obs = self._computer.observe(
+                    capture_screenshot=rich,
+                    extract_text=rich,
+                )
                 context["_last_active_window"] = obs.active_title
                 context["_window_count"] = len(obs.windows)
+                if rich and obs.ocr_text:
+                    context["_last_ocr_text"] = obs.ocr_text
+                if rich and obs.screenshot_path:
+                    context["_last_screenshot"] = obs.screenshot_path
+                if rich:
+                    log.debug("[EXECUTOR] Rich observation: window=%r, ocr_len=%d",
+                              obs.active_title, len(obs.ocr_text or ""))
             except Exception as exc:
                 log.debug("[EXECUTOR] Observe failed: %s", exc)
 
@@ -333,6 +420,43 @@ class TaskExecutor:
         from core.computer_use.recovery import RecoveryEngine
         return RecoveryEngine().recover(step, failure_reason, attempt, context)
 
+    def _replan(
+        self,
+        failed_step: TaskStep,
+        failure_message: str,
+        task: ApplicationTask,
+    ) -> bool:
+        """
+        Attempt to replan the remaining steps after a step failure.
+
+        Uses WorkflowPlanner.replan() if available.
+        Returns True if replanning was attempted, False if unavailable.
+        """
+        try:
+            from core.application_agent.workflow import WorkflowPlanner
+            planner = WorkflowPlanner()
+            remaining_goal = task.goal
+            new_plan = planner.replan(
+                goal=remaining_goal,
+                failed_step_label=failed_step.label,
+                failure_reason=failure_message,
+                current_context=task.context,
+            )
+            if new_plan and new_plan.steps:
+                log.info(
+                    "[EXECUTOR] Replan produced %d new steps for task %r",
+                    len(new_plan.steps), task.task_id,
+                )
+                # Store replan hint in context for outer orchestration
+                task.context["replan_triggered"] = True
+                task.context["replan_goal"] = remaining_goal
+                task.context["replan_steps"] = len(new_plan.steps)
+                return True
+            return False
+        except Exception as exc:
+            log.debug("[EXECUTOR] Replan failed: %s", exc)
+            return False
+
     def _request_confirmation(
         self,
         step: TaskStep,
@@ -350,8 +474,22 @@ class TaskExecutor:
         step: TaskStep,
         task: ApplicationTask,
     ) -> bool:
-        """Decide whether to continue after a step failure."""
-        # Continue if clarification is needed (the step itself handles it)
+        """
+        Decide whether to continue after a step failure.
+
+        Rules:
+        - If clarification is needed, halt and surface to user.
+        - If step has allow_failure=True, continue to next step.
+        - If replanning was triggered, halt current loop (outer orchestration handles).
+        - Otherwise, halt the task.
+        """
         if "clarification_needed" in task.context:
             return False
+
+        if task.context.get("replan_triggered"):
+            return False
+
+        if getattr(step, "allow_failure", False):
+            return True
+
         return False

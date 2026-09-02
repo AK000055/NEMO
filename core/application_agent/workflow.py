@@ -34,7 +34,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger("orbit.application_agent.workflow")
 
@@ -207,6 +207,268 @@ class WorkflowPlanner:
             ))
 
         return plan
+
+    def replan(
+        self,
+        goal: str,
+        failed_step_label: str,
+        failure_reason: str,
+        current_context: Optional[Dict[str, Any]] = None,
+    ) -> "WorkflowPlan":
+        """
+        Generate a revised WorkflowPlan after a step failure.
+
+        The replan strategy:
+        1. Re-detect which apps/capabilities are still needed for the goal.
+        2. Skip the failed step's application if it caused a launch failure.
+        3. Preserve context already accumulated.
+        4. Return a new plan with the remaining work.
+
+        Parameters
+        ----------
+        goal : str
+            The original top-level goal.
+        failed_step_label : str
+            Label of the step that failed.
+        failure_reason : str
+            Why the step failed (used to decide whether to skip that app).
+        current_context : dict, optional
+            Accumulated context so far (kept for next steps).
+
+        Returns
+        -------
+        WorkflowPlan
+            Revised plan. May have fewer steps if some work was already done.
+        """
+        ctx = current_context or {}
+        is_cross, detected_apps = detect_cross_app_workflow(goal)
+        reason_lower = failure_reason.lower()
+
+        # If the failure was a launch failure, skip that app
+        failed_app = None
+        if any(kw in reason_lower for kw in ["launch", "not found", "not installed"]):
+            label_lower = failed_step_label.lower()
+            for app in list(detected_apps):
+                if app in label_lower:
+                    failed_app = app
+                    break
+
+        if failed_app:
+            detected_apps = [a for a in detected_apps if a != failed_app]
+            log.info("[REPLAN] Skipping failed app %r; remaining: %s", failed_app, detected_apps)
+
+        # Skip apps whose output is already in context
+        completed_apps = []
+        for app in list(detected_apps):
+            output_keys = {
+                "browser": ["browser_content", "browser_summary"],
+                "word": ["word_file_path"],
+                "powerpoint": ["pptx_file_path"],
+                "excel": ["excel_file_path"],
+            }.get(app, [])
+            if output_keys and all(k in ctx for k in output_keys[:1]):
+                completed_apps.append(app)
+                log.info("[REPLAN] App %r already completed (context has %r)", app, output_keys[0])
+
+        remaining_apps = [a for a in detected_apps if a not in completed_apps]
+
+        if not remaining_apps:
+            # Nothing left to do — return empty plan
+            plan = WorkflowPlan(goal=goal, is_cross_app=False, detected_apps=[])
+            log.info("[REPLAN] No remaining work after replan")
+            return plan
+
+        # Build a revised plan for remaining apps only
+        revised_plan = WorkflowPlan(
+            goal=goal,
+            is_cross_app=len(remaining_apps) > 1,
+            detected_apps=remaining_apps,
+            shared_context=dict(ctx),
+        )
+
+        sub_goals = self._decompose(goal, remaining_apps)
+        for i, (sub_goal, app_id, ctx_in, ctx_out) in enumerate(sub_goals):
+            revised_plan.steps.append(WorkflowStep(
+                step_index=i,
+                goal=sub_goal,
+                application_id=app_id,
+                depends_on=list(range(i)) if i > 0 else [],
+                context_input_keys=ctx_in,
+                context_output_keys=ctx_out,
+                use_ai_content=True,
+            ))
+
+        log.info("[REPLAN] Revised plan: %d steps for goal %r", len(revised_plan.steps), goal[:60])
+        return revised_plan
+
+    def execute_plan(
+        self,
+        plan: "WorkflowPlan",
+        agent: Any,
+        on_confirm: Optional[Callable] = None,
+        max_step_retries: int = 2,
+    ) -> "WorkflowResult":
+        """
+        Execute a WorkflowPlan by running each step through the agent.
+
+        Features:
+        - Dependency gating: a step runs only after all steps it depends_on
+          have completed successfully.
+        - Context threading: output keys from completed steps are passed as
+          input context to later steps.
+        - Per-step retries (up to max_step_retries).
+        - Replanning on step failure if possible.
+        - Workflow-level result tracking.
+
+        Parameters
+        ----------
+        plan : WorkflowPlan
+            The workflow to execute.
+        agent : UniversalDesktopAgent
+            The agent that executes individual step goals.
+        on_confirm : callable, optional
+            Confirmation handler (same signature as TaskExecutor).
+        max_step_retries : int
+            Maximum per-step retries at the workflow level (separate from
+            per-action retries inside the step's TaskExecutor).
+
+        Returns
+        -------
+        WorkflowResult
+        """
+        t0 = time.time()
+        shared_ctx = dict(plan.shared_context)
+        step_results: List[Dict[str, Any]] = []
+        output_files: List[str] = []
+        completed_step_indices: set = set()
+
+        log.info(
+            "[WORKFLOW] Executing plan: %d steps for goal %r",
+            plan.total_steps, plan.goal[:60],
+        )
+
+        for ws in plan.steps:
+            # 1. Dependency gating: skip if a dependency failed
+            if ws.depends_on:
+                failed_deps = [
+                    d for d in ws.depends_on
+                    if d not in completed_step_indices
+                ]
+                if failed_deps:
+                    log.warning(
+                        "[WORKFLOW] Skipping step %d %r — dependencies not met: %s",
+                        ws.step_index, ws.goal[:50], failed_deps,
+                    )
+                    step_results.append({
+                        "step_index": ws.step_index,
+                        "goal": ws.goal,
+                        "status": "skipped",
+                        "reason": f"Dependencies {failed_deps} not completed",
+                    })
+                    continue
+
+            # 2. Thread context inputs from shared context to step
+            step_input_ctx = {k: shared_ctx[k] for k in ws.context_input_keys if k in shared_ctx}
+
+            # 3. Build step goal enriched with context
+            enriched_goal = ws.goal
+            if step_input_ctx:
+                summary_parts = []
+                for k, v in step_input_ctx.items():
+                    if isinstance(v, str) and len(v) < 200:
+                        summary_parts.append(f"{k}: {v[:100]}")
+                if summary_parts:
+                    enriched_goal = f"{ws.goal} [context: {'; '.join(summary_parts[:2])}]"
+
+            # 4. Execute step (with per-step retries)
+            step_succeeded = False
+            step_result = None
+
+            for retry in range(max_step_retries + 1):
+                try:
+                    result = agent.execute(
+                        goal=enriched_goal,
+                        context=dict(shared_ctx),
+                        on_confirm=on_confirm,
+                    )
+                    step_result = result if isinstance(result, dict) else (
+                        result.to_dict() if hasattr(result, "to_dict") else {"success": bool(result)}
+                    )
+                    if step_result.get("success", False):
+                        step_succeeded = True
+                        break
+                    else:
+                        log.warning(
+                            "[WORKFLOW] Step %d failed (retry %d/%d): %s",
+                            ws.step_index, retry, max_step_retries,
+                            step_result.get("message", ""),
+                        )
+                        if retry < max_step_retries:
+                            time.sleep(1.0 * (retry + 1))
+                except Exception as exc:
+                    log.error("[WORKFLOW] Step %d exception: %s", ws.step_index, exc)
+                    step_result = {"success": False, "message": str(exc)}
+                    if retry < max_step_retries:
+                        time.sleep(1.0 * (retry + 1))
+
+            # 5. Thread context outputs from step back to shared context
+            if step_result:
+                for k in ws.context_output_keys:
+                    if k in step_result:
+                        shared_ctx[k] = step_result[k]
+                    elif k in (step_result.get("context") or {}):
+                        shared_ctx[k] = step_result["context"][k]
+
+                # Also pick up output files
+                for file_key in ["output_file", "file_path", "word_file_path",
+                                 "pptx_file_path", "excel_file_path"]:
+                    if step_result.get(file_key):
+                        output_files.append(step_result[file_key])
+
+            step_results.append({
+                "step_index": ws.step_index,
+                "goal": ws.goal,
+                "status": "success" if step_succeeded else "failed",
+                "result": step_result,
+                "retries": max_step_retries - (max_step_retries if step_succeeded else 0),
+            })
+
+            if step_succeeded:
+                completed_step_indices.add(ws.step_index)
+            else:
+                log.warning(
+                    "[WORKFLOW] Step %d %r failed after %d retries",
+                    ws.step_index, ws.goal[:40], max_step_retries,
+                )
+
+        # 6. Compute overall result
+        total = len(plan.steps)
+        completed = len(completed_step_indices)
+        duration = time.time() - t0
+
+        success = completed == total
+        partial = 0 < completed < total
+
+        if success:
+            msg = f"Workflow completed: all {total} steps succeeded"
+        elif partial:
+            msg = f"Workflow partially completed: {completed}/{total} steps succeeded"
+        else:
+            msg = f"Workflow failed: 0/{total} steps succeeded"
+
+        log.info("[WORKFLOW] %s in %.1fs", msg, duration)
+
+        return WorkflowResult(
+            success=success or partial,
+            goal=plan.goal,
+            steps_completed=completed,
+            steps_total=total,
+            step_results=step_results,
+            shared_context=shared_ctx,
+            output_files=list(set(output_files)),
+            message=msg,
+            duration_s=duration,
+        )
 
     def _decompose(
         self,

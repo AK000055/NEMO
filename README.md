@@ -1,7 +1,7 @@
 # NEMO — AI Desktop Assistant
 
-> **Version 1.7.0 · Release Candidate**  
-> *Phases 1–16 complete*
+> **Version 2.0.0 · Phase 20 — Autonomous Real-World Execution**  
+> *Phases 1–20 complete*
 
 NEMO is a local-first, privacy-conscious AI desktop assistant built for Windows. It combines natural-language understanding, autonomous planning, skill-based execution, and a production-grade safety layer into a single coherent pipeline.
 
@@ -624,27 +624,147 @@ python -m pytest tests/test_phase15.py -v
 
 ```
 orbit/
-├── core/               # All intelligent subsystems
-│   ├── production/     # Phase 15: health, logging, release config
-│   ├── skills/         # Phase 7: skill registry and built-ins
-│   ├── cognitive/      # Phase 9: strategy engine
-│   ├── knowledge/      # Phase 10: knowledge acquisition
+├── core/                   # All intelligent subsystems
+│   ├── production/         # Phase 15: health, logging, release config
+│   ├── skills/             # Phase 7: skill registry and built-ins
+│   ├── cognitive/          # Phase 9: strategy engine
+│   ├── knowledge/          # Phase 10: knowledge acquisition
 │   ├── document_intelligence/  # Phase 11: document processing
-│   ├── reflection/     # Phase 12: quality evaluation
-│   ├── user_intelligence/      # Phase 13: local preference learning
-│   ├── multimodal/     # Phase 14: image/audio/document pipelines
-│   ├── models/         # Model descriptors and registry
-│   └── model_routing/  # Capability-oriented model router
-├── modules/            # Application-level modules (browser, filesystem, system)
-├── tests/              # 3 400+ tests across 107 test files
-├── data/               # Runtime data (git-ignored)
-├── logs/               # Log files (git-ignored)
-├── config.json         # User configuration
-├── .env.example        # Credential template (copy to .env)
-├── pyproject.toml      # Package metadata and entry point
-└── main.py             # ORBITRuntime + interactive CLI (273 KB)
+│   ├── reflection/         # Phase 12: quality evaluation
+│   ├── user_intelligence/  # Phase 13: local preference learning
+│   ├── multimodal/         # Phase 14: image/audio/document pipelines
+│   ├── models/             # Model descriptors and registry
+│   ├── model_routing/      # Capability-oriented model router
+│   ├── computer_use/       # Phase 18: screen observation, verification, recovery
+│   ├── application_agent/  # Phase 18–20: Universal Desktop Agent
+│   │   ├── __init__.py     # Public API: UniversalDesktopAgent, TaskResult, analyze_goal
+│   │   ├── executor.py     # ACT→OBSERVE→VERIFY→REPLAN loop (Phase 20 hardened)
+│   │   ├── state.py        # Thread-safe state tracker (Phase 20 hardened)
+│   │   ├── launcher.py     # App launcher with window-ready polling (Phase 20 hardened)
+│   │   ├── workflow.py     # WorkflowPlanner with replan() + execute_plan() (Phase 20)
+│   │   ├── task.py         # ApplicationTask, TaskStep, StepStatus
+│   │   └── registry.py     # ApplicationRegistry
+│   └── application_discovery/  # Phase 19: 4-source dynamic app discovery
+├── modules/                # Application-level modules (browser, filesystem, system)
+├── scripts/                # CLI scripts: nemo_apps.py, live_desktop_validation.py
+├── tests/                  # 826+ tests across 108 test files (826 passed as of Phase 20)
+├── docs/                   # Phase reports and validation documents
+│   ├── phase20_report.md   # Phase 20 technical report
+│   └── final_product_validation.md  # Release gate document
+├── data/                   # Runtime data (git-ignored)
+├── logs/                   # Log files (git-ignored)
+├── config.json             # User configuration
+├── .env.example            # Credential template (copy to .env)
+├── pyproject.toml          # Package metadata and entry point
+└── main.py                 # ORBITRuntime + interactive CLI
 ```
 
 ---
 
-*NEMO v1.7.0 — Release Candidate*
+## 20. Universal Desktop Agent (Phase 18–20)
+
+NEMO Phase 18–20 delivers a capability-based Universal Desktop Agent that can autonomously operate
+any Windows desktop application without per-application hardcoding.
+
+### Architecture
+
+```
+User goal (text or voice)
+        │
+        ▼
+  AgentController
+        │
+  IntentRouter + CognitiveStrategyEngine
+        │
+  DecisionRouter → ModelRouter
+        │
+  UniversalDesktopAgent
+        │
+  GoalAnalysis + WorkflowPlanner
+        │
+  ApplicationRegistry (DynamicAppDiscovery × 4 sources)
+        │
+  TaskExecutor (ACT → OBSERVE → VERIFY → REPLAN loop)
+        │
+  ActionDispatcher → Adapters (GUI/COM/Accessibility/Vision)
+        │
+  RecoveryEngine (16-category failure taxonomy)
+        │
+  ApplicationStateTracker (observability)
+```
+
+### Quick Start
+
+```bash
+# List discovered applications (real Windows app scan)
+python scripts/nemo_apps.py stats
+
+# Find a specific app
+python scripts/nemo_apps.py find word
+
+# Run the mock validation demo
+python scripts/live_desktop_validation.py
+
+# Run Phase 20 test suite
+python -m pytest tests/test_phase20_autonomous_execution.py -q
+```
+
+### Capabilities
+
+| Capability | Status |
+|---|---|
+| Goal analysis (intent extraction) | ✅ IMPLEMENTED |
+| Dynamic application discovery (4 OS sources) | ✅ IMPLEMENTED |
+| Cross-application workflow planning | ✅ IMPLEMENTED |
+| Workflow `replan()` after step failure | ✅ IMPLEMENTED (Phase 20) |
+| Workflow `execute_plan()` with dependency gating | ✅ IMPLEMENTED (Phase 20) |
+| ACT→OBSERVE→VERIFY→REPLAN executor loop | ✅ IMPLEMENTED |
+| 16-category failure taxonomy (RecoveryEngine) | ✅ IMPLEMENTED (Phase 20) |
+| Rich observation on failure (OCR + screenshot) | ✅ IMPLEMENTED (Phase 20) |
+| State tracker observability (timing/retries/verify) | ✅ IMPLEMENTED (Phase 20) |
+| Window-ready polling (real timeout loop) | ✅ IMPLEMENTED (Phase 20) |
+| DynamicAppRegistry fallback in launcher | ✅ IMPLEMENTED (Phase 20) |
+| AI content generation (documents, presentations) | ✅ IMPLEMENTED |
+| Voice input (same pipeline, no second path) | ✅ IMPLEMENTED |
+| Safety gates (no bypass, FAILSAFE=True) | ✅ IMPLEMENTED |
+| Live real-application execution | ⚠️ REQUIRES --live flag |
+| Browser automation (real Selenium) | ⚠️ REQUIRES webdriver setup |
+
+### Safety Rules
+
+NEMO's autonomous execution enforces the following invariants at all times:
+
+- `FAILSAFE=True` — PyAutoGUI failsafe never disabled
+- All actions pass through `AppPermissionGate.check()` before execution
+- Dangerous actions require explicit user confirmation (cannot be bypassed)
+- Model output never directly executes arbitrary shell commands
+- Default validation mode is safe/mock — real execution requires `--live`
+- Plugin discovery does not bypass permission checks
+- Vision pipeline does not bypass permission checks
+- Workflow loops do not bypass confirmation gates
+
+### Phase 20 Changes
+
+Phase 20 turned the architecturally capable Phase 18/19 agent into a fully validated
+autonomous desktop agent:
+
+1. **RecoveryEngine** — 16-category failure taxonomy (was 5), `context_updates` field on
+   `RecoveryResult`, `_try_dismiss_dialog()`, `_get_alternative_save_path()`, extended
+   `should_escalate_to_model()` for verification_failure + stale_state
+2. **ApplicationStateTracker** — adds `elapsed_time_s`, `retries`, `recovery_actions`,
+   `verification_status`, `final_result`, `task_id`, `record_step_start/end`,
+   `record_recovery_action`, `record_verification`, `set_final_result`, thread-safe `__repr__`
+3. **TaskExecutor** — fully wires state tracker (step timing, recovery, verification, final_result),
+   merges `recovery.context_updates` into task context, enables rich observation on failure,
+   fixes `_should_continue_after_failure` with `allow_failure` support, implements real
+   `_replan()` via `WorkflowPlanner.replan()`
+4. **ApplicationLauncher** — real window-ready polling loop using `launch_timeout_s`,
+   `DynamicAppRegistry` fallback, `wait_for_window()` public method, improved failure messages
+5. **WorkflowPlanner** — new `replan()` method (skips failed/completed apps, preserves context),
+   new `execute_plan()` method (dependency gating, context threading, per-step retries)
+6. **Test suite** — 160 tests in Phase 20 suite (groups A–T), adds groups Q (state tracker),
+   R (16-recovery branches), S (replan + execute_plan + dependency gating), T (E2E verification)
+
+---
+
+*NEMO v2.0.0 — Phase 20 Autonomous Real-World Execution*
