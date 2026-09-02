@@ -160,6 +160,18 @@ class TestCompletePipeline:
 class TestDynamicAppDiscovery:
     """Group B: Application discovery integration with agent."""
 
+    def setup_method(self):
+        """Ensure the shared APP_REGISTRY is populated before each test.
+
+        TestDynamicAppDiscovery tests depend on the CapabilityRegistry being
+        populated by a real startup_sync(). When other test suites run first
+        (e.g. test_startup_no_autolaunch), the singleton may be in a different
+        state. This setup_method runs a real startup_sync() before every test
+        in this class so results are order-independent.
+        """
+        from core.application_discovery import APP_DISCOVERY
+        APP_DISCOVERY.startup_sync()
+
     def test_startup_sync_loads_cache(self):
         from core.application_discovery import APP_REGISTRY, APP_DISCOVERY
         result = APP_DISCOVERY.startup_sync()
@@ -227,6 +239,16 @@ class TestDynamicAppDiscovery:
 
 class TestArbitraryAppResolution:
     """Group C: Unknown app → discovery → registration."""
+
+    def setup_method(self):
+        """Ensure CAPABILITY_REGISTRY is in a known-good state before each test.
+
+        Tests in this class depend on the CapabilityRegistry having its
+        standard built-in entries. Call startup_sync() to guarantee this
+        regardless of what other test suites ran before this class.
+        """
+        from core.application_discovery import APP_DISCOVERY
+        APP_DISCOVERY.startup_sync()
 
     def test_capability_registry_find_builtin(self):
         from core.application_agent.registry import CAPABILITY_REGISTRY
