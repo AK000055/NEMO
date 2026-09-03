@@ -1,0 +1,235 @@
+
+from __future__ import annotations
+import logging, threading, time, uuid
+from typing import Any, Callable, Dict, List, Optional
+from core.presence.models import (PresenceContext, PresenceEvent, PresenceEventType,
+    PresenceMode, PresenceState, PrivacyLevel, ResourceLoadState, UserActivityState)
+log = logging.getLogger("orbit.presence")
+
+class PresenceEngine:
+    """Central Presence orchestrator. Single background observation thread.
+    All sub-monitors are lazy-loaded on first use.
+
+    Safety invariants (Phase 21A):
+      1. Never calls open_application() or any execution function.
+      2. Never sends data to any cloud provider directly.
+      3. Never bypasses ModelRouter.
+      4. Never bypasses UniversalDesktopAgent.
+      5. OFF mode immediately stops all observation.
+      6. autonomous_actions_enabled is always False.
+    """
+    def __init__(self, config: Optional[Dict[str, Any]] = None):
+        self._config = config or {}
+        self._lock = threading.RLock()
+        self._mode: PresenceMode = PresenceMode.OFF
+        # Sub-components (lazy-loaded)
+        self._privacy_policy = None; self._resource_policy = None
+        self._window_monitor = None; self._screen_monitor = None
+        self._activity_tracker = None; self._event_monitor = None
+        self._context_aggregator = None; self._metrics = None
+        # State
+        self._state = PresenceState(mode=PresenceMode.OFF)
+        self._context = PresenceContext(mode=PresenceMode.OFF)
+        # Thread
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._running: bool = False
+        self._last_agg_ts: float = 0.0
+        self._last_poll_ts: float = 0.0
+        self._apply_config(self._config)
+
+    def _apply_config(self, config: Dict[str, Any]) -> None:
+        self._config = config or {}
+        self._idle_threshold_s: float = float(self._config.get("idle_threshold_s", 60.0))
+        self._autonomous_actions_enabled: bool = False  # always False in Phase 21A
+
+    # Lazy accessors
+    def _get_privacy_policy(self):
+        if self._privacy_policy is None:
+            from core.presence.privacy_policy import PrivacyPolicy
+            self._privacy_policy = PrivacyPolicy(self._config)
+        return self._privacy_policy
+    def _get_resource_policy(self):
+        if self._resource_policy is None:
+            from core.presence.resource_policy import ResourcePolicy
+            self._resource_policy = ResourcePolicy(self._config)
+        return self._resource_policy
+    def _get_window_monitor(self):
+        if self._window_monitor is None:
+            from core.presence.window_monitor import WindowMonitor
+            self._window_monitor = WindowMonitor(privacy_policy=self._get_privacy_policy())
+        return self._window_monitor
+    def _get_screen_monitor(self):
+        if self._screen_monitor is None:
+            from core.presence.screen_monitor import ScreenMonitor
+            self._screen_monitor = ScreenMonitor(privacy_policy=self._get_privacy_policy())
+        return self._screen_monitor
+    def _get_activity_tracker(self):
+        if self._activity_tracker is None:
+            from core.presence.activity_tracker import ActivityTracker
+            self._activity_tracker = ActivityTracker(idle_threshold_s=self._idle_threshold_s)
+        return self._activity_tracker
+    def _get_event_monitor(self):
+        if self._event_monitor is None:
+            from core.presence.event_monitor import EventMonitor
+            self._event_monitor = EventMonitor()
+        return self._event_monitor
+    def _get_context_aggregator(self):
+        if self._context_aggregator is None:
+            from core.presence.context_aggregator import ContextAggregator
+            self._context_aggregator = ContextAggregator()
+        return self._context_aggregator
+    def _get_metrics(self):
+        if self._metrics is None:
+            from core.presence.metrics import PresenceMetrics
+            self._metrics = PresenceMetrics()
+        return self._metrics
+
+    # Public API
+    @property
+    def mode(self) -> PresenceMode:
+        with self._lock: return self._mode
+
+    def set_mode(self, mode: PresenceMode) -> PresenceEvent:
+        """Switch presence mode. Thread-safe, immediate effect."""
+        with self._lock:
+            previous_mode = self._mode
+            self._mode = mode
+        event = PresenceEvent(event_type=PresenceEventType.MODE_CHANGED,
+                              timestamp=time.time(), mode=mode,
+                              privacy_level=PrivacyLevel.SAFE,
+                              metadata={"previous_mode": str(previous_mode)})
+        try:
+            self._get_event_monitor().publish(event)
+            self._get_metrics().record_mode_switch()
+        except Exception: pass
+        if mode == PresenceMode.OFF:
+            self._stop_event.set()
+            log.info("[PRESENCE] Mode: %s -> OFF. Observation disabled.", previous_mode)
+        else:
+            self._stop_event.clear()
+            if not self._running: self.start()
+            log.info("[PRESENCE] Mode: %s -> %s.", previous_mode, mode)
+        with self._lock:
+            self._state.mode = mode
+            self._state.observation_enabled = mode.is_observing()
+            self._state.updated_at = time.time()
+        return event
+
+    def start(self) -> None:
+        """Start observation thread. Safe to call multiple times."""
+        with self._lock:
+            if self._running or self._mode == PresenceMode.OFF: return
+            self._running = True
+            self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="nemo-presence", daemon=True)
+        self._thread.start()
+        log.info("[PRESENCE] Observation thread started (mode=%s).", self._mode)
+
+    def stop(self) -> None:
+        """Stop observation thread. Blocks until thread exits (max 5s)."""
+        self._stop_event.set()
+        with self._lock: self._running = False
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+        log.info("[PRESENCE] Observation thread stopped.")
+
+    def get_state(self) -> PresenceState:
+        with self._lock: return self._state
+
+    def get_context(self) -> PresenceContext:
+        with self._lock: return self._context
+
+    def subscribe(self, callback: Callable[[PresenceEvent], None]) -> None:
+        self._get_event_monitor().subscribe(callback)
+
+    def unsubscribe(self, callback: Callable[[PresenceEvent], None]) -> None:
+        self._get_event_monitor().unsubscribe(callback)
+
+    def get_metrics(self) -> Dict:
+        try: return self._get_metrics().to_dict()
+        except Exception: return {}
+
+    def status(self) -> Dict:
+        s = self.get_state()
+        return {"mode": str(s.mode),
+                "observation": "enabled" if s.observation_enabled else "disabled",
+                "application": s.active_application or "(none)",
+                "window": s.active_window_title or "(none)",
+                "user_activity": str(s.user_activity),
+                "idle_s": round(s.idle_duration_s, 0),
+                "privacy": str(s.privacy_level),
+                "resource_state": str(s.resource_state),
+                "autonomous_actions": self._autonomous_actions_enabled}
+
+    def _loop(self) -> None:
+        """Background observation loop (daemon thread nemo-presence)."""
+        log.debug("[PRESENCE] Loop started.")
+        privacy = self._get_privacy_policy()
+        resource = self._get_resource_policy()
+        window = self._get_window_monitor()
+        activity = self._get_activity_tracker()
+        events = self._get_event_monitor()
+        agg = self._get_context_aggregator()
+        metrics = self._get_metrics()
+        sleep_s = 0.5
+        while not self._stop_event.is_set():
+            try:
+                mode = self.mode
+                if mode == PresenceMode.OFF: break
+                try:
+                    import psutil
+                    cpu = psutil.cpu_percent(interval=None)
+                except Exception:
+                    cpu = 0.0
+                throttle = resource.get_throttle(mode, cpu)
+                load_state = resource.classify_load(cpu)
+                now = time.monotonic()
+                # Window polling
+                if (now - self._last_poll_ts) >= throttle.window_poll_s:
+                    self._last_poll_ts = now
+                    metrics.record_window_poll()
+                    try:
+                        app, title = window.get_active_window()
+                        priv_level = privacy.classify(app, title)
+                        if priv_level == PrivacyLevel.BLOCKED:
+                            metrics.record_privacy_block()
+                            title = privacy.filter_window_title(title, priv_level)
+                        evt = window.poll(mode=mode, privacy_level=priv_level)
+                        if evt is not None:
+                            activity.record_event(evt)
+                            events.publish(evt)
+                            metrics.record_event_published()
+                        with self._lock:
+                            self._state.active_application = app
+                            self._state.active_window_title = privacy.filter_window_title(title, priv_level)
+                            self._state.privacy_level = priv_level
+                            self._state.resource_state = load_state
+                            self._state.user_activity = activity.get_state()
+                            self._state.idle_duration_s = activity.idle_duration_s()
+                            self._state.last_activity_ts = activity.last_activity_timestamp()
+                            self._state.updated_at = time.time()
+                    except Exception as e:
+                        metrics.record_error(); log.debug("[PRESENCE] Poll error: %s", e)
+                # Context aggregation
+                if (now - self._last_agg_ts) >= throttle.context_agg_s:
+                    self._last_agg_ts = now
+                    metrics.record_context_aggregation()
+                    try:
+                        recent = events.recent_events(5)
+                        with self._lock: state_snap = self._state
+                        ctx = agg.aggregate(state_snap, recent)
+                        with self._lock:
+                            self._context = ctx
+                            self._state.context_summary = (
+                                f"{ctx.application} - {ctx.user_state}"
+                                if ctx.application else "No context")
+                            self._state.last_event_ts = time.time()
+                    except Exception as e:
+                        metrics.record_error(); log.debug("[PRESENCE] Agg error: %s", e)
+            except Exception as e:
+                if self._metrics: self._metrics.record_error()
+                log.debug("[PRESENCE] Loop error: %s", e)
+            self._stop_event.wait(timeout=sleep_s)
+        with self._lock: self._running = False
+        log.debug("[PRESENCE] Loop exited.")

@@ -124,10 +124,47 @@
     "workflow_min_occurrences": 3,
     "workflow_stable_threshold": 7,
     "confidence_decay_rate": 0.05,
-    "prediction_threshold": 0.40,
+    "prediction_threshold": 0.4,
     "recommendation_limit": 3,
     "storage_path": "data/user_intelligence",
     "max_history_entries": 1000,
     "max_workflow_history": 200
+  },
+  "presence": {
+    "default_mode": "OFF",
+    "observation_enabled": true,
+    "screen_observation_enabled": false,
+    "screen_cloud_upload_enabled": false,
+    "excluded_app_patterns": [
+      "keepass",
+      "1password",
+      "bitwarden",
+      "lastpass",
+      "dashlane",
+      "keychain",
+      "credential",
+      "vault",
+      "secret",
+      "password manager"
+    ],
+    "excluded_window_patterns": [
+      "sign in",
+      "log in",
+      "password",
+      "banking",
+      "private",
+      "incognito",
+      "api key",
+      "secret key",
+      "access token",
+      "passphrase"
+    ],
+    "idle_threshold_s": 60,
+    "observation_throttle_normal_s": 2.0,
+    "observation_throttle_high_load_s": 5.0,
+    "observation_throttle_very_high_load_s": 10.0,
+    "resource_cpu_high_threshold": 70,
+    "resource_cpu_very_high_threshold": 85,
+    "autonomous_actions_enabled": false
   }
 }

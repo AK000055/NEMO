@@ -125,6 +125,9 @@ INTENT_REGISTRY: Dict[str, str] = {
     "coding":               "Code question, debug, or programming task",
     "knowledge.question":   "General factual or educational Q&A",
     "general.chat":         "Casual conversation or greeting",
+    # Phase 21A: Presence mode switching
+    "presence.mode_switch": "Switch NEMO Presence mode (OFF / SIMPLE / LIVE / HYPER)",
+    "presence.status":      "Query current NEMO Presence mode and observation state",
     # Sentinel values
     "unknown":              "No matching intent found",
     "ambiguous":            "Confidence below classification threshold",
@@ -221,6 +224,19 @@ def _build_rule_table() -> List[Tuple[str, float, str, str, re.Pattern]]:
     The first matching rule wins — no scoring accumulation.
     """
     return [
+        # ── Phase 21A: Presence mode switching (highest priority — before system.control) ──
+        # These rules fire before any other rules to prevent "turn off" from
+        # accidentally matching system.control shutdown rules.
+        _r(r"\bnemo[,\s]+turn\s+off\b|\bturn\s+(yourself\s+)?off\s*,?\s*nemo\b",
+           "presence.mode_switch", 0.99, "Presence OFF command (NEMO-addressed)."),
+        _r(r"\b(switch\s+to|go\s+(?:into\s+)?|enable\s+)?simple\s+mode\b|\bgo\s+simple\b",
+           "presence.mode_switch", 0.98, "Presence SIMPLE mode command."),
+        _r(r"\b(switch\s+to|go\s+(?:into\s+)?|enable\s+)?live\s+mode\b|\bgo\s+live\b",
+           "presence.mode_switch", 0.98, "Presence LIVE mode command."),
+        _r(r"\b(switch\s+to|go\s+(?:into\s+)?|enable\s+)?hyper\s+mode\b|\bgo\s+hyper\b",
+           "presence.mode_switch", 0.98, "Presence HYPER mode command."),
+        _r(r"\b(presence\s+status|nemo\s+status|what\s+(mode|presence)|current\s+mode)\b",
+           "presence.status", 0.97, "Presence status query."),
         # ── System control (shutdown / restart / sleep) ─────────────────────
         _r(r"\b(shutdown|shut down|power off|turn off (the )?pc)\b",
            "system.control", 0.97, "Power-off command detected."),

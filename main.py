@@ -454,6 +454,36 @@ class ORBITRuntime:
             except Exception:
                 pass
 
+        # ── Phase 21A: Presence Engine ────────────────────────────────────────
+        # Foundational Presence subsystem: local desktop observation.
+        # Failure to init Presence is NEVER fatal — NEMO continues without it.
+        # Default mode: OFF (observation requires explicit user activation).
+        self.presence: Optional["Any"] = None
+        try:
+            from core.presence import PRESENCE_ENGINE as _PE, PresenceMode as _PM
+            _presence_cfg = _raw_cfg.get("presence", {})
+            _PE._apply_config(_presence_cfg)
+            self.presence = _PE
+            # Default mode is OFF — user must explicitly switch to SIMPLE/LIVE/HYPER
+            _default_mode_str = _presence_cfg.get("default_mode", "OFF")
+            try:
+                _default_mode = _PM(_default_mode_str)
+            except ValueError:
+                _default_mode = _PM.OFF
+            if _default_mode != _PM.OFF:
+                self.presence.set_mode(_default_mode)
+            if debug:
+                import logging as _plog
+                _plog.getLogger("orbit.presence").info(
+                    "[PRESENCE] Phase 21A initialized. Default mode: %s", _default_mode
+                )
+        except Exception as _pe:
+            import logging as _plog
+            _plog.getLogger("orbit.presence").warning(
+                "[PRESENCE] Phase 21A init failed (non-fatal): %s", _pe
+            )
+            self.presence = None
+
     # ── Public API ────────────────────────────────────────────────────────────
 
     def run(self, command: str) -> Result:
@@ -4399,6 +4429,58 @@ def _run_interactive(debug: bool = False) -> None:
                     print(red(f"  [NEMO VERSION] Error: {exc}\n"))
             else:
                 print(yellow("  [NEMO VERSION] Production subsystem not available.\n"))
+            continue
+
+        # ── Phase 21A: Presence mode-switch and status commands ────────────
+        if lower in ("presence status", "nemo status", "presence mode", "what mode"):
+            if runtime.presence is not None:
+                try:
+                    s = runtime.presence.status()
+                    print()
+                    print(cyan("  ┌─ NEMO Presence ─────────────────────────────────"))
+                    print(cyan(f"  │  Mode       : ") + bold(s.get("mode", "?")))
+                    print(cyan(f"  │  Observation: {s.get('observation', '?')}"))
+                    print(cyan(f"  │  Application: {s.get('application', '(none)')}"))
+                    print(cyan(f"  │  Activity   : {s.get('user_activity', '?')}"))
+                    print(cyan(f"  │  Privacy    : {s.get('privacy', '?')}"))
+                    print(cyan(f"  │  Idle       : {s.get('idle_s', 0):.0f}s"))
+                    print(cyan("  └─────────────────────────────────────────────────"))
+                    print()
+                except Exception as exc:
+                    print(red(f"  [PRESENCE] Error: {exc}\n"))
+            else:
+                print(yellow("  [PRESENCE] Presence subsystem not available.\n"))
+            continue
+
+        # Presence mode switching (detected by intent router or direct command)
+        _presence_intent = None
+        try:
+            _tmp_intent = runtime.router.classify(raw)
+            if _tmp_intent.intent == "presence.mode_switch":
+                _presence_intent = _tmp_intent
+        except Exception:
+            pass
+
+        if _presence_intent is not None and runtime.presence is not None:
+            try:
+                from core.presence.models import detect_mode_from_command, PresenceMode as _PM
+                target_mode = detect_mode_from_command(raw)
+                if target_mode is None:
+                    target_mode = _PM.SIMPLE  # default fallback
+                evt = runtime.presence.set_mode(target_mode)
+                print()
+                print(green(f"  [PRESENCE] Mode switched to: {target_mode}"))
+                if target_mode == _PM.OFF:
+                    print(dim("  [PRESENCE] Observation disabled."))
+                elif target_mode == _PM.SIMPLE:
+                    print(dim("  [PRESENCE] Lightweight local observation active."))
+                elif target_mode == _PM.LIVE:
+                    print(dim("  [PRESENCE] Live observation infrastructure ready."))
+                elif target_mode == _PM.HYPER:
+                    print(dim("  [PRESENCE] Hyper observation infrastructure ready."))
+                print()
+            except Exception as exc:
+                print(red(f"  [PRESENCE] Mode switch failed: {exc}\n"))
             continue
 
         if lower in ("nemo_status", "nemo_health"):
