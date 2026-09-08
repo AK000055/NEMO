@@ -10,13 +10,14 @@ class PresenceEngine:
     """Central Presence orchestrator. Single background observation thread.
     All sub-monitors are lazy-loaded on first use.
 
-    Safety invariants (Phase 21A):
+    Safety invariants (Phase 21A/21B):
       1. Never calls open_application() or any execution function.
       2. Never sends data to any cloud provider directly.
       3. Never bypasses ModelRouter.
       4. Never bypasses UniversalDesktopAgent.
       5. OFF mode immediately stops all observation.
       6. autonomous_actions_enabled is always False.
+      7. No subprocess usage in Presence subsystem.
     """
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         self._config = config or {}
@@ -27,6 +28,9 @@ class PresenceEngine:
         self._window_monitor = None; self._screen_monitor = None
         self._activity_tracker = None; self._event_monitor = None
         self._context_aggregator = None; self._metrics = None
+        # Phase 21B components (lazy-loaded)
+        self._activity_understanding = None
+        self._task_context_manager = None
         # State
         self._state = PresenceState(mode=PresenceMode.OFF)
         self._context = PresenceContext(mode=PresenceMode.OFF)
@@ -41,7 +45,7 @@ class PresenceEngine:
     def _apply_config(self, config: Dict[str, Any]) -> None:
         self._config = config or {}
         self._idle_threshold_s: float = float(self._config.get("idle_threshold_s", 60.0))
-        self._autonomous_actions_enabled: bool = False  # always False in Phase 21A
+        self._autonomous_actions_enabled: bool = False  # always False in Phase 21A/21B
 
     # Lazy accessors
     def _get_privacy_policy(self):
@@ -84,6 +88,18 @@ class PresenceEngine:
             from core.presence.metrics import PresenceMetrics
             self._metrics = PresenceMetrics()
         return self._metrics
+
+    def _get_activity_understanding(self):
+        if self._activity_understanding is None:
+            from core.presence.activity_understanding import ActivityUnderstanding
+            self._activity_understanding = ActivityUnderstanding(self._config)
+        return self._activity_understanding
+
+    def _get_task_context_manager(self):
+        if self._task_context_manager is None:
+            from core.presence.task_context import TaskContextManager
+            self._task_context_manager = TaskContextManager(self._config)
+        return self._task_context_manager
 
     # Public API
     @property
@@ -150,29 +166,64 @@ class PresenceEngine:
         try: return self._get_metrics().to_dict()
         except Exception: return {}
 
+    def get_activity(self):
+        """Return the current ActivityHypothesis, or None if inference unavailable."""
+        try:
+            au = self._get_activity_understanding()
+            return au.current_hypothesis()
+        except Exception:
+            return None
+
+    def get_task_context(self):
+        """Return the current TaskContext, or None if unavailable."""
+        try:
+            tcm = self._get_task_context_manager()
+            return tcm.current()
+        except Exception:
+            return None
+
     def status(self) -> Dict:
         s = self.get_state()
-        return {"mode": str(s.mode),
-                "observation": "enabled" if s.observation_enabled else "disabled",
-                "application": s.active_application or "(none)",
-                "window": s.active_window_title or "(none)",
-                "user_activity": str(s.user_activity),
-                "idle_s": round(s.idle_duration_s, 0),
-                "privacy": str(s.privacy_level),
-                "resource_state": str(s.resource_state),
-                "autonomous_actions": self._autonomous_actions_enabled}
+        d = {
+            "mode":               str(s.mode),
+            "observation":        "enabled" if s.observation_enabled else "disabled",
+            "application":        s.active_application or "(none)",
+            "window":             s.active_window_title or "(none)",
+            "user_activity":      str(s.user_activity),
+            "idle_s":             round(s.idle_duration_s, 0),
+            "privacy":            str(s.privacy_level),
+            "resource_state":     str(s.resource_state),
+            "autonomous_actions": self._autonomous_actions_enabled,
+        }
+        # Phase 21B: add activity understanding fields
+        try:
+            ctx = self.get_context()
+            d["activity_type"]       = ctx.activity_type
+            d["activity_confidence"] = round(ctx.activity_confidence, 2)
+            d["activity_duration_s"] = round(ctx.activity_duration_s, 0)
+            d["activity_stability"]  = round(ctx.activity_stability, 2)
+        except Exception:
+            d["activity_type"]       = "UNKNOWN"
+            d["activity_confidence"] = 0.0
+            d["activity_duration_s"] = 0.0
+            d["activity_stability"]  = 0.0
+        return d
 
     def _loop(self) -> None:
         """Background observation loop (daemon thread nemo-presence)."""
         log.debug("[PRESENCE] Loop started.")
-        privacy = self._get_privacy_policy()
+        privacy  = self._get_privacy_policy()
         resource = self._get_resource_policy()
-        window = self._get_window_monitor()
+        window   = self._get_window_monitor()
         activity = self._get_activity_tracker()
-        events = self._get_event_monitor()
-        agg = self._get_context_aggregator()
-        metrics = self._get_metrics()
+        events   = self._get_event_monitor()
+        agg      = self._get_context_aggregator()
+        metrics  = self._get_metrics()
+        # Phase 21B components
+        au  = self._get_activity_understanding()
+        tcm = self._get_task_context_manager()
         sleep_s = 0.5
+        _prev_activity_type = "UNKNOWN"
         while not self._stop_event.is_set():
             try:
                 mode = self.mode
@@ -182,10 +233,10 @@ class PresenceEngine:
                     cpu = psutil.cpu_percent(interval=None)
                 except Exception:
                     cpu = 0.0
-                throttle = resource.get_throttle(mode, cpu)
+                throttle   = resource.get_throttle(mode, cpu)
                 load_state = resource.classify_load(cpu)
                 now = time.monotonic()
-                # Window polling
+                # ── Window polling ────────────────────────────────────────────
                 if (now - self._last_poll_ts) >= throttle.window_poll_s:
                     self._last_poll_ts = now
                     metrics.record_window_poll()
@@ -201,35 +252,75 @@ class PresenceEngine:
                             events.publish(evt)
                             metrics.record_event_published()
                         with self._lock:
-                            self._state.active_application = app
+                            self._state.active_application  = app
                             self._state.active_window_title = privacy.filter_window_title(title, priv_level)
-                            self._state.privacy_level = priv_level
-                            self._state.resource_state = load_state
-                            self._state.user_activity = activity.get_state()
-                            self._state.idle_duration_s = activity.idle_duration_s()
-                            self._state.last_activity_ts = activity.last_activity_timestamp()
-                            self._state.updated_at = time.time()
+                            self._state.privacy_level       = priv_level
+                            self._state.resource_state      = load_state
+                            self._state.user_activity       = activity.get_state()
+                            self._state.idle_duration_s     = activity.idle_duration_s()
+                            self._state.last_activity_ts    = activity.last_activity_timestamp()
+                            self._state.updated_at          = time.time()
                     except Exception as e:
-                        metrics.record_error(); log.debug("[PRESENCE] Poll error: %s", e)
-                # Context aggregation
+                        metrics.record_error()
+                        log.debug("[PRESENCE] Poll error: %s", e)
+                # ── Context aggregation + Activity inference ───────────────────
                 if (now - self._last_agg_ts) >= throttle.context_agg_s:
                     self._last_agg_ts = now
                     metrics.record_context_aggregation()
                     try:
-                        recent = events.recent_events(5)
+                        recent     = events.recent_events(5)
                         with self._lock: state_snap = self._state
-                        ctx = agg.aggregate(state_snap, recent)
+                        # Phase 21B: run activity inference
+                        hypothesis = au.infer(state_snap, recent, mode)
+                        metrics.record_activity_inference(au.last_inference_latency_ms)
+                        metrics.record_confidence_update()
+                        # Emit ACTIVITY_CHANGED event if type changed
+                        new_act = str(hypothesis.activity_type)
+                        if new_act != _prev_activity_type and _prev_activity_type != "UNKNOWN":
+                            act_evt = PresenceEvent(
+                                event_type    = PresenceEventType.ACTIVITY_CHANGED,
+                                timestamp     = time.time(),
+                                application   = state_snap.active_application,
+                                window_title  = state_snap.active_window_title,
+                                mode          = mode,
+                                privacy_level = state_snap.privacy_level,
+                                metadata      = {
+                                    "previous_activity": _prev_activity_type,
+                                    "new_activity":      new_act,
+                                    "confidence":        round(hypothesis.confidence, 3),
+                                },
+                            )
+                            events.publish(act_evt)
+                            metrics.record_event_published()
+                            metrics.record_activity_change()
+                            log.info("[PRESENCE] Activity: %s -> %s (conf=%.2f)",
+                                     _prev_activity_type, new_act, hypothesis.confidence)
+                        _prev_activity_type = new_act
+                        # Build task context
+                        task_ctx = tcm.build(state_snap, hypothesis,
+                                             au.recent_transitions(5))
+                        metrics.record_context_update()
+                        # Aggregate context (with hypothesis)
+                        ctx = agg.aggregate(state_snap, recent, hypothesis)
                         with self._lock:
                             self._context = ctx
                             self._state.context_summary = (
-                                f"{ctx.application} - {ctx.user_state}"
+                                f"{ctx.application} [{ctx.activity_type}] "
+                                f"conf={ctx.activity_confidence:.2f}"
                                 if ctx.application else "No context")
                             self._state.last_event_ts = time.time()
                     except Exception as e:
-                        metrics.record_error(); log.debug("[PRESENCE] Agg error: %s", e)
+                        metrics.record_error()
+                        log.debug("[PRESENCE] Agg/inference error: %s", e)
             except Exception as e:
                 if self._metrics: self._metrics.record_error()
                 log.debug("[PRESENCE] Loop error: %s", e)
             self._stop_event.wait(timeout=sleep_s)
         with self._lock: self._running = False
+        # Reset activity state on loop exit
+        try:
+            au.reset()
+            tcm.reset_session()
+        except Exception:
+            pass
         log.debug("[PRESENCE] Loop exited.")

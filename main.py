@@ -4431,17 +4431,30 @@ def _run_interactive(debug: bool = False) -> None:
                 print(yellow("  [NEMO VERSION] Production subsystem not available.\n"))
             continue
 
-        # ── Phase 21A: Presence mode-switch and status commands ────────────
+        # ── Phase 21A/21B: Presence mode-switch and status commands ───────────
         if lower in ("presence status", "nemo status", "presence mode", "what mode"):
             if runtime.presence is not None:
                 try:
                     s = runtime.presence.status()
+                    act_type  = s.get("activity_type", "UNKNOWN")
+                    act_conf  = s.get("activity_confidence", 0.0)
+                    act_dur   = s.get("activity_duration_s", 0.0)
+                    act_stab  = s.get("activity_stability", 0.0)
+                    mode_str  = s.get("mode", "?")
+                    # Format duration
+                    if act_dur >= 60:
+                        dur_str = f"{int(act_dur//60)}m {int(act_dur%60)}s"
+                    else:
+                        dur_str = f"{int(act_dur)}s"
                     print()
                     print(cyan("  ┌─ NEMO Presence ─────────────────────────────────"))
-                    print(cyan(f"  │  Mode       : ") + bold(s.get("mode", "?")))
+                    print(cyan(f"  │  Mode       : ") + bold(mode_str))
                     print(cyan(f"  │  Observation: {s.get('observation', '?')}"))
                     print(cyan(f"  │  Application: {s.get('application', '(none)')}"))
-                    print(cyan(f"  │  Activity   : {s.get('user_activity', '?')}"))
+                    print(cyan(f"  │  Activity   : ") + bold(act_type))
+                    print(cyan(f"  │  Confidence : {act_conf:.0%}"))
+                    print(cyan(f"  │  Duration   : {dur_str}"))
+                    print(cyan(f"  │  User state : {s.get('user_activity', '?')}"))
                     print(cyan(f"  │  Privacy    : {s.get('privacy', '?')}"))
                     print(cyan(f"  │  Idle       : {s.get('idle_s', 0):.0f}s"))
                     print(cyan("  └─────────────────────────────────────────────────"))

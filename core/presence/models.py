@@ -112,6 +112,7 @@ class PresenceEventType:
     SCREEN_CONTEXT_CHANGED = "SCREEN_CONTEXT_CHANGED"
     PRIVACY_STATE_CHANGED  = "PRIVACY_STATE_CHANGED"
     MODE_CHANGED           = "MODE_CHANGED"
+    ACTIVITY_CHANGED       = "ACTIVITY_CHANGED"   # Phase 21B: activity type transition
 
     ALL: frozenset = frozenset({
         "APPLICATION_ACTIVATED",
@@ -122,6 +123,7 @@ class PresenceEventType:
         "SCREEN_CONTEXT_CHANGED",
         "PRIVACY_STATE_CHANGED",
         "MODE_CHANGED",
+        "ACTIVITY_CHANGED",
     })
 
 
@@ -279,31 +281,49 @@ class PresenceContext:
 
     This is CONTEXT DATA — not a suggestion, not a command, not an action.
     It represents what the user appears to be doing right now.
+
+    Phase 21A fields: application, window_title, user_state, recent_transition,
+                      mode, privacy_level, idle_duration_s, timestamp
+    Phase 21B fields: activity_type, activity_confidence, activity_evidence,
+                      activity_duration_s, activity_stability
+                      (all optional with safe defaults for backward compat)
     """
-    application:       str               = ""
-    window_title:      str               = ""
-    user_state:        UserActivityState = UserActivityState.UNKNOWN
-    recent_transition: str               = ""
-    mode:              PresenceMode      = PresenceMode.OFF
-    privacy_level:     PrivacyLevel      = PrivacyLevel.SAFE
-    idle_duration_s:   float             = 0.0
-    timestamp:         float             = field(default_factory=time.time)
+    application:          str               = ""
+    window_title:         str               = ""
+    user_state:           UserActivityState = UserActivityState.UNKNOWN
+    recent_transition:    str               = ""
+    mode:                 PresenceMode      = PresenceMode.OFF
+    privacy_level:        PrivacyLevel      = PrivacyLevel.SAFE
+    idle_duration_s:      float             = 0.0
+    timestamp:            float             = field(default_factory=time.time)
+    # Phase 21B — Activity Understanding fields
+    activity_type:        str               = "UNKNOWN"   # ActivityType str value
+    activity_confidence:  float             = 0.0
+    activity_evidence:    List[str]         = field(default_factory=list)
+    activity_duration_s:  float             = 0.0
+    activity_stability:   float             = 0.0
 
     def to_dict(self) -> Dict:
         return {
-            "application":       self.application,
-            "window_title":      self.window_title,
-            "user_state":        str(self.user_state),
-            "recent_transition": self.recent_transition,
-            "mode":              str(self.mode),
-            "privacy_level":     str(self.privacy_level),
-            "idle_duration_s":   round(self.idle_duration_s, 1),
-            "timestamp":         self.timestamp,
+            "application":         self.application,
+            "window_title":        self.window_title,
+            "user_state":          str(self.user_state),
+            "recent_transition":   self.recent_transition,
+            "mode":                str(self.mode),
+            "privacy_level":       str(self.privacy_level),
+            "idle_duration_s":     round(self.idle_duration_s, 1),
+            "timestamp":           self.timestamp,
+            "activity_type":       self.activity_type,
+            "activity_confidence": round(self.activity_confidence, 3),
+            "activity_evidence":   self.activity_evidence,
+            "activity_duration_s": round(self.activity_duration_s, 1),
+            "activity_stability":  round(self.activity_stability, 3),
         }
 
     def __repr__(self) -> str:
         return (
             f"PresenceContext(app={self.application!r}, "
-            f"state={self.user_state}, "
+            f"activity={self.activity_type}, "
+            f"conf={self.activity_confidence:.2f}, "
             f"mode={self.mode})"
         )

@@ -60,7 +60,7 @@ class TestPresenceModels:
     def test_detect_mode_none(self):
         assert detect_mode_from_command("open chrome") is None
     def test_event_type_all_count(self):
-        assert len(PresenceEventType.ALL) == 8
+        assert len(PresenceEventType.ALL) == 9  # Phase 21B added ACTIVITY_CHANGED
     def test_resource_load_state_values(self):
         assert ResourceLoadState.NORMAL.value == "NORMAL"
 

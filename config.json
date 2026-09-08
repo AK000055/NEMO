@@ -165,6 +165,19 @@
     "observation_throttle_very_high_load_s": 10.0,
     "resource_cpu_high_threshold": 70,
     "resource_cpu_very_high_threshold": 85,
-    "autonomous_actions_enabled": false
+    "autonomous_actions_enabled": false,
+    "activity_understanding": {
+      "enabled": true,
+      "debounce_s": 8.0,
+      "ema_alpha": 0.35,
+      "hysteresis_delta": 0.15,
+      "stability_rate": 0.02,
+      "max_confidence": 0.95,
+      "idle_threshold_s": 60
+    },
+    "task_context": {
+      "history_maxlen": 50,
+      "app_history_size": 5
+    }
   }
 }
