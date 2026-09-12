@@ -98,24 +98,44 @@ class ActivitySignalType:
 @dataclass(frozen=True)
 class ActivityHypothesis:
     """
-    The result of multi-signal activity inference.
+    The result of multi-signal, probabilistic activity inference.
 
     Frozen (immutable) by design — inference produces new instances rather
     than mutating state.
 
+    Semantic contract
+    -----------------
+    An ActivityHypothesis represents the *most probable* activity inferred
+    from available signals at a point in time.  It is NOT a factual claim
+    about user intent.
+
+    - ``activity_type`` is the inferred category, not a proven fact.
+    - ``confidence`` is a probabilistic estimate, not a certainty measure.
+      It is capped at MAX_CONFIDENCE (0.95); the system never claims certainty.
+    - ``evidence`` lists the *supporting signals* that raised this hypothesis.
+      Signals (e.g. a ``.py`` extension visible in the title) increase the
+      *probability* of a CODING inference but do not constitute proof that the
+      user is actively writing code.
+    - ``stability`` grows the longer the inferred type stays the same;
+      it does not imply the inference has become more factually true.
+
+    Consumers of this object should treat it as advisory data only.  No
+    autonomous action may be triggered solely by reading a hypothesis.
+
     Fields
     ------
-    activity_type     : The inferred activity category.
-    confidence        : 0.0 (unknown) … 1.0 (certain).  Never pretend certainty.
-    evidence          : Human-readable list of evidence items that support this
-                        hypothesis.  Privacy-safe only.
+    activity_type     : The inferred (most-probable) activity category.
+    confidence        : Probabilistic estimate in [0.0, MAX_CONFIDENCE].
+                        0.0 = insufficient evidence / OFF mode.
+    evidence          : Human-readable list of supporting signal descriptions.
+                        Privacy-safe only.  Does not imply certainty.
     started_at        : Monotonic timestamp when this activity type was first
                         inferred in the current session.
     last_updated_at   : Monotonic timestamp of most recent evidence update.
     duration_s        : Seconds since started_at.
     application       : Active application when hypothesis was produced.
     window_title      : Privacy-filtered window title (BLOCKED → empty str).
-    stability         : 0.0 (just changed) … 1.0 (long-held).
+    stability         : 0.0 (just changed) … 1.0 (long-held hypothesis).
     source_signals    : Which signal types contributed (ActivitySignalType.*).
     hypothesis_id     : Unique identifier for this hypothesis instance.
     """

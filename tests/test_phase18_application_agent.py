@@ -336,6 +336,11 @@ class TestDProviderSelection:
         assert p is not None
         assert p.application_id == "vscode"
 
+    def teardown_method(self, method):
+        """Remove any test-only app entries to avoid contaminating the shared registry."""
+        from core.application_agent.registry import CAPABILITY_REGISTRY
+        CAPABILITY_REGISTRY.unregister("fake_app_zz")
+
     def test_unknown_app_auto_registers(self):
         from core.application_agent.registry import CAPABILITY_REGISTRY
         # Register a fake app manually

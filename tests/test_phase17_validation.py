@@ -1187,7 +1187,7 @@ class TestReleaseVerificationGate:
         assert readme.exists(), "README.md not found"
         content = readme.read_text(encoding="utf-8", errors="ignore")
         assert "NEMO" in content, "README.md does not contain NEMO branding"
-        assert "1.7.0" in content, "README.md does not mention version 1.7.0"
+        assert "2.0.0" in content, "README.md does not mention version 2.0.0"
 
     def test_release_config_effective_is_production_ready(self):
         """After apply_release_defaults, is_production_ready must pass."""

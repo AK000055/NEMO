@@ -9,6 +9,13 @@ No LLM calls. No cloud calls. No execution.
 
 Each signal returns a list of (ActivityType, weight, evidence_str) tuples.
 The ActivityUnderstanding engine aggregates these into a final hypothesis.
+
+Semantic note on evidence strings
+----------------------------------
+Evidence strings (e.g. "Python file likely open") describe *supporting signals*,
+not ground truth.  A ``.py`` extension visible in the window title increases the
+probability of a CODING inference but does not prove that the user is actively
+writing code.  Consumers should treat evidence as signal descriptions, not facts.
 """
 from __future__ import annotations
 
@@ -102,44 +109,47 @@ _APP_SIGNAL_TABLE: List[Tuple[str, List[Tuple[ActivityType, float]]]] = [
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Each entry: (pattern, ActivityType, weight_boost, evidence_str)
+# Evidence strings describe *supporting signals*, not ground truth.
+# E.g. ".py extension visible" raises probability of CODING; it does not
+# prove the user is writing Python code.
 _TITLE_PATTERNS: List[Tuple[str, ActivityType, float, str]] = [
-    # Coding
-    (r"\.py\b",               ActivityType.CODING,      0.15, "Python file active"),
-    (r"\.js\b|\.ts\b",      ActivityType.CODING,      0.15, "JS/TS file active"),
-    (r"\.java\b",             ActivityType.CODING,      0.15, "Java file active"),
-    (r"\.cpp\b|\.c\b|\.h\b", ActivityType.CODING,   0.15, "C/C++ file active"),
-    (r"\.go\b",               ActivityType.CODING,      0.15, "Go file active"),
-    (r"\.rs\b",               ActivityType.CODING,      0.15, "Rust file active"),
-    (r"\.rb\b",               ActivityType.CODING,      0.12, "Ruby file active"),
-    (r"\.php\b",              ActivityType.CODING,      0.12, "PHP file active"),
-    (r"\.swift\b",            ActivityType.CODING,      0.15, "Swift file active"),
-    (r"\.kt\b|\.kts\b",     ActivityType.CODING,      0.15, "Kotlin file active"),
+    # Coding — file-extension signals (raise CODING probability)
+    (r"\.py\b",               ActivityType.CODING,      0.15, "Python file likely open"),
+    (r"\.js\b|\.ts\b",       ActivityType.CODING,      0.15, "JS/TS file likely open"),
+    (r"\.java\b",             ActivityType.CODING,      0.15, "Java file likely open"),
+    (r"\.cpp\b|\.c\b|\.h\b", ActivityType.CODING,      0.15, "C/C++ file likely open"),
+    (r"\.go\b",               ActivityType.CODING,      0.15, "Go file likely open"),
+    (r"\.rs\b",               ActivityType.CODING,      0.15, "Rust file likely open"),
+    (r"\.rb\b",               ActivityType.CODING,      0.12, "Ruby file likely open"),
+    (r"\.php\b",              ActivityType.CODING,      0.12, "PHP file likely open"),
+    (r"\.swift\b",            ActivityType.CODING,      0.15, "Swift file likely open"),
+    (r"\.kt\b|\.kts\b",      ActivityType.CODING,      0.15, "Kotlin file likely open"),
     # Debugging signals in title
-    (r"\bdebug\b|\bbreakpoint\b", ActivityType.DEBUGGING, 0.20, "Debug session active"),
-    (r"\btest.*fail|fail.*test|pytest|unittest", ActivityType.DEBUGGING, 0.18, "Test failures visible"),
-    (r"\berror\b|\btraceback\b|\bexception\b", ActivityType.DEBUGGING, 0.15, "Error/exception in view"),
-    (r"\brun.*test|test.*run|pytest|jest|mocha", ActivityType.DEVELOPMENT, 0.15, "Test runner active"),
+    (r"\bdebug\b|\bbreakpoint\b", ActivityType.DEBUGGING, 0.20, "Debug keyword inferred in title"),
+    (r"\btest.*fail|fail.*test|pytest|unittest", ActivityType.DEBUGGING, 0.18, "Test failure signal in title"),
+    (r"\berror\b|\btraceback\b|\bexception\b", ActivityType.DEBUGGING, 0.15, "Error/exception signal in title"),
+    (r"\brun.*test|test.*run|pytest|jest|mocha", ActivityType.DEVELOPMENT, 0.15, "Test runner likely active"),
     # Documents
-    (r"\.docx?\b|\.odt\b",  ActivityType.DOCUMENT_EDITING, 0.20, "Word document active"),
-    (r"\.xlsx?\b|\.ods\b",  ActivityType.SPREADSHEET_WORK, 0.20, "Spreadsheet active"),
-    (r"\.pptx?\b|\.odp\b",  ActivityType.PRESENTATION,     0.20, "Presentation active"),
-    (r"\.pdf\b",              ActivityType.RESEARCH,          0.15, "PDF document active"),
+    (r"\.docx?\b|\.odt\b",  ActivityType.DOCUMENT_EDITING, 0.20, "Word document likely open"),
+    (r"\.xlsx?\b|\.ods\b",  ActivityType.SPREADSHEET_WORK, 0.20, "Spreadsheet likely open"),
+    (r"\.pptx?\b|\.odp\b",  ActivityType.PRESENTATION,     0.20, "Presentation file likely open"),
+    (r"\.pdf\b",              ActivityType.RESEARCH,         0.15, "PDF likely open"),
     # Browser research signals
-    (r"\bstack overflow\b",   ActivityType.RESEARCH, 0.25, "Stack Overflow in view"),
-    (r"\bgithub\.com\b",     ActivityType.DEVELOPMENT, 0.20, "GitHub in browser"),
-    (r"\bgitlab\.com\b",     ActivityType.DEVELOPMENT, 0.18, "GitLab in browser"),
-    (r"\bdocs?\.\b|documentation|readme|wiki", ActivityType.RESEARCH, 0.18, "Documentation in view"),
-    (r"\byoutube(?:\.com)?\b",  ActivityType.MEDIA_CONSUMPTION, 0.25, "YouTube in browser"),
-    (r"\bnetflix(?:\.com)?\b",  ActivityType.MEDIA_CONSUMPTION, 0.30, "Netflix in browser"),
-    (r"\bgmail\.com\b|outlook\.com\b|mail\.", ActivityType.COMMUNICATION, 0.25, "Email in browser"),
+    (r"\bstack overflow\b",   ActivityType.RESEARCH,    0.25, "Stack Overflow likely in view"),
+    (r"\bgithub\.com\b",      ActivityType.DEVELOPMENT, 0.20, "GitHub likely in browser"),
+    (r"\bgitlab\.com\b",      ActivityType.DEVELOPMENT, 0.18, "GitLab likely in browser"),
+    (r"\bdocs?\.\\b|documentation|readme|wiki", ActivityType.RESEARCH, 0.18, "Documentation likely in view"),
+    (r"\byoutube(?:\.com)?\b",  ActivityType.MEDIA_CONSUMPTION, 0.25, "YouTube likely in browser"),
+    (r"\bnetflix(?:\.com)?\b",  ActivityType.MEDIA_CONSUMPTION, 0.30, "Netflix likely in browser"),
+    (r"\bgmail\.com\b|outlook\.com\b|mail\.", ActivityType.COMMUNICATION, 0.25, "Email likely in browser"),
     # Terminal context
-    (r"\bgit\b",              ActivityType.DEVELOPMENT, 0.15, "git command visible"),
-    (r"\bnpm\b|\byarn\b|\bpip\b|\bcargo\b", ActivityType.DEVELOPMENT, 0.18, "Package manager visible"),
-    (r"\bdocker\b|\bkubectl\b", ActivityType.DEVELOPMENT, 0.20, "Container tooling visible"),
-    (r"\bssh\b",              ActivityType.DEVELOPMENT, 0.15, "SSH session visible"),
+    (r"\bgit\b",              ActivityType.DEVELOPMENT, 0.15, "git command likely visible"),
+    (r"\bnpm\b|\byarn\b|\bpip\b|\bcargo\b", ActivityType.DEVELOPMENT, 0.18, "Package manager likely visible"),
+    (r"\bdocker\b|\bkubectl\b", ActivityType.DEVELOPMENT, 0.20, "Container tooling likely visible"),
+    (r"\bssh\b",              ActivityType.DEVELOPMENT, 0.15, "SSH session inferred"),
     # Presentation/meeting
-    (r"\bpresent\b|\bslide\b", ActivityType.PRESENTATION, 0.15, "Presentation context"),
-    (r"\bmeeting\b|\bcall\b",  ActivityType.COMMUNICATION, 0.20, "Meeting context"),
+    (r"\bpresent\b|\bslide\b", ActivityType.PRESENTATION, 0.15, "Presentation context inferred"),
+    (r"\bmeeting\b|\bcall\b",  ActivityType.COMMUNICATION, 0.20, "Meeting context inferred"),
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
