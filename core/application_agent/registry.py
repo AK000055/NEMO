@@ -562,15 +562,29 @@ class CapabilityRegistry:
             all_names = [info.application_id] + info.aliases
             for n in all_names:
                 n_norm = _normalise(n)
-                if n_norm == query or query in n_norm or n_norm in query:
+                if not n_norm:          # skip empty aliases
+                    continue
+                if n_norm == query:
                     return info
+                # Substring containment: require matching token is a meaningful
+                # fraction of the query to prevent "app9" matching
+                # "xyzfakeapp9999_notreallyinstalled".
+                min_len = max(4, len(query) * 0.4)
+                if query in n_norm:                          # query is substr of alias
+                    return info
+                if n_norm in query and len(n_norm) >= min_len:  # alias is substr of query
+                    return info
+
 
         # 4. Fuzzy
         best_info: Optional[ApplicationInfo] = None
         best_ratio: float = 0.0
         for info in self._apps.values():
             for n in [info.application_id] + info.aliases:
-                ratio = SequenceMatcher(None, query, _normalise(n)).ratio()
+                n_norm = _normalise(n)
+                if not n_norm:          # skip empty aliases
+                    continue
+                ratio = SequenceMatcher(None, query, n_norm).ratio()
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_info = info

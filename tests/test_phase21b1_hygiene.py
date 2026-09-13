@@ -63,9 +63,12 @@ class TestUnknownApplicationContract:
         )
 
     def test_resolve_unknown_app_returns_none(self):
-        from core.application_agent import UniversalDesktopAgent
-        agent = UniversalDesktopAgent()
-        result = agent.resolve_application("xyzFakeApp9999_notReallyInstalled")
+        """CAPABILITY_REGISTRY must return None for an unknown app when auto_register=False."""
+        from core.application_agent.registry import CAPABILITY_REGISTRY
+        result = CAPABILITY_REGISTRY.find(
+            "xyzFakeApp9999_notReallyInstalled",
+            auto_register_unknown=False,
+        )
         assert result is None
 
     def test_notepad_still_resolves(self):

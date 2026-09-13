@@ -1311,15 +1311,21 @@ class TestRPerformance:
     def test_startup_sync_is_fast(self, tmp_path):
         """Startup sync (cache-only) should complete in < 1s."""
         from core.application_discovery.synchronizer import AppDiscoverySynchronizer
+        from core.application_agent.registry import CapabilityRegistry
         cache = DiscoveryCache(cache_path=tmp_path / "startup.json")
         records = [_make_record(f"App{i}", app_id=f"app_{i}") for i in range(100)]
         cache.save(records)
 
         reg = DynamicAppRegistry(cache=cache)
-        sync = AppDiscoverySynchronizer(dynamic_registry=reg)
+        # Pass a fresh local CapabilityRegistry to avoid contaminating the
+        # global CAPABILITY_REGISTRY singleton with 100 fake app_N entries.
+        local_cap = CapabilityRegistry()
+        sync = AppDiscoverySynchronizer(dynamic_registry=reg,
+                                        capability_registry=local_cap)
 
         t0 = time.perf_counter()
         result = sync.startup_sync()
         elapsed = time.perf_counter() - t0
 
         assert elapsed < 1.0, f"Startup sync took {elapsed:.2f}s — too slow"
+
