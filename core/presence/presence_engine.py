@@ -31,6 +31,8 @@ class PresenceEngine:
         # Phase 21B components (lazy-loaded)
         self._activity_understanding = None
         self._task_context_manager = None
+        # Phase 21C components (lazy-loaded)
+        self._opportunity_detector = None
         # State
         self._state = PresenceState(mode=PresenceMode.OFF)
         self._context = PresenceContext(mode=PresenceMode.OFF)
@@ -100,6 +102,12 @@ class PresenceEngine:
             from core.presence.task_context import TaskContextManager
             self._task_context_manager = TaskContextManager(self._config)
         return self._task_context_manager
+
+    def _get_opportunity_detector(self):
+        if self._opportunity_detector is None:
+            from core.presence.opportunity_detector import OpportunityDetector
+            self._opportunity_detector = OpportunityDetector(self._config)
+        return self._opportunity_detector
 
     # Public API
     @property
@@ -182,6 +190,18 @@ class PresenceEngine:
         except Exception:
             return None
 
+    def get_opportunity(self):
+        """Return the most recent Opportunity, or OPPORTUNITY_NONE if unavailable.
+
+        Phase 21C. Opportunity is advisory data only — NOT an action.
+        """
+        try:
+            od = self._get_opportunity_detector()
+            return od.last_opportunity()
+        except Exception:
+            from core.presence.opportunity_models import OPPORTUNITY_NONE
+            return OPPORTUNITY_NONE
+
     def status(self) -> Dict:
         s = self.get_state()
         d = {
@@ -207,7 +227,22 @@ class PresenceEngine:
             d["activity_confidence"] = 0.0
             d["activity_duration_s"] = 0.0
             d["activity_stability"]  = 0.0
+        # Phase 21C: add opportunity fields
+        try:
+            opp = self.get_opportunity()
+            d["opportunity"] = {
+                "type":            str(opp.opportunity_type),
+                "confidence":      round(opp.confidence, 2),
+                "priority":        str(opp.priority),
+                "interruptibility": str(opp.interruptibility),
+            }
+        except Exception:
+            d["opportunity"] = {
+                "type": "NONE", "confidence": 0.0,
+                "priority": "NONE", "interruptibility": "NEVER",
+            }
         return d
+
 
     def _loop(self) -> None:
         """Background observation loop (daemon thread nemo-presence)."""
@@ -222,6 +257,8 @@ class PresenceEngine:
         # Phase 21B components
         au  = self._get_activity_understanding()
         tcm = self._get_task_context_manager()
+        # Phase 21C components
+        od  = self._get_opportunity_detector()
         sleep_s = 0.5
         _prev_activity_type = "UNKNOWN"
         while not self._stop_event.is_set():
@@ -300,6 +337,28 @@ class PresenceEngine:
                         task_ctx = tcm.build(state_snap, hypothesis,
                                              au.recent_transitions(5))
                         metrics.record_context_update()
+                        # Phase 21C: opportunity detection
+                        try:
+                            opp = od.detect(task_ctx, state_snap)
+                            if not opp.is_none():
+                                opp_evt = PresenceEvent(
+                                    event_type    = PresenceEventType.OPPORTUNITY_DETECTED,
+                                    timestamp     = time.time(),
+                                    application   = state_snap.active_application,
+                                    window_title  = state_snap.active_window_title,
+                                    mode          = mode,
+                                    privacy_level = state_snap.privacy_level,
+                                    metadata      = {
+                                        "opportunity_type": str(opp.opportunity_type),
+                                        "confidence":       round(opp.confidence, 3),
+                                        "priority":         str(opp.priority),
+                                        "task_id":          opp.task_id,
+                                    },
+                                )
+                                events.publish(opp_evt)
+                                metrics.record_event_published()
+                        except Exception as opp_exc:
+                            log.debug("[PRESENCE] Opportunity detection error: %s", opp_exc)
                         # Aggregate context (with hypothesis)
                         ctx = agg.aggregate(state_snap, recent, hypothesis)
                         with self._lock:

@@ -113,6 +113,7 @@ class PresenceEventType:
     PRIVACY_STATE_CHANGED  = "PRIVACY_STATE_CHANGED"
     MODE_CHANGED           = "MODE_CHANGED"
     ACTIVITY_CHANGED       = "ACTIVITY_CHANGED"   # Phase 21B: activity type transition
+    OPPORTUNITY_DETECTED   = "OPPORTUNITY_DETECTED"  # Phase 21C: opportunity above threshold
 
     ALL: frozenset = frozenset({
         "APPLICATION_ACTIVATED",
@@ -124,7 +125,9 @@ class PresenceEventType:
         "PRIVACY_STATE_CHANGED",
         "MODE_CHANGED",
         "ACTIVITY_CHANGED",
+        "OPPORTUNITY_DETECTED",
     })
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
