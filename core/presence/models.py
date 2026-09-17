@@ -114,6 +114,7 @@ class PresenceEventType:
     MODE_CHANGED           = "MODE_CHANGED"
     ACTIVITY_CHANGED       = "ACTIVITY_CHANGED"   # Phase 21B: activity type transition
     OPPORTUNITY_DETECTED   = "OPPORTUNITY_DETECTED"  # Phase 21C: opportunity above threshold
+    SUGGESTION_READY       = "SUGGESTION_READY"   # Phase 21D: suggestion eligible for future delivery
 
     ALL: frozenset = frozenset({
         "APPLICATION_ACTIVATED",
@@ -126,6 +127,7 @@ class PresenceEventType:
         "MODE_CHANGED",
         "ACTIVITY_CHANGED",
         "OPPORTUNITY_DETECTED",
+        "SUGGESTION_READY",
     })
 
 

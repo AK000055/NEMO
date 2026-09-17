@@ -33,6 +33,8 @@ class PresenceEngine:
         self._task_context_manager = None
         # Phase 21C components (lazy-loaded)
         self._opportunity_detector = None
+        # Phase 21D components (lazy-loaded)
+        self._suggestion_engine = None
         # State
         self._state = PresenceState(mode=PresenceMode.OFF)
         self._context = PresenceContext(mode=PresenceMode.OFF)
@@ -108,6 +110,12 @@ class PresenceEngine:
             from core.presence.opportunity_detector import OpportunityDetector
             self._opportunity_detector = OpportunityDetector(self._config)
         return self._opportunity_detector
+
+    def _get_suggestion_engine(self):
+        if self._suggestion_engine is None:
+            from core.presence.suggestion_engine import SuggestionEngine
+            self._suggestion_engine = SuggestionEngine(self._config)
+        return self._suggestion_engine
 
     # Public API
     @property
@@ -202,6 +210,20 @@ class PresenceEngine:
             from core.presence.opportunity_models import OPPORTUNITY_NONE
             return OPPORTUNITY_NONE
 
+    def get_suggestion(self):
+        """Return the most recent eligible Suggestion, or SUGGESTION_NONE if unavailable.
+
+        Phase 21D. Suggestion is advisory data only — NOT an action.
+        No delivery occurs in Phase 21D. The future Conversation layer
+        will handle actual delivery to the user.
+        """
+        try:
+            se = self._get_suggestion_engine()
+            return se.last_suggestion()
+        except Exception:
+            from core.presence.suggestion_models import SUGGESTION_NONE
+            return SUGGESTION_NONE
+
     def status(self) -> Dict:
         s = self.get_state()
         d = {
@@ -241,6 +263,23 @@ class PresenceEngine:
                 "type": "NONE", "confidence": 0.0,
                 "priority": "NONE", "interruptibility": "NEVER",
             }
+        # Phase 21D: add suggestion fields
+        try:
+            sug = self.get_suggestion()
+            d["suggestion"] = {
+                "type":            str(sug.suggestion_type),
+                "confidence":      round(sug.confidence, 2),
+                "priority":        str(sug.priority),
+                "delivery_mode":   str(sug.delivery_mode),
+                "interruptibility": str(sug.interruptibility),
+                "intent_source":   str(sug.intent_source),
+            }
+        except Exception:
+            d["suggestion"] = {
+                "type": "NONE", "confidence": 0.0, "priority": "NONE",
+                "delivery_mode": "SILENT", "interruptibility": "NEVER",
+                "intent_source": "INFERRED",
+            }
         return d
 
 
@@ -259,6 +298,8 @@ class PresenceEngine:
         tcm = self._get_task_context_manager()
         # Phase 21C components
         od  = self._get_opportunity_detector()
+        # Phase 21D components
+        se  = self._get_suggestion_engine()
         sleep_s = 0.5
         _prev_activity_type = "UNKNOWN"
         while not self._stop_event.is_set():
@@ -359,6 +400,31 @@ class PresenceEngine:
                                 metrics.record_event_published()
                         except Exception as opp_exc:
                             log.debug("[PRESENCE] Opportunity detection error: %s", opp_exc)
+                        # Phase 21D: suggestion evaluation
+                        # SUGGESTION_READY is emitted only when a NEW suggestion
+                        # crosses the eligibility threshold — never every cycle.
+                        try:
+                            sug = se.evaluate(opp, task_ctx, state_snap)
+                            if not sug.is_none():
+                                sug_evt = PresenceEvent(
+                                    event_type    = PresenceEventType.SUGGESTION_READY,
+                                    timestamp     = time.time(),
+                                    application   = state_snap.active_application,
+                                    window_title  = state_snap.active_window_title,
+                                    mode          = mode,
+                                    privacy_level = state_snap.privacy_level,
+                                    metadata      = {
+                                        "suggestion_type": str(sug.suggestion_type),
+                                        "confidence":      round(sug.confidence, 3),
+                                        "priority":        str(sug.priority),
+                                        "delivery_mode":   str(sug.delivery_mode),
+                                        "task_id":         sug.task_id,
+                                    },
+                                )
+                                events.publish(sug_evt)
+                                metrics.record_event_published()
+                        except Exception as sug_exc:
+                            log.debug("[PRESENCE] Suggestion evaluation error: %s", sug_exc)
                         # Aggregate context (with hypothesis)
                         ctx = agg.aggregate(state_snap, recent, hypothesis)
                         with self._lock:

@@ -34,6 +34,8 @@ collect_ignore = [
 
     # ── tests/ directory standalone runner (sys.exit at module level) ─────
     "tests/test_provider_manager.py",
+    "tests/test_decision_router.py",      # standalone script — sys.exit(1) at module level
+    "tests/test_execution_monitor.py",    # standalone script — sys.exit(1) at module level
 ]
 
 # Operator smoke-test scripts should never be collected by pytest
