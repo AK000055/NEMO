@@ -1,13 +1,12 @@
 """
 ORBIT — core/conversation/__init__.py
 =======================================
-NEMO Phase 21E-A — Conversation State Foundation
+NEMO Phase 21E-A/B — Conversation State Foundation + Context & Privacy Gateway
 
-Public API for the core.conversation package (Phase 21E-A only).
+Public API for the core.conversation package.
 
-Only conversation state primitives are exported here.
-LLM integration, ModelRouter, VoiceEngine, AgentController,
-and all execution components are NOT part of Phase 21E-A.
+Phase 21E-A: Conversation state primitives (models, session, manager)
+Phase 21E-B: Privacy-gated context builder (context)
 """
 from __future__ import annotations
 
@@ -25,20 +24,32 @@ from core.conversation.session import (
     ConversationSessionError,
     ConversationSessionManager,
 )
+from core.conversation.context import (
+    PROMPT_MAX_TURNS,
+    PROMPT_MAX_TOKENS,
+    ConversationContext,
+    ConversationContextBuilder,
+)
 
 __all__ = [
-    # Bounds
+    # Bounds (21E-A)
     "MAX_TURNS",
     "SESSION_TTL_SECONDS",
     "MAX_CONCURRENT_SESSIONS",
+    # Bounds (21E-B)
+    "PROMPT_MAX_TURNS",
+    "PROMPT_MAX_TOKENS",
     # Enums / state
     "ConversationState",
-    # Data models
+    # Data models (21E-A)
     "ConversationTurn",
     "ConversationSessionSnapshot",
-    # Session
+    # Session (21E-A)
     "ConversationSession",
     "ConversationSessionManager",
+    # Context (21E-B)
+    "ConversationContext",
+    "ConversationContextBuilder",
     # Errors
     "ConversationTurnError",
     "ConversationSessionError",
