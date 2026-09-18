@@ -616,3 +616,224 @@ The builder is stateless — multiple concurrent calls from different threads ar
 | `core/conversation/models.py` (21E-A) | Unchanged |
 | `core/conversation/session.py` (21E-A) | Unchanged |
 | `conftest.py` | Unchanged |
+
+
+---
+
+# Phase 21E-C -- ConversationManager / Orchestration
+
+**Phase:** 21E-C  
+**Component:** `core/conversation/manager.py`, `core/conversation/voice_adapter.py`, `core/conversation/turn_result.py`  
+**Status:** Implementation complete -- 153/153 tests passing  
+**Depends on:** Phase 21E-A (Conversation State Foundation), Phase 21E-B (Context & Privacy Gateway)
+
+---
+
+## Overview
+
+Phase 21E-C implements the thin **ConversationManager** orchestration layer -- the single
+orchestration point connecting session state, intent routing, AgentController execution,
+LLM conversational response, and the VoiceAdapter bridge.
+
+This phase introduces NO new daemons, no new presence engines, and does NOT replace
+IntentRouter or AgentController.
+
+---
+
+## Files Created
+
+| File | Purpose |
+|------|---------|
+| `core/conversation/turn_result.py` | `ConversationTurnResult` frozen dataclass |
+| `core/conversation/manager.py` | `ConversationManager` orchestration (~1430 lines) |
+| `core/conversation/voice_adapter.py` | `VoiceAdapter` thin bridge to VoiceEngine |
+| `tests/test_phase21e_c_conversation.py` | 153 tests across groups CM-A through CM-R |
+
+---
+
+## Files Modified
+
+| File | Change |
+|------|---------|
+| `core/conversation/__init__.py` | Added 21E-C exports |
+| `main.py` | CM+VA init block; VoiceAdapter wired at voice-on |
+
+---
+
+## Architecture
+
+### ConversationManager
+
+`ConversationManager` is a thin orchestration layer. It:
+
+1. Maintains conversation session lifecycle via `ConversationSessionManager`
+2. Routes conversational intents (`general.chat`, `knowledge.question`, `ambiguous`, `unknown`) to `LLMEngine.ask()`
+3. Routes executable intents to `AgentController.handle()` -- the sole execution gateway
+4. Manages `WAITING_CONFIRMATION` and `WAITING_CLARIFICATION` UX states
+5. Enforces privacy boundaries (`BLOCKED` presence context -> empty `presence_summary` in every prompt)
+6. Provides bounded async submission via `submit_turn()` -> worker queue -> `process_turn()`
+7. Exposes a `VoiceAdapter` bridge conforming to VoiceEngine `runtime.run(command) -> dict` protocol
+
+### Public API
+
+```python
+cm.start()
+cm.process_turn(text, source, voice)   # synchronous; returns ConversationTurnResult
+cm.submit_turn(text, source, voice, result_callback)  # async; bounded queue
+cm.shutdown(timeout_s=6.0)
+```
+
+### ConversationTurnResult
+
+Frozen dataclass returned by every `process_turn()` call:
+
+```python
+@dataclass(frozen=True)
+class ConversationTurnResult:
+    response_text: str        # bounded to 4000 chars
+    session_state: str        # lowercase: idle|active|waiting_confirmation|...
+    intent: str
+    confidence: float         # clamped [0.0, 1.0]
+    source: str               # text|voice|system
+    needs_confirmation: bool
+    needs_clarification: bool
+    success: bool
+    privacy_level: str
+    session_id: str
+    request_id: str
+```
+
+---
+
+## Architectural Corrections Implemented
+
+### Correction 1 -- BLOCKED Privacy
+`BLOCKED` presence level means presence/desktop context MUST NOT leave the Presence subsystem.
+It does NOT mean every conversational request must use an offline model. The manager continues
+to route conversational text to `LLMEngine` normally, but passes `presence_summary={}` in the context.
+
+### Correction 2 -- Timeout is NOT Cancellation
+The `_RESPONSE_DEADLINE_S=90s` boundary is request abandonment / stale-result protection --
+NOT model cancellation. Named and documented accordingly throughout the code.
+
+### Correction 3 -- Public Turn API Semantics
+- `process_turn()` -> synchronous result
+- `submit_turn()` -> async bounded-queue submission with optional callback
+
+### Correction 4 -- Confirmation Safety
+`ConversationManager` manages `WAITING_CONFIRMATION` UX state. Confirmed requests MUST still
+pass through `AgentController.handle()` -- no bypass.
+
+### Correction 5 -- Voice Adapter
+`VoiceAdapter` satisfies VoiceEngine `runtime.run(command) -> dict` protocol.
+Does NOT mutate VoiceEngine internals.
+
+---
+
+## Text Data Flow
+
+```
+process_turn(text, source="text")
+  -> _get_or_create_session()
+  -> stale detection (session_id + generation)
+  -> record user turn (ConversationTurn)
+  -> state dispatch:
+      WAITING_CONFIRMATION -> _handle_confirmation_input()
+      WAITING_CLARIFICATION -> _handle_clarification_input()
+      ACTIVE/IDLE -> _normal_pipeline()
+  -> _classify() -> IntentRouter.classify()
+  -> if conversational -> _conversational_path() -> LLMEngine.ask()
+  -> if executable -> _executable_path() -> AgentController.handle()
+  -> record assistant turn
+  -> return ConversationTurnResult
+```
+
+---
+
+## Concurrency Model
+
+- One daemon worker thread: `nemo-conversation-worker`
+- Bounded request queue: `_REQUEST_QUEUE_MAXSIZE=4`
+- `process_turn()` -> synchronous (blocking on calling thread)
+- `submit_turn()` -> enqueue to worker -> callback fires on worker thread
+- `_pending_lock` guards confirmation/clarification state
+- `_gen_lock` guards generation counter
+- `_session_id_lock` guards last-session-id tracker
+- All lock acquisitions are non-nested (no deadlock)
+
+---
+
+## Stale Request Semantics
+
+- Every `_TurnRequest` carries `session_id` and `generation_id` snapshots
+- `_process_turn_impl()` discards results where either mismatches current values
+- Discarded turns return `ConversationTurnResult(response_text="", success=False)`
+- Session rotation (expiry) bumps `_generation` counter
+- This is **NOT** model cancellation -- it is request abandonment / stale-result protection
+
+---
+
+## Startup / Shutdown Safety
+
+- No sessions created at `__init__`
+- No LLM, AgentController, or ContextBuilder calls at `__init__`
+- Worker thread only started by `start()`
+- `start()` is idempotent
+- `shutdown()` signals worker, waits `_SHUTDOWN_TIMEOUT_S=6s`, unsubscribes from PresenceEngine
+- `shutdown()` is idempotent
+
+---
+
+## Security Audit
+
+- NO `subprocess` import
+- NO `socket` import
+- NO `requests`/`httpx` import
+- NO direct provider imports (Gemini, NVIDIA, Ollama, OpenAI, Claude)
+- NO hardcoded model IDs
+- NO raw screen content stored
+- NO raw audio stored
+- NO confirmation bypass -- all confirmed actions go through `AgentController.handle()`
+- `BLOCKED` context -> `presence_summary == {}` in every prompt
+
+---
+
+## Tests Added (153 total)
+
+| Group | Tests | Coverage |
+|-------|-------|----------|
+| CM-A | 10 | Session lifecycle |
+| CM-B | 8 | Multi-turn conversation |
+| CM-C | 10 | Intent routing |
+| CM-D | 10 | Confirmation flow |
+| CM-E | 8 | Clarification flow |
+| CM-F | 8 | Privacy (SAFE/SENSITIVE/BLOCKED) |
+| CM-G | 8 | Model failures |
+| CM-H | 8 | AgentController boundary |
+| CM-I | 8 | Voice adapter |
+| CM-J | 9 | Concurrency |
+| CM-K | 5 | Stale responses |
+| CM-L | 5 | Presence OFF |
+| CM-M | 8 | Presence BLOCKED |
+| CM-N | 6 | Proactive event boundary |
+| CM-O | 8 | Startup safety |
+| CM-P | 10 | Security |
+| CM-Q | 8 | Shutdown |
+| CM-R | 10 | ConversationTurnResult |
+
+---
+
+## Frozen Architecture -- Unchanged Subsystems
+
+| Subsystem | Status |
+|-----------|---------|
+| `core/intent_router.py` | Unchanged |
+| `core/agent_controller.py` | Unchanged |
+| `core/model_routing/` | Unchanged |
+| `core/voice_engine.py` | Unchanged |
+| `core/presence/` | Unchanged |
+| `core/memory_engine.py` | Unchanged |
+| `core/context_engine.py` | Unchanged |
+| `core/conversation/models.py` (21E-A) | Unchanged |
+| `core/conversation/session.py` (21E-A) | Unchanged |
+| `core/conversation/context.py` (21E-B) | Unchanged |

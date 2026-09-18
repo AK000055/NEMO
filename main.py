@@ -484,6 +484,51 @@ class ORBITRuntime:
             )
             self.presence = None
 
+        # ── Phase 21E-C: ConversationManager ─────────────────────────────────
+        # Thin orchestration layer: routes each turn through intent, cognitive
+        # strategy, model routing, and agent execution subsystems.
+        # Failure is NEVER fatal — NEMO continues without it.
+        # NO session is created here; NO model is called; NO TTS; NO execution.
+        self.conversation_manager: Optional["Any"] = None
+        self.voice_adapter:        Optional["Any"] = None
+        try:
+            from core.conversation.session import ConversationSessionManager
+            from core.conversation.context import ConversationContextBuilder
+            from core.conversation.manager import ConversationManager
+            from core.conversation.voice_adapter import VoiceAdapter
+
+            _cm = ConversationManager(
+                session_manager  = ConversationSessionManager(),
+                context_builder  = ConversationContextBuilder(),
+                intent_router    = self.router,
+                agent_controller = self.agent_controller,
+                llm              = self.llm,
+                cognitive_engine = self.cognitive_engine,
+                presence_engine  = self.presence,
+                context_engine   = self.context_engine,
+                verbose          = debug,
+            )
+            _cm.start()
+            _cm.subscribe_to_presence()
+            self.conversation_manager = _cm
+
+            self.voice_adapter = VoiceAdapter(
+                conversation_manager = _cm,
+                voice_engine         = None,  # attached when VoiceEngine is started
+            )
+            if debug:
+                import logging as _cmlog
+                _cmlog.getLogger("orbit.conversation").info(
+                    "[CM] Phase 21E-C ConversationManager initialized."
+                )
+        except Exception as _cm_exc:
+            import logging as _cmlog
+            _cmlog.getLogger("orbit.conversation").warning(
+                "[CM] Phase 21E-C init failed (non-fatal): %s", _cm_exc
+            )
+            self.conversation_manager = None
+            self.voice_adapter        = None
+
     # ── Public API ────────────────────────────────────────────────────────────
 
     def run(self, command: str) -> Result:
@@ -4675,7 +4720,15 @@ def _run_interactive(debug: bool = False) -> None:
                 print(yellow("\n  [VOICE] Already running. Type 'voice status' for details.\n"))
             else:
                 print(dim("\n  [VOICE] Starting voice engine…"))
-                _voice = VoiceEngine(runtime=runtime)
+                # Phase 21E-C: Use VoiceAdapter as the runtime so voice
+                # commands are routed through ConversationManager.
+                _ve_runtime = runtime
+                if getattr(runtime, "voice_adapter", None) is not None:
+                    _ve_runtime = runtime.voice_adapter
+                _voice = VoiceEngine(runtime=_ve_runtime)
+                # Attach VoiceEngine to VoiceAdapter for response delivery
+                if getattr(runtime, "voice_adapter", None) is not None:
+                    runtime.voice_adapter.attach_voice_engine(_voice)
                 ok = _voice.start()
                 if ok:
                     print(green("  [VOICE] Voice engine started. Say 'hey orbit' to activate.\n"))
