@@ -46,7 +46,7 @@ ORCHESTRATE — ConversationManager
 CLASSIFY    — IntentRouter
 DECIDE HOW  — CognitiveStrategyEngine
 ROUTE MODEL — ModelRouter
-LLM CALL    — LLMEngine (via ModelRouter or direct)
+LLM CALL    — LLMEngine.ask_for_capability() → ModelRouter (AUTO) / provider (MANUAL)
 EXECUTE     — AgentController → UniversalDesktopAgent
 OBSERVE     — PresenceEngine
 STORE STATE — ConversationSession
@@ -139,7 +139,17 @@ _RESPONSE_DEADLINE_S: float   = 90.0    # seconds — after this, result is aban
 
 _SUGGESTION_QUEUE_MAXSIZE: int = 4       # bounded suggestion event buffer
 
-# Conversational intents (handled via ModelRouter, not AgentController)
+# Conversational intents: LLMEngine path (ask_for_capability → ModelRouter in AUTO mode).
+# All other intents: AgentController executable path.
+#
+# Routing rule (authoritative):
+#   intent IN _CONVERSATIONAL_INTENTS  → _conversational_path() → LLMEngine → ModelRouter
+#   intent NOT IN _CONVERSATIONAL_INTENTS → _executable_path() → AgentController
+#
+# IMPORTANT: If IntentRouter adds a new CONVERSATIONAL intent (one that should be
+# answered by the LLM rather than executed), it MUST be explicitly added here.
+# If IntentRouter adds a new EXECUTABLE intent, it routes to AgentController
+# automatically — no change needed here.
 _CONVERSATIONAL_INTENTS: frozenset = frozenset({
     "general.chat",
     "knowledge.question",
@@ -161,6 +171,52 @@ _NEGATIVES: frozenset = frozenset({
 
 # Minimum confidence to abandon stale clarification when a new intent arrives
 _ABANDON_CLARIFICATION_CONFIDENCE: float = 0.75
+
+
+def _cse_to_capability(decision: Any) -> Optional[Any]:
+    """
+    Map a CognitiveDecision to a ModelCapability for ask_for_capability().
+
+    This is the ONLY place CognitiveDecision.thinking_profile is translated
+    to the model routing layer. The mapping uses only existing ModelCapability
+    enum values — no new capabilities are invented here.
+
+    Returns
+    -------
+    ModelCapability | None
+        The capability hint to pass to LLMEngine.ask_for_capability().
+        None means "no specific capability constraint" — ask_for_capability()
+        handles this correctly: required_capabilities becomes an empty set,
+        which allows ModelRouter to choose freely among available models.
+
+    Mapping (from ThinkingProfile, core/cognitive/thinking_profiles.py):
+        ANALYTICAL → ModelCapability.REASONING        (deep structured reasoning)
+        CODING     → ModelCapability.CODING            (code generation / debugging)
+        CREATIVE   → ModelCapability.GENERAL_CHAT      (no CREATIVE_WRITING in enum)
+        BALANCED   → ModelCapability.GENERAL_CHAT      (general-purpose)
+        FAST       → ModelCapability.SUMMARIZATION     (quick, low-latency)
+        unknown    → None                              (no constraint)
+
+    Security: no provider imports; no model IDs; no subprocess.
+    """
+    if decision is None:
+        return None
+    try:
+        from core.models.capabilities import ModelCapability
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        profile = getattr(decision, "thinking_profile", None)
+        if profile is None:
+            return None
+        return {
+            ThinkingProfile.ANALYTICAL: ModelCapability.REASONING,
+            ThinkingProfile.CODING:     ModelCapability.CODING,
+            ThinkingProfile.CREATIVE:   ModelCapability.GENERAL_CHAT,
+            ThinkingProfile.BALANCED:   ModelCapability.GENERAL_CHAT,
+            ThinkingProfile.FAST:       ModelCapability.SUMMARIZATION,
+        }.get(profile, None)
+    except Exception:
+        # Import error or unexpected enum value — return None (no constraint)
+        return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -965,17 +1021,26 @@ class ConversationManager:
         Handle a conversational intent.
 
         Pipeline:
-        1. CognitiveStrategyEngine.analyze() — advisory hints.
-        2. Build prompt from ConversationContext.
-        3. Generate response via LLMEngine (if available).
-        4. Return result.
+        1. CognitiveStrategyEngine.analyze() — derives capability hint.
+        2. Map CognitiveDecision.thinking_profile → ModelCapability via _cse_to_capability().
+        3. Build prompt from ConversationContext.
+        4. Generate response via LLMEngine.ask_for_capability(capability, prompt).
+           In AUTO routing mode this routes through ModelRouter (authoritative).
+           In MANUAL mode LLMEngine falls back to its existing ask() path.
+        5. Return result.
 
-        ModelRouter integration note:
-        In this repository, the ModelRouter is used for routing decisions but
-        the actual LLM inference goes through LLMEngine (which wraps the active
-        provider). ConversationManager uses self._llm.ask(prompt) for
-        conversational generation. The LLMEngine is the authoritative
-        inference path. No model IDs are hardcoded here.
+        ModelRouter integration:
+        ConversationManager calls LLMEngine.ask_for_capability(capability, prompt).
+        In AUTO mode: LLMEngine → ModelRouter.execute_routed() → ModelRouter.route()
+        → provider inference. ModelRouter is the authoritative model-selection layer.
+        In MANUAL mode: LLMEngine.ask_for_capability() delegates to LLMEngine.ask()
+        internally — the existing provider-direct path, unchanged.
+
+        Capability=None semantics:
+        When _cse_to_capability() returns None (ThinkingProfile.FAST, no CSE, unknown),
+        ask_for_capability(None, prompt) is called. LLMEngine line 873 handles this
+        explicitly: isinstance(None, ModelCapability) == False → required_capabilities=set()
+        → ModelRouter selects freely. This is NOT a bypass; it is the documented API.
 
         Privacy enforcement:
         The ConversationContext.prompt is already privacy-gated by
@@ -983,19 +1048,27 @@ class ConversationManager:
         BLOCKED/PRIVATE/SENSITIVE as appropriate. The user's text remains
         answerable under all privacy levels (Correction 1).
         """
-        # CognitiveStrategy analysis (advisory — for conversational only)
+        # CognitiveStrategy analysis (for conversational only).
         # Do NOT call for executable intents (AgentController does it internally).
+        # The returned CognitiveDecision's thinking_profile is translated to a
+        # ModelCapability hint by _cse_to_capability() and passed to ask_for_capability().
         _cognitive_decision = None
         if self._cse is not None:
             try:
                 _cognitive_decision = self._cse.analyze(text, intent_result)
                 log.debug(
-                    "[CM] CognitiveStrategy: strategy=%s exec_mode=%s",
+                    "[CM] CognitiveStrategy: strategy=%s exec_mode=%s profile=%s",
                     getattr(_cognitive_decision, "strategy_type", "?"),
                     getattr(_cognitive_decision, "execution_mode", "?"),
+                    getattr(getattr(_cognitive_decision, "thinking_profile", None), "value", "?"),
                 )
             except Exception as exc:
                 log.debug("[CM] CognitiveStrategy error (ignored): %s", exc)
+
+        # Derive ModelCapability from CognitiveDecision — the architectural link
+        # between CognitiveStrategyEngine and ModelRouter.
+        _capability = _cse_to_capability(_cognitive_decision)
+        log.debug("[CM] Capability hint: %s", _capability)
 
         # Build the prompt
         prompt = ""
@@ -1005,13 +1078,21 @@ class ConversationManager:
             # Fallback minimal prompt — should not normally occur
             prompt = text
 
-        # Generate response via LLMEngine
+        # Generate response via LLMEngine.ask_for_capability().
+        # In AUTO mode: ConversationManager → LLMEngine.ask_for_capability()
+        #               → ModelRouter.execute_routed() → ModelRouter.route()
+        #               → provider inference.
+        # In MANUAL mode: LLMEngine.ask_for_capability() delegates to LLMEngine.ask()
+        #                 internally (existing behavior, unchanged).
+        # NO direct-provider fallback is added here. Routing failures propagate
+        # to the existing exception handler below, which returns a graceful error
+        # result — not a bypass of ModelRouter.
         response_text = ""
         success = False
 
         if self._llm is not None:
             try:
-                raw = self._llm.ask(prompt)
+                raw = self._llm.ask_for_capability(_capability, prompt)
                 if raw and not str(raw).startswith("[LLM ERROR]"):
                     response_text = str(raw)
                     success = True
@@ -1028,7 +1109,7 @@ class ConversationManager:
                     )
                     success = False
             except Exception as exc:
-                log.debug("[CM] LLM ask() exception: %s", exc)
+                log.debug("[CM] LLM ask_for_capability() exception: %s", exc)
                 response_text = (
                     "I encountered an error generating a response. "
                     "Please try again."

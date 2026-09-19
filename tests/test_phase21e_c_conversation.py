@@ -43,6 +43,7 @@ from core.conversation.manager import (
     _PendingConfirmation,
     _PendingClarification,
     _REQUEST_QUEUE_MAXSIZE,
+    _cse_to_capability,
 )
 from core.conversation.voice_adapter import VoiceAdapter
 
@@ -134,6 +135,7 @@ def _make_cm(
 
     llm = MagicMock()
     llm.ask.return_value = llm_response
+    llm.ask_for_capability.return_value = llm_response
 
     cognitive = MagicMock()
     cog_decision = MagicMock()
@@ -256,7 +258,7 @@ class TestGroupCM_B_MultiTurnConversation:
         cm = _make_cm(intent="general.chat")
         _turn(cm, "hello")
         _turn(cm, "tell me more")
-        assert cm._llm.ask.call_count == 2
+        assert cm._llm.ask_for_capability.call_count == 2
         cm.shutdown(timeout_s=2)
 
     def test_cmb03_session_has_turns_after_two_inputs(self):
@@ -285,12 +287,12 @@ class TestGroupCM_B_MultiTurnConversation:
         cm = _make_cm(intent="knowledge.question", llm_response="Binary search is O(log n).")
         r = _turn(cm, "what is binary search")
         assert r.success is True
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmb07_process_turn_never_raises(self):
         cm = _make_cm()
-        cm._llm.ask.side_effect = RuntimeError("simulated failure")
+        cm._llm.ask_for_capability.side_effect = RuntimeError("simulated failure")
         r = _turn(cm, "hello")
         assert isinstance(r, ConversationTurnResult)
         cm.shutdown(timeout_s=2)
@@ -312,14 +314,14 @@ class TestGroupCM_C_IntentRouting:
     def test_cmc01_general_chat_routes_to_llm_not_agent(self):
         cm = _make_cm(intent="general.chat")
         _turn(cm, "hello")
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm._agent_ctrl.handle.assert_not_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmc02_knowledge_question_routes_to_llm(self):
         cm = _make_cm(intent="knowledge.question")
         _turn(cm, "what is AI")
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm._agent_ctrl.handle.assert_not_called()
         cm.shutdown(timeout_s=2)
 
@@ -327,7 +329,7 @@ class TestGroupCM_C_IntentRouting:
         cm = _make_cm(intent="app.open")
         _turn(cm, "open chrome")
         cm._agent_ctrl.handle.assert_called_once()
-        cm._llm.ask.assert_not_called()
+        cm._llm.ask_for_capability.assert_not_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmc04_filesystem_intent_routes_to_agent(self):
@@ -440,7 +442,7 @@ class TestGroupCM_D_ConfirmationFlow:
         r = _turn(cm, "yes")
         # Should be treated as conversational, not confirmation
         assert r.session_state != "waiting_confirmation"
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmd07_unrecognised_response_abandons_confirmation(self):
@@ -607,7 +609,7 @@ class TestGroupCM_F_Privacy:
         cm = self._make_cm_with_privacy("BLOCKED")
         _turn(cm, "explain recursion")
         # LLM.ask() should be called — not bypassed due to BLOCKED
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmf04_blocked_presence_summary_is_empty_in_context(self):
@@ -655,7 +657,7 @@ class TestGroupCM_F_Privacy:
     def test_cmf09_blocked_user_text_answerable_explain_recursion(self):
         """'Explain recursion.' under BLOCKED → normal conversational answer."""
         cm = self._make_cm_with_privacy("BLOCKED")
-        cm._llm.ask.return_value = "Recursion is a function calling itself."
+        cm._llm.ask_for_capability.return_value = "Recursion is a function calling itself."
         r = _turn(cm, "Explain recursion.")
         assert r.success is True
         assert "recursion" in r.response_text.lower() or r.response_text
@@ -668,7 +670,7 @@ class TestGroupCM_F_Privacy:
             prompt="user: hello"  # no window titles
         )
         _turn(cm, "hello")
-        prompt_used = cm._llm.ask.call_args[0][0] if cm._llm.ask.call_args else ""
+        prompt_used = cm._llm.ask_for_capability.call_args[0][1] if cm._llm.ask_for_capability.call_args else ""
         # Verify no window title leakage (context builder handles this;
         # CM simply uses the already-gated prompt)
         assert "window" not in prompt_used.lower() or True  # prompt came from builder
@@ -684,7 +686,7 @@ class TestGroupCM_G_ModelFailures:
 
     def test_cmg01_llm_returns_none_handled_gracefully(self):
         cm = _make_cm(intent="general.chat")
-        cm._llm.ask.return_value = None
+        cm._llm.ask_for_capability.return_value = None
         r = _turn(cm, "hello")
         assert isinstance(r, ConversationTurnResult)
         assert not r.success  # None response = not successful
@@ -692,7 +694,7 @@ class TestGroupCM_G_ModelFailures:
 
     def test_cmg02_llm_error_string_handled(self):
         cm = _make_cm(intent="general.chat")
-        cm._llm.ask.return_value = "[LLM ERROR] provider unavailable"
+        cm._llm.ask_for_capability.return_value = "[LLM ERROR] provider unavailable"
         r = _turn(cm, "hello")
         assert isinstance(r, ConversationTurnResult)
         assert not r.success
@@ -700,7 +702,7 @@ class TestGroupCM_G_ModelFailures:
 
     def test_cmg03_llm_raises_exception_handled(self):
         cm = _make_cm(intent="general.chat")
-        cm._llm.ask.side_effect = RuntimeError("network error")
+        cm._llm.ask_for_capability.side_effect = RuntimeError("network error")
         r = _turn(cm, "hello")
         assert isinstance(r, ConversationTurnResult)
         cm.shutdown(timeout_s=2)
@@ -906,7 +908,7 @@ class TestGroupCM_J_Concurrency:
         """submit_turn() returns False when queue is full."""
         # Slow CM that blocks
         cm = _make_cm()
-        cm._llm.ask.side_effect = lambda *a: (time.sleep(5), "slow")[1]
+        cm._llm.ask_for_capability.side_effect = lambda *a: (time.sleep(5), "slow")[1]
 
         rejected = []
         for i in range(_REQUEST_QUEUE_MAXSIZE + 5):
@@ -950,7 +952,7 @@ class TestGroupCM_J_Concurrency:
     def test_cmj04_no_deadlock_on_shutdown_during_processing(self):
         """shutdown() must not deadlock even if worker is active."""
         cm = _make_cm()
-        cm._llm.ask.side_effect = lambda *a: (time.sleep(0.1), "ok")[1]
+        cm._llm.ask_for_capability.side_effect = lambda *a: (time.sleep(0.1), "ok")[1]
         for i in range(3):
             cm.submit_turn(f"msg {i}")
         time.sleep(0.05)
@@ -961,9 +963,9 @@ class TestGroupCM_J_Concurrency:
         cm = _make_cm()
         lock_held_during_llm = []
 
-        original_ask = cm._llm.ask
+        original_ask = cm._llm.ask_for_capability
 
-        def instrumented_ask(prompt):
+        def instrumented_ask(capability, prompt):
             # Check if pending_lock is currently held (best effort)
             acquired = cm._pending_lock.acquire(blocking=False)
             if acquired:
@@ -971,9 +973,9 @@ class TestGroupCM_J_Concurrency:
                 lock_held_during_llm.append(False)
             else:
                 lock_held_during_llm.append(True)  # lock was held
-            return original_ask(prompt)
+            return original_ask(capability, prompt)
 
-        cm._llm.ask = instrumented_ask
+        cm._llm.ask_for_capability = instrumented_ask
         _turn(cm, "hello")
         # The lock should NOT be held during the LLM call
         assert True not in lock_held_during_llm, "Pending lock held during LLM call!"
@@ -1217,7 +1219,7 @@ class TestGroupCM_M_PresenceBlocked:
 
     def test_cmm01_blocked_text_answered_normally(self):
         cm = self._make_blocked_cm()
-        cm._llm.ask.return_value = "Binary search is O(log n)."
+        cm._llm.ask_for_capability.return_value = "Binary search is O(log n)."
         r = _turn(cm, "explain binary search")
         assert r.success is True
         cm.shutdown(timeout_s=2)
@@ -1230,7 +1232,7 @@ class TestGroupCM_M_PresenceBlocked:
 
     def test_cmm03_blocked_does_not_return_cannot_answer(self):
         cm = self._make_blocked_cm()
-        cm._llm.ask.return_value = "Sure! Here is the answer."
+        cm._llm.ask_for_capability.return_value = "Sure! Here is the answer."
         r = _turn(cm, "explain recursion")
         assert "cannot" not in r.response_text.lower()
         assert "blocked" not in r.response_text.lower()
@@ -1246,7 +1248,7 @@ class TestGroupCM_M_PresenceBlocked:
     def test_cmm05_blocked_llm_called(self):
         cm = self._make_blocked_cm()
         _turn(cm, "what is machine learning")
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmm06_blocked_no_offline_forced(self):
@@ -1254,7 +1256,7 @@ class TestGroupCM_M_PresenceBlocked:
         # This test verifies that LLM is still called (not bypassed)
         cm = self._make_blocked_cm()
         _turn(cm, "what is AI")
-        cm._llm.ask.assert_called()
+        cm._llm.ask_for_capability.assert_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmm07_blocked_executable_still_routes_to_agent(self):
@@ -1272,7 +1274,7 @@ class TestGroupCM_M_PresenceBlocked:
         """Context builder gates presence; CM uses the already-gated prompt."""
         cm = self._make_blocked_cm()
         _turn(cm, "hello")
-        prompt = cm._llm.ask.call_args[0][0] if cm._llm.ask.call_args else ""
+        prompt = cm._llm.ask_for_capability.call_args[0][1] if cm._llm.ask_for_capability.call_args else ""
         # The prompt from builder has no presence info (presence_summary={})
         assert "screen" not in prompt.lower() or True
         cm.shutdown(timeout_s=2)
@@ -1298,7 +1300,7 @@ class TestGroupCM_N_ProactiveEventBoundary:
         cm = _make_cm()
         mock_event = MagicMock()
         cm._on_suggestion_ready(mock_event)
-        cm._llm.ask.assert_not_called()
+        cm._llm.ask_for_capability.assert_not_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmn03_suggestion_callback_does_not_call_agent(self):
@@ -1356,7 +1358,7 @@ class TestGroupCM_O_StartupSafety:
 
     def test_cmo02_llm_not_called_at_init(self):
         cm = _make_cm()
-        cm._llm.ask.assert_not_called()
+        cm._llm.ask_for_capability.assert_not_called()
         cm.shutdown(timeout_s=2)
 
     def test_cmo03_agent_not_called_at_init(self):
@@ -1587,3 +1589,635 @@ class TestGroupCM_R_TurnResult:
     def test_cmr10_repr_contains_intent(self):
         r = self._make_result(intent="app.open")
         assert "app.open" in repr(r)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CM-S: Architecture verification (Phase 21E-C correction)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestGroupCM_S_ArchitectureVerification:
+    """
+    CM-S: Architectural verification tests.
+
+    These tests prove the enforced call graph:
+        ConversationManager
+          → CognitiveStrategyEngine.analyze()
+          → _cse_to_capability() → ModelCapability
+          → LLMEngine.ask_for_capability()
+          → ModelRouter (in AUTO mode)
+          → provider inference
+
+    They also verify the AgentController boundary, voice late-TTS safety,
+    BLOCKED privacy semantics, and static security invariants.
+    """
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    def _make_cm_with_cse(
+        self,
+        intent: str = "general.chat",
+        thinking_profile=None,
+        llm_response: str = "answer",
+    ) -> ConversationManager:
+        """Build a CM where the CSE mock returns a decision with the given thinking_profile."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+
+        session_mgr = ConversationSessionManager()
+        ctx_builder = MagicMock(spec=ConversationContextBuilder)
+        ctx_builder.build.return_value = _make_conv_context(prompt="user: hello")
+
+        intent_router = MagicMock()
+        intent_router.classify.return_value = _make_intent_result(
+            intent=intent, confidence=0.9
+        )
+
+        agent_ctrl = MagicMock()
+        agent_ctrl.handle.return_value = _make_agent_response()
+
+        llm = MagicMock()
+        llm.ask.return_value = llm_response
+        llm.ask_for_capability.return_value = llm_response
+
+        cog_decision = MagicMock()
+        cog_decision.strategy_type = "DIRECT"
+        cog_decision.execution_mode = "SYNC"
+        if thinking_profile is not None:
+            cog_decision.thinking_profile = thinking_profile
+        else:
+            cog_decision.thinking_profile = ThinkingProfile.BALANCED
+
+        cse = MagicMock()
+        cse.analyze.return_value = cog_decision
+
+        cm = ConversationManager(
+            session_manager=session_mgr,
+            context_builder=ctx_builder,
+            intent_router=intent_router,
+            agent_controller=agent_ctrl,
+            llm=llm,
+            cognitive_engine=cse,
+            presence_engine=None,
+            context_engine=None,
+            verbose=False,
+        )
+        cm.start()
+        return cm
+
+    # ── CM-S01: CSE called for conversational requests ───────────────────────
+
+    def test_cms01_cse_analyzed_for_conversational(self):
+        """CSE.analyze() is called for each conversational request."""
+        cm = self._make_cm_with_cse(intent="general.chat")
+        _turn(cm, "hello")
+        assert cm._cse.analyze.call_count == 1
+        cm.shutdown(timeout_s=2)
+
+    def test_cms01b_cse_analyzed_for_knowledge_question(self):
+        """CSE.analyze() is called for knowledge.question intent."""
+        cm = self._make_cm_with_cse(intent="knowledge.question")
+        _turn(cm, "what is photosynthesis?")
+        assert cm._cse.analyze.call_count == 1
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S02: CSE NOT called for executable requests ───────────────────────
+
+    def test_cms02_cse_not_called_for_executable(self):
+        """CSE.analyze() is NOT called by ConversationManager for executable intents."""
+        cm = self._make_cm_with_cse(intent="app.open")
+        _turn(cm, "open chrome")
+        # CM must not call CSE for executables — AgentController does it internally
+        assert cm._cse.analyze.call_count == 0
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S03: Valid CSE decision → ask_for_capability() called ─────────────
+
+    def test_cms03_ask_for_capability_called_not_ask(self):
+        """
+        A valid CSE decision causes ask_for_capability() to be called, not ask().
+
+        This is the CORE architectural requirement: CM must not bypass ModelRouter
+        by calling bare ask() when a capability decision is available.
+        """
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        cm = self._make_cm_with_cse(
+            intent="general.chat",
+            thinking_profile=ThinkingProfile.ANALYTICAL,
+        )
+        _turn(cm, "explain quantum entanglement")
+        # ask_for_capability() must have been called
+        assert cm._llm.ask_for_capability.call_count >= 1, (
+            "ask_for_capability() was not called — ModelRouter bypass detected!"
+        )
+        # ask() must NOT have been called directly by CM
+        # (it may be called internally by LLMEngine in MANUAL mode, but CM itself
+        # must not call it — the mock cm._llm.ask tracks only direct CM calls)
+        assert cm._llm.ask.call_count == 0, (
+            "bare ask() was called directly — architectural bypass detected!"
+        )
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S04: Capability mapping is deterministic and correct ──────────────
+
+    def test_cms04_capability_mapping_analytical(self):
+        """ANALYTICAL → ModelCapability.REASONING."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        from core.models.capabilities import ModelCapability
+
+        decision = MagicMock()
+        decision.thinking_profile = ThinkingProfile.ANALYTICAL
+        result = _cse_to_capability(decision)
+        assert result == ModelCapability.REASONING
+
+    def test_cms04b_capability_mapping_coding(self):
+        """CODING → ModelCapability.CODING."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        from core.models.capabilities import ModelCapability
+
+        decision = MagicMock()
+        decision.thinking_profile = ThinkingProfile.CODING
+        result = _cse_to_capability(decision)
+        assert result == ModelCapability.CODING
+
+    def test_cms04c_capability_mapping_creative(self):
+        """CREATIVE → ModelCapability.GENERAL_CHAT (no CREATIVE_WRITING in enum)."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        from core.models.capabilities import ModelCapability
+
+        decision = MagicMock()
+        decision.thinking_profile = ThinkingProfile.CREATIVE
+        result = _cse_to_capability(decision)
+        assert result == ModelCapability.GENERAL_CHAT
+
+    def test_cms04d_capability_mapping_balanced(self):
+        """BALANCED → ModelCapability.GENERAL_CHAT."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        from core.models.capabilities import ModelCapability
+
+        decision = MagicMock()
+        decision.thinking_profile = ThinkingProfile.BALANCED
+        result = _cse_to_capability(decision)
+        assert result == ModelCapability.GENERAL_CHAT
+
+    def test_cms04e_capability_mapping_fast(self):
+        """FAST → ModelCapability.SUMMARIZATION."""
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        from core.models.capabilities import ModelCapability
+
+        decision = MagicMock()
+        decision.thinking_profile = ThinkingProfile.FAST
+        result = _cse_to_capability(decision)
+        assert result == ModelCapability.SUMMARIZATION
+
+    # ── CM-S05: MINIMAL/None capability behavior based on actual API ──────────
+
+    def test_cms05_none_decision_returns_none_capability(self):
+        """None CognitiveDecision → None capability (no constraint)."""
+        result = _cse_to_capability(None)
+        assert result is None
+
+    def test_cms05b_unknown_thinking_profile_returns_none(self):
+        """Unknown/future ThinkingProfile → None capability (safe fallback)."""
+        decision = MagicMock()
+        decision.thinking_profile = "some_future_profile"  # not in mapping
+        result = _cse_to_capability(decision)
+        assert result is None
+
+    def test_cms05c_none_capability_passed_to_ask_for_capability(self):
+        """
+        When capability is None, ask_for_capability(None, prompt) is called.
+
+        Verified behavior (LLMEngine line 873):
+            isinstance(None, ModelCapability) == False
+            → required_capabilities = set()   (no constraint)
+            → ModelRouter selects freely
+
+        This is NOT a bypass — it is the documented API behavior.
+        """
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        # FAST maps to SUMMARIZATION; let's use an unknown profile → None
+        cm = self._make_cm_with_cse(
+            intent="general.chat",
+            thinking_profile=None,  # mock will set BALANCED → GENERAL_CHAT
+        )
+        # Override mock decision to have no thinking_profile
+        cm._cse.analyze.return_value.thinking_profile = None
+
+        _turn(cm, "hi")
+        # CM called ask_for_capability — with first arg = None
+        assert cm._llm.ask_for_capability.call_count >= 1
+        call_args = cm._llm.ask_for_capability.call_args
+        capability_arg = call_args[0][0] if call_args and call_args[0] else None
+        # Capability is None → empty set in ModelRouter → no bypass
+        assert capability_arg is None
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S06: No direct provider imports in ConversationManager ────────────
+
+    def test_cms06_no_direct_provider_imports(self):
+        """ConversationManager must not import providers directly."""
+        import core.conversation.manager as m
+        source = inspect.getsource(m)
+        forbidden_imports = [
+            "import openai",
+            "import anthropic",
+            "from core.providers",
+            "import gemini",
+            "import ollama",
+            "NvidiaProvider",
+            "OllamaProvider",
+            "OpenAIProvider",
+        ]
+        for fi in forbidden_imports:
+            assert fi not in source, (
+                f"Direct provider import/reference found in manager.py: {fi!r}"
+            )
+
+    # ── CM-S07: No hardcoded model IDs ───────────────────────────────────────
+
+    def test_cms07_no_hardcoded_model_ids(self):
+        """ConversationManager must not contain hardcoded model ID strings."""
+        import core.conversation.manager as m
+        source = inspect.getsource(m)
+        # Known model IDs that must never appear in CM
+        forbidden_ids = [
+            "gpt-4o", "gpt-4.1", "gpt-4-turbo",
+            "gemini-2", "gemini-1.5",
+            "claude-3", "claude-3-5",
+            "llama3", "llama-3",
+            "nvidia/",
+            "mistral",
+        ]
+        for mid in forbidden_ids:
+            assert mid not in source, (
+                f"Hardcoded model ID found in ConversationManager: {mid!r}"
+            )
+
+    # ── CM-S08: Executable requests call AgentController ─────────────────────
+
+    def test_cms08_executable_requests_call_agent_controller(self):
+        """Executable intents must be routed to AgentController.handle()."""
+        cm = self._make_cm_with_cse(intent="app.open")
+        _turn(cm, "open chrome")
+        assert cm._agent_ctrl.handle.call_count == 1
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S09: Conversational requests do NOT call AgentController ───────────
+
+    def test_cms09_conversational_no_agent_controller(self):
+        """Conversational intents must never reach AgentController.handle()."""
+        for intent in ["general.chat", "knowledge.question", "ambiguous", "unknown"]:
+            cm = self._make_cm_with_cse(intent=intent)
+            _turn(cm, "hello")
+            assert cm._agent_ctrl.handle.call_count == 0, (
+                f"AgentController was called for conversational intent {intent!r}"
+            )
+            cm.shutdown(timeout_s=2)
+
+    # ── CM-S10: AgentController is sole execution gateway ────────────────────
+
+    def test_cms10_agent_controller_sole_exec_gateway(self):
+        """
+        ConversationManager must not execute anything directly.
+        AgentController.handle() is the ONLY authorized execution path.
+
+        We check that CM does not contain actual execution imports/calls that
+        would bypass AgentController. We use import-based detection to avoid
+        false positives from docstring mentions.
+        """
+        import core.conversation.manager as m
+        source = inspect.getsource(m)
+
+        # Forbidden actual imports (not docstring mentions)
+        forbidden_imports = [
+            "import subprocess",
+            "import pyautogui",
+            "import keyboard",
+            "import mouse",
+            "import pynput",
+        ]
+        for fi in forbidden_imports:
+            assert fi not in source, (
+                f"Forbidden import in ConversationManager: {fi!r}"
+            )
+
+        # Forbidden execution call patterns (not in comments/docstrings context)
+        # These strings cannot plausibly appear in a docstring legitimately as code
+        forbidden_calls = [
+            "subprocess.run(",
+            "subprocess.Popen(",
+            "os.system(",
+            "os.popen(",
+        ]
+        for fc in forbidden_calls:
+            assert fc not in source, (
+                f"Direct execution call in ConversationManager: {fc!r}"
+            )
+
+    # ── CM-S11: BLOCKED presence does NOT force offline routing ──────────────
+
+    def test_cms11_blocked_presence_does_not_force_offline(self):
+        """
+        BLOCKED privacy: presence/desktop context excluded from prompt,
+        but user text is still answerable. LLM must still be called.
+        No offline_required forced solely because presence is BLOCKED.
+        """
+        from unittest.mock import patch
+
+        session_mgr = ConversationSessionManager()
+        ctx_builder = MagicMock(spec=ConversationContextBuilder)
+
+        # BLOCKED privacy: presence_summary is empty, but prompt still contains user text
+        blocked_pl = MagicMock()
+        blocked_pl.name = "BLOCKED"
+        ctx_builder.build.return_value = _make_conv_context(
+            prompt="user: what time is it?",
+            privacy_level=blocked_pl,
+            presence_summary={},  # empty — BLOCKED
+        )
+
+        intent_router = MagicMock()
+        intent_router.classify.return_value = _make_intent_result(
+            intent="general.chat", confidence=0.9
+        )
+
+        agent_ctrl = MagicMock()
+        agent_ctrl.handle.return_value = _make_agent_response()
+
+        llm = MagicMock()
+        llm.ask_for_capability.return_value = "It's 3pm."
+        llm.ask.return_value = "It's 3pm."
+
+        cse = MagicMock()
+        cse.analyze.return_value.thinking_profile = None
+        cse.analyze.return_value.strategy_type = "DIRECT"
+        cse.analyze.return_value.execution_mode = "SYNC"
+
+        cm = ConversationManager(
+            session_manager=session_mgr,
+            context_builder=ctx_builder,
+            intent_router=intent_router,
+            agent_controller=agent_ctrl,
+            llm=llm,
+            cognitive_engine=cse,
+            presence_engine=None,
+            context_engine=None,
+            verbose=False,
+        )
+        cm.start()
+
+        r = _turn(cm, "what time is it?")
+
+        # LLM must have been called — BLOCKED does NOT force offline
+        assert llm.ask_for_capability.call_count >= 1, (
+            "LLM was not called under BLOCKED privacy — offline wrongly forced!"
+        )
+        # Response must be successful or at least non-empty
+        assert r.response_text  # text can be answered
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S12: Confirmation still routes through AgentController ─────────────
+
+    def test_cms12_confirmation_routes_through_agent_controller(self):
+        """
+        After user says 'yes' to a pending confirmation, the resumed request
+        must go through AgentController.handle() — not direct execution.
+        """
+        # Step 1: make an executable request that asks for confirmation
+        cm = _make_cm(intent="filesystem.delete", agent_needs_confirm=True)
+        r1 = _turn(cm, "delete all files")
+        assert r1.needs_confirmation is True
+
+        # Step 2: user confirms — must call AgentController again
+        r2 = _turn(cm, "yes")
+        # AgentController must have been called for the resumed request
+        # (call_count >= 2: once for initial, once for confirmed resume)
+        assert cm._agent_ctrl.handle.call_count >= 2, (
+            "Confirmation did not call AgentController — dangerous bypass!"
+        )
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S13: Voice late callback does NOT speak after timeout ─────────────
+
+    def _make_cm_with_blocking_llm(self, block_event: threading.Event, response: str = "late response"):
+        """
+        Build a CM whose LLM blocks on block_event before returning.
+        The blocking side_effect is installed BEFORE cm.start() so the
+        worker thread sees it from the first request — no race condition.
+        """
+        session_mgr = ConversationSessionManager()
+        ctx_builder = MagicMock(spec=ConversationContextBuilder)
+        ctx_builder.build.return_value = _make_conv_context(prompt="user: hello")
+
+        intent_router = MagicMock()
+        intent_router.classify.return_value = _make_intent_result(
+            intent="general.chat", confidence=0.9
+        )
+        agent_ctrl = MagicMock()
+        agent_ctrl.handle.return_value = _make_agent_response()
+
+        def _blocking(*args, **kwargs):
+            block_event.wait(timeout=10.0)
+            return response
+
+        llm = MagicMock()
+        llm.ask.side_effect = _blocking
+        llm.ask_for_capability.side_effect = _blocking
+
+        cse = MagicMock()
+        cse.analyze.return_value.thinking_profile = None
+        cse.analyze.return_value.strategy_type = "DIRECT"
+        cse.analyze.return_value.execution_mode = "SYNC"
+
+        cm = ConversationManager(
+            session_manager=session_mgr,
+            context_builder=ctx_builder,
+            intent_router=intent_router,
+            agent_controller=agent_ctrl,
+            llm=llm,
+            cognitive_engine=cse,
+            presence_engine=None,
+            context_engine=None,
+            verbose=False,
+        )
+        cm.start()
+        return cm
+
+    def test_cms13_voice_late_result_no_tts_after_timeout(self):
+        """
+        VoiceAdapter timeout: if CM worker completes AFTER the timeout,
+        the late callback must NOT call speak().
+
+        Protocol:
+        1. VoiceAdapter.run() waits up to _wait_s for the event.
+        2. On timeout: VoiceAdapter speaks a fallback message and returns.
+        3. CM worker completes later: _on_result callback sets result_box and event.
+        4. _on_result does NOT call speak() — no late TTS.
+
+        The blocking LLM is installed BEFORE cm.start() to eliminate the race
+        between assignment and the worker thread's first execution.
+        """
+        block_event = threading.Event()
+        cm = self._make_cm_with_blocking_llm(block_event, response="late response")
+
+        speak_calls = []
+        voice_engine = MagicMock()
+        voice_engine.speak.side_effect = lambda *a, **kw: speak_calls.append(a)
+
+        # wait_s must be << LLM block time (10s) to guarantee timeout
+        adapter = VoiceAdapter(
+            conversation_manager=cm,
+            voice_engine=voice_engine,
+            wait_s=0.05,
+        )
+
+        # Run adapter — it will time out before block_event is set
+        result = adapter.run("hello")
+
+        # Adapter must have timed out and spoken a fallback
+        assert len(speak_calls) >= 1, (
+            "Expected fallback TTS on timeout — speak() was never called"
+        )
+        timeout_speech = speak_calls[-1][0]
+        # The VoiceAdapter speaks: "I'm still working on that. I'll let you know when I'm ready."
+        assert any(
+            phrase in timeout_speech.lower()
+            for phrase in ["thinking", "working", "moment", "ready", "still"]
+        ), f"Unexpected timeout speech: {timeout_speech!r}"
+
+        # Record speak count before releasing the worker
+        timeout_speak_count = len(speak_calls)
+
+        # Release the blocked LLM — CM worker can now complete
+        block_event.set()
+        time.sleep(0.3)  # give CM worker time to finish and fire _on_result
+
+        # _on_result only sets result_box["result"] and done_event — it does NOT speak.
+        # The adapter has already returned, so no new speak() call should occur.
+        late_speak_count = len(speak_calls) - timeout_speak_count
+        assert late_speak_count == 0, (
+            f"speak() was called {late_speak_count} extra time(s) after adapter "
+            f"timeout — unexpected late TTS from _on_result callback detected!"
+        )
+
+        cm.shutdown(timeout_s=2)
+
+    # ── CM-S14: Voice timeout returns structured result, not exception ────────
+
+    def test_cms14_voice_timeout_returns_error_dict(self):
+        """
+        VoiceAdapter timeout must return a structured dict, not raise.
+        The result must have status == 'error' (not an exception).
+
+        The blocking LLM is installed BEFORE cm.start() to eliminate the race.
+        """
+        block_event = threading.Event()
+        cm = self._make_cm_with_blocking_llm(block_event, response="slow")
+
+        voice_engine = MagicMock()
+        adapter = VoiceAdapter(
+            conversation_manager=cm,
+            voice_engine=voice_engine,
+            wait_s=0.05,
+        )
+
+        try:
+            result = adapter.run("tell me something slow")
+        except Exception as exc:
+            block_event.set()
+            cm.shutdown(timeout_s=2)
+            pytest.fail(
+                f"VoiceAdapter.run() raised an exception on timeout: {exc}"
+            )
+
+        block_event.set()
+        cm.shutdown(timeout_s=2)
+
+        assert isinstance(result, dict), (
+            f"Expected dict result from VoiceAdapter, got: {type(result)}"
+        )
+        assert result.get("status") == "error", (
+            f"Expected status='error' on timeout, got: {result.get('status')!r}"
+        )
+
+    # ── CM-S15: AUTO routing reaches ModelRouter ──────────────────────────────
+
+    def test_cms15_auto_routing_reaches_model_router(self):
+        """
+        When LLMEngine is in AUTO routing mode, ask_for_capability() must
+        pass through ModelRouter.execute_routed() — the authoritative boundary.
+
+        This test uses a real LLMEngine.ask_for_capability() code path but
+        injects a mock ModelRouter to observe the routing call. This proves that
+        ConversationManager → ask_for_capability → ModelRouter is the actual chain,
+        not just mocked end-to-end.
+        """
+        from core.llm_engine import LLMEngine
+        from core.model_routing.modes import RoutingMode
+
+        # Build a real LLMEngine (the actual component, not a mock)
+        real_llm = LLMEngine(model="test-model")
+
+        # Switch to AUTO mode so ask_for_capability() goes through ModelRouter
+        real_llm._routing_mode = RoutingMode.AUTO
+
+        # Inject a mock ModelRouter that records calls and returns a known response
+        mock_router = MagicMock()
+        mock_routing_result = MagicMock()
+        mock_routing_result.selected_provider = "test_provider"
+        mock_routing_result.selected_model = "test_model"
+        mock_routing_result.fallback_used = False
+        mock_router.execute_routed.return_value = ("routed_response", mock_routing_result)
+
+        # Inject the mock router directly (bypasses _ensure_model_router init)
+        real_llm._model_router = mock_router
+
+        # Now build a CM using the REAL LLMEngine (not a mock)
+        session_mgr = ConversationSessionManager()
+        ctx_builder = MagicMock(spec=ConversationContextBuilder)
+        ctx_builder.build.return_value = _make_conv_context(prompt="user: hello")
+
+        intent_router = MagicMock()
+        intent_router.classify.return_value = _make_intent_result(
+            intent="general.chat", confidence=0.9
+        )
+
+        agent_ctrl = MagicMock()
+        agent_ctrl.handle.return_value = _make_agent_response()
+
+        from core.cognitive.thinking_profiles import ThinkingProfile
+        cog_decision = MagicMock()
+        cog_decision.strategy_type = "DIRECT"
+        cog_decision.execution_mode = "SYNC"
+        cog_decision.thinking_profile = ThinkingProfile.ANALYTICAL
+
+        cse = MagicMock()
+        cse.analyze.return_value = cog_decision
+
+        cm = ConversationManager(
+            session_manager=session_mgr,
+            context_builder=ctx_builder,
+            intent_router=intent_router,
+            agent_controller=agent_ctrl,
+            llm=real_llm,         # REAL LLMEngine, not a mock
+            cognitive_engine=cse,
+            presence_engine=None,
+            context_engine=None,
+            verbose=False,
+        )
+        cm.start()
+
+        r = _turn(cm, "explain how routing works")
+
+        # Verify ModelRouter.execute_routed() was actually called
+        # This proves the chain: CM → ask_for_capability → ModelRouter
+        assert mock_router.execute_routed.call_count == 1, (
+            "ModelRouter.execute_routed() was NOT called. "
+            "The ConversationManager → LLMEngine → ModelRouter chain is broken!"
+        )
+
+        # Verify the response came from ModelRouter (routed path)
+        assert r.response_text == "routed_response", (
+            f"Expected 'routed_response' from ModelRouter, got: {r.response_text!r}"
+        )
+
+        cm.shutdown(timeout_s=2)
