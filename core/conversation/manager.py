@@ -1569,8 +1569,33 @@ class ConversationManager:
         SuggestionHistory lives in SuggestionEngine._history (private attribute).
         PresenceEngine exposes no public accessor for SuggestionEngine or its
         history. Modifying frozen components to add such an accessor is prohibited.
-        The CM-local instance starts with zero dismissal history, which is
-        conservative: it errs toward allowing evaluation rather than silencing.
+
+        Permissiveness classification — PERMISSIVE / STATE-DIVERGENT
+        ------------------------------------------------------------
+        The CM-local instance starts with zero dismissal history.
+
+        This is PERMISSIVE, not conservative.
+
+        SuggestionEngine._history is private and inaccessible through the
+        existing frozen public APIs. CM therefore cannot observe dismissal counts
+        recorded by the real SuggestionEngine history.
+
+        In particular, InterruptionPolicy's repeated-dismissal rule:
+
+            dismissal_count(cooldown_key) >= 2 -> Interruptibility.NEVER
+
+        cannot trigger from the CM-local history unless CM itself records
+        dismissals. Phase 21E-D Slice 1 has no delivery/dismissal feedback loop,
+        so record_dismissed() is intentionally not called by CM.
+
+        Consequence: a suggestion whose cooldown_key has been dismissed 2+ times
+        in the real SuggestionEngine._history will NOT be suppressed by the
+        CM-local InterruptionPolicy call — it may pass G7 and be marked eligible
+        when the real engine would have returned NEVER.
+
+        This is a known architectural limitation. Do NOT claim this is
+        conservative or that it "errs toward safety." It errs toward allowing
+        evaluation (permissive).
         """
         if self._suggestion_history is None:
             try:
@@ -1821,6 +1846,11 @@ class ConversationManager:
                 )
         except Exception as exc:
             log.debug("[CM-D1] delivery_mode check error: %s", exc)
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                suggestion=suggestion,
+                rejection_reason=f"delivery_mode check error: {exc}",
+            )
 
         # ── G7: InterruptionPolicy gate ────────────────────────────────────────
         # Use CURRENT presence state — do NOT hold any CM lock during this call.

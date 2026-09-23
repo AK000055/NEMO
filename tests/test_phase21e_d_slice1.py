@@ -1195,3 +1195,636 @@ class TestD1_18_ExistingTestsUnchanged:
         assert result is not None
         assert hasattr(result, "response_text")
         cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-01: G6 exception path must fail closed
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew01_G6FailClosed:
+    """T-NEW-01: G6 DeliveryMode check failure must reject conservatively."""
+
+    def test_t_new_01_g6_exception_rejects(self):
+        """
+        When the delivery_mode == DeliveryMode.SILENT comparison raises,
+        G6 must return eligible=False.
+        It must NOT fall through to G7.
+        Invariant: eligible=False on any gate failure.
+
+        Strategy: inject a delivery_mode value whose __eq__ raises RuntimeError.
+        G6 code: `if delivery_mode == DeliveryMode.SILENT` — this calls
+        delivery_mode.__eq__(DeliveryMode.SILENT), which raises.
+        The except block must return eligible=False (post C1 fix).
+        """
+        import unittest.mock as um
+
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+
+        # Create a mock delivery_mode whose __eq__ raises
+        bad_mode = um.MagicMock()
+        bad_mode.__eq__ = um.MagicMock(side_effect=RuntimeError("delivery_mode comparison error"))
+
+        # Wrap suggestion to return bad_mode
+        broken_sug = um.MagicMock(wraps=live_sug)
+        broken_sug.is_none.return_value = False
+        broken_sug.is_expired.return_value = False
+        broken_sug.delivery_mode = bad_mode
+        broken_sug.cooldown_key = live_sug.cooldown_key
+        broken_sug.confidence = live_sug.confidence
+        broken_sug.activity_confidence = live_sug.activity_confidence
+
+        presence = _make_presence_mock(suggestion=live_sug, mode=PresenceMode.LIVE)
+        presence.get_suggestion.return_value = broken_sug
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event(priority="HIGH")
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False, (
+            "G6 exception must cause eligible=False (fail-closed), "
+            f"not fall through to G7. Got: {result}"
+        )
+        assert "delivery_mode check error" in result.rejection_reason.lower(), (
+            f"Expected 'delivery_mode check error' in rejection_reason, "
+            f"got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+    def test_t_new_01_g6_getattr_none_does_not_silently_allow(self):
+        """
+        If delivery_mode attribute is missing (getattr returns None),
+        the suggestion is NOT silently marked SILENT — it falls through to G7
+        and gets evaluated normally. This tests the non-exception path where
+        delivery_mode is None (not matching DeliveryMode.SILENT).
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        # Patch getattr to return None for delivery_mode attribute
+        import unittest.mock as um
+        patched_sug = um.MagicMock(wraps=live_sug)
+        # delivery_mode is None — not SILENT — should NOT be rejected at G6
+        patched_sug.delivery_mode = None
+        patched_sug.is_none.return_value = False
+        patched_sug.is_expired.return_value = False
+
+        presence = _make_presence_mock(suggestion=patched_sug, mode=PresenceMode.LIVE)
+        cm = _make_cm_d1(presence=presence)
+        event = _make_suggestion_ready_event(priority="HIGH")
+        result = cm._evaluate_suggestion_eligibility(event)
+        # Should NOT be rejected with "SILENT" in the reason
+        assert "SILENT" not in result.rejection_reason
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-02: G4 — SUGGESTION_NONE sentinel is rejected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew02_G4NoneSentinel:
+    """T-NEW-02: G4 must reject the SUGGESTION_NONE sentinel."""
+
+    def test_t_new_02_none_sentinel_rejected(self):
+        """
+        presence.get_suggestion() returns the real SUGGESTION_NONE sentinel.
+        G4 must detect suggestion.is_none() == True and return eligible=False.
+        """
+        presence = _make_presence_mock(suggestion=SUGGESTION_NONE)
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "NONE" in result.rejection_reason.upper() or \
+               "none" in result.rejection_reason.lower(), (
+            f"Expected rejection_reason to mention NONE sentinel, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-03: G4 — get_suggestion() returns None
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew03_G4ReturnsNone:
+    """T-NEW-03: G4 must reject when presence.get_suggestion() returns None."""
+
+    def test_t_new_03_get_suggestion_none_rejected(self):
+        """
+        presence.get_suggestion() returns None (not SUGGESTION_NONE sentinel).
+        G4 must return eligible=False.
+        """
+        presence = _make_presence_mock(suggestion=None)
+        presence.get_suggestion.return_value = None
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "None" in result.rejection_reason or "none" in result.rejection_reason.lower(), (
+            f"Expected rejection_reason to mention None, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-04: G4 — get_suggestion() raises
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew04_G4Raises:
+    """T-NEW-04: G4 must handle get_suggestion() exceptions and return eligible=False."""
+
+    def test_t_new_04_get_suggestion_raises_rejected(self):
+        """
+        presence.get_suggestion() raises RuntimeError.
+        G4 must catch it, return eligible=False.
+        No exception must escape _evaluate_suggestion_eligibility().
+        """
+        presence = _make_presence_mock()
+        presence.get_suggestion.side_effect = RuntimeError("db unavailable")
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "get_suggestion()" in result.rejection_reason or \
+               "error" in result.rejection_reason.lower(), (
+            f"Expected rejection_reason to mention get_suggestion error, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-05: G3 — no PresenceEngine
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew05_G3NoPresence:
+    """T-NEW-05: G3 must reject when cm._presence is None."""
+
+    def test_t_new_05_no_presence_rejected(self):
+        """
+        cm._presence is set to None after construction.
+        G3 must return eligible=False with reason 'no presence engine'.
+        """
+        cm = _make_cm_d1()
+        cm._presence = None
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "no presence engine" in result.rejection_reason.lower(), (
+            f"Expected 'no presence engine' in rejection_reason, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-06: G1 — wrong event type rejected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew06_G1WrongEventType:
+    """T-NEW-06: G1 must reject events with event_type != SUGGESTION_READY."""
+
+    def test_t_new_06_mode_changed_event_rejected(self):
+        """
+        An event with event_type=MODE_CHANGED must be rejected at G1.
+        """
+        cm = _make_cm_d1()
+        wrong_event = PresenceEvent(
+            event_type=PresenceEventType.MODE_CHANGED,
+            timestamp=time.time(),
+            mode=PresenceMode.LIVE,
+            privacy_level=PrivacyLevel.SAFE,
+            metadata={},
+        )
+        result = cm._evaluate_suggestion_eligibility(wrong_event)
+        assert result.eligible is False
+        assert "unexpected event_type" in result.rejection_reason.lower() or \
+               str(PresenceEventType.MODE_CHANGED) in result.rejection_reason, (
+            f"G1 rejection reason should mention event_type, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+    def test_t_new_06_arbitrary_object_rejected(self):
+        """
+        An arbitrary object with no event_type attribute must be rejected at G1.
+        """
+        cm = _make_cm_d1()
+
+        class _FakeEvent:
+            pass
+
+        result = cm._evaluate_suggestion_eligibility(_FakeEvent())
+        assert result.eligible is False
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-07: G2 — expired suggestion NOT re-queued during WAITING_CONFIRMATION
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew07_G2ExpiredNotRequeued:
+    """T-NEW-07: Expired suggestion must not be re-queued when in WAITING_CONFIRMATION."""
+
+    def test_t_new_07_expired_not_requeued_during_confirmation(self):
+        """
+        session is WAITING_CONFIRMATION AND the live suggestion is expired.
+        G2 must return eligible=False AND must NOT re-queue the event.
+        Queue must remain empty.
+        """
+        expired_sug = _make_live_suggestion(expired=True)
+        presence = _make_presence_mock(suggestion=expired_sug)
+        cm = _make_cm_d1(presence=presence)
+
+        with cm._pending_lock:
+            cm._pending_confirm = _PendingConfirmation(
+                session_id="sess-exp-001",
+                request_text="delete the archive",
+                source="text",
+                voice=False,
+            )
+
+        assert cm._suggestion_queue.empty()
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        # The expired suggestion must NOT be re-queued
+        assert cm._suggestion_queue.empty(), (
+            "Expired suggestion event must NOT be re-queued during WAITING_CONFIRMATION"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-08: Eligible suggestion records into CM-local history
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew08_EligibleRecordsHistory:
+    """T-NEW-08: Eligible suggestion (G8) is recorded in CM-local SuggestionHistory."""
+
+    def test_t_new_08_history_size_increases_after_eligible(self):
+        """
+        After a suggestion passes all gates (eligible=True), the CM-local
+        SuggestionHistory size must increase by one.
+
+        This verifies CM-local bookkeeping ONLY.
+        It does NOT synchronise with SuggestionEngine._history (private, frozen).
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        presence = _make_presence_mock(
+            suggestion=live_sug,
+            mode=PresenceMode.LIVE,
+            privacy=PrivacyLevel.SAFE,
+        )
+        cm = _make_cm_d1(presence=presence)
+
+        # Force eager load of suggestion history
+        hist = cm._get_suggestion_history()
+        assert hist is not None
+        before = hist.size()
+
+        event = _make_suggestion_ready_event(priority="HIGH")
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        if result.eligible:
+            # Drain to trigger record_eligible (drain calls it after eligibility)
+            cm._suggestion_queue.put_nowait(event)
+            cm._drain_suggestion_queue_once()
+            after = cm._get_suggestion_history().size()
+            assert after == before + 1, (
+                f"CM-local history size should have increased by 1: before={before}, after={after}"
+            )
+        else:
+            # If not eligible (e.g. interruptibility NEVER), history unchanged
+            after = hist.size()
+            assert after == before
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-09: Empty queue — drain is a no-op
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew09_EmptyQueueDrainNoOp:
+    """T-NEW-09: _drain_suggestion_queue_once() on an empty queue is safe."""
+
+    def test_t_new_09_empty_queue_no_exception(self):
+        """
+        _drain_suggestion_queue_once() with an empty _suggestion_queue
+        must not raise and must return normally.
+        """
+        cm = _make_cm_d1()
+        assert cm._suggestion_queue.empty()
+
+        # Must not raise
+        cm._drain_suggestion_queue_once()
+
+        # Queue remains empty
+        assert cm._suggestion_queue.empty()
+        cm.shutdown(timeout_s=2)
+
+    def test_t_new_09_empty_queue_fast_return(self):
+        """Drain on empty queue completes within 50ms (no blocking)."""
+        cm = _make_cm_d1()
+        t0 = time.perf_counter()
+        cm._drain_suggestion_queue_once()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 50, f"Drain on empty queue took {elapsed_ms:.1f}ms"
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-10: History lazy-load returns same instance
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew10_HistoryLazyLoad:
+    """T-NEW-10: _get_suggestion_history() must return the same object on repeated calls."""
+
+    def test_t_new_10_same_instance_on_repeated_calls(self):
+        """
+        Calling _get_suggestion_history() twice must return the identical
+        SuggestionHistory object (no duplicate instances created).
+        """
+        cm = _make_cm_d1()
+        hist1 = cm._get_suggestion_history()
+        hist2 = cm._get_suggestion_history()
+        assert hist1 is hist2, (
+            "_get_suggestion_history() must return the same instance on every call"
+        )
+        cm.shutdown(timeout_s=2)
+
+    def test_t_new_10_history_none_before_first_call(self):
+        """
+        _suggestion_history is None at construction time (lazy-loaded).
+        After _get_suggestion_history() is called, it must be set.
+        """
+        cm = _make_cm_d1()
+        assert cm._suggestion_history is None, (
+            "_suggestion_history must be None before first _get_suggestion_history() call"
+        )
+        hist = cm._get_suggestion_history()
+        assert hist is not None
+        assert cm._suggestion_history is hist
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-11: Priority — CRITICAL selected over HIGH and LOW
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew11_CriticalPrioritySelected:
+    """T-NEW-11: CRITICAL priority event must be selected over HIGH and LOW."""
+
+    def test_t_new_11_critical_selected(self):
+        """
+        Queue: [HIGH, CRITICAL, LOW].
+        After _drain_suggestion_queue_once(), CRITICAL must be selected
+        (not re-queued). HIGH and LOW must be re-queued (if capacity permits).
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        presence = _make_presence_mock(
+            suggestion=live_sug,
+            mode=PresenceMode.LIVE,
+            privacy=PrivacyLevel.SAFE,
+        )
+        cm = _make_cm_d1(presence=presence)
+
+        high_event = PresenceEvent(
+            event_type=PresenceEventType.SUGGESTION_READY,
+            timestamp=time.time(),
+            metadata={"priority": "HIGH", "suggestion_type": "OFFER_DEBUGGING_HELP",
+                      "confidence": 0.85, "delivery_mode": "VOICE", "task_id": "high"},
+        )
+        critical_event = PresenceEvent(
+            event_type=PresenceEventType.SUGGESTION_READY,
+            timestamp=time.time(),
+            metadata={"priority": "CRITICAL", "suggestion_type": "OFFER_DEBUGGING_HELP",
+                      "confidence": 0.92, "delivery_mode": "VOICE", "task_id": "critical"},
+        )
+        low_event = PresenceEvent(
+            event_type=PresenceEventType.SUGGESTION_READY,
+            timestamp=time.time(),
+            metadata={"priority": "LOW", "suggestion_type": "OFFER_DEBUGGING_HELP",
+                      "confidence": 0.60, "delivery_mode": "VOICE", "task_id": "low"},
+        )
+
+        cm._suggestion_queue.put_nowait(high_event)
+        cm._suggestion_queue.put_nowait(critical_event)
+        cm._suggestion_queue.put_nowait(low_event)
+
+        cm._drain_suggestion_queue_once()
+
+        remaining = []
+        while not cm._suggestion_queue.empty():
+            try:
+                remaining.append(cm._suggestion_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        remaining_priorities = [e.metadata.get("priority") for e in remaining]
+        assert "CRITICAL" not in remaining_priorities, (
+            f"CRITICAL was not selected — it should not remain. Remaining: {remaining_priorities}"
+        )
+        # HIGH and LOW must be present (queue has capacity — 3 events, maxsize=4)
+        assert "HIGH" in remaining_priorities, f"HIGH should be re-queued. Remaining: {remaining_priorities}"
+        assert "LOW" in remaining_priorities, f"LOW should be re-queued. Remaining: {remaining_priorities}"
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-12: G7 — get_state() raises → conservative reject
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew12_GetStateRaises:
+    """T-NEW-12: G7 must return eligible=False when presence.get_state() raises."""
+
+    def test_t_new_12_get_state_raises_rejected(self):
+        """
+        presence.get_state() raises RuntimeError.
+        G7 must catch the exception and return eligible=False.
+        No exception must escape _evaluate_suggestion_eligibility().
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        presence = _make_presence_mock(suggestion=live_sug, mode=PresenceMode.LIVE)
+        presence.get_state.side_effect = RuntimeError("state monitor offline")
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "get_state()" in result.rejection_reason or \
+               "error" in result.rejection_reason.lower(), (
+            f"Expected rejection_reason to mention get_state error, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-13: Re-queue overflow — no exception, queue never exceeds maxsize
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew13_RequeueOverflow:
+    """T-NEW-13: Re-queuing on a full queue must not raise and must not exceed maxsize."""
+
+    def test_t_new_13_requeue_overflow_safe(self):
+        """
+        Fill the queue to maxsize (4), then call drain.
+        Drain selects one event, tries to re-queue 3 others into a full queue.
+        Expected: no exception, queue size stays at <= maxsize.
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        presence = _make_presence_mock(
+            suggestion=live_sug,
+            mode=PresenceMode.LIVE,
+            privacy=PrivacyLevel.SAFE,
+        )
+        cm = _make_cm_d1(presence=presence)
+
+        # Fill to maxsize (all same priority to avoid starvation concerns)
+        for _ in range(_SUGGESTION_QUEUE_MAXSIZE):
+            cm._suggestion_queue.put_nowait(_make_suggestion_ready_event(priority="MEDIUM"))
+
+        assert cm._suggestion_queue.full()
+
+        # Must not raise
+        cm._drain_suggestion_queue_once()
+
+        # Queue must not exceed maxsize
+        assert cm._suggestion_queue.qsize() <= _SUGGESTION_QUEUE_MAXSIZE, (
+            f"Queue exceeded maxsize after requeue overflow: {cm._suggestion_queue.qsize()}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-14: Full priority ordering — CRITICAL selected over all others
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew14_FullPriorityOrdering:
+    """T-NEW-14: CRITICAL must be selected when all 5 priority levels are queued."""
+
+    def test_t_new_14_critical_beats_all(self):
+        """
+        Queue: [NONE, LOW, MEDIUM, HIGH, CRITICAL] — but maxsize=4, so only
+        4 can be queued. Use the top 4: [LOW, MEDIUM, HIGH, CRITICAL].
+        After drain, CRITICAL must be selected (not re-queued).
+        """
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+        presence = _make_presence_mock(
+            suggestion=live_sug,
+            mode=PresenceMode.LIVE,
+            privacy=PrivacyLevel.SAFE,
+        )
+        cm = _make_cm_d1(presence=presence)
+
+        for priority in ["LOW", "MEDIUM", "HIGH", "CRITICAL"]:
+            evt = PresenceEvent(
+                event_type=PresenceEventType.SUGGESTION_READY,
+                timestamp=time.time(),
+                metadata={"priority": priority, "suggestion_type": "OFFER_DEBUGGING_HELP",
+                          "confidence": 0.85, "delivery_mode": "VOICE", "task_id": priority.lower()},
+            )
+            cm._suggestion_queue.put_nowait(evt)
+
+        assert cm._suggestion_queue.full()
+
+        cm._drain_suggestion_queue_once()
+
+        remaining = []
+        while not cm._suggestion_queue.empty():
+            try:
+                remaining.append(cm._suggestion_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        remaining_priorities = [e.metadata.get("priority") for e in remaining]
+        assert "CRITICAL" not in remaining_priorities, (
+            f"CRITICAL should have been selected and consumed, not re-queued. "
+            f"Remaining: {remaining_priorities}"
+        )
+        cm.shutdown(timeout_s=2)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-NEW-15: G5 — is_expired() raises → conservative reject
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTNew15_IsExpiredRaises:
+    """T-NEW-15: G5 must return eligible=False when suggestion.is_expired() raises."""
+
+    def test_t_new_15_is_expired_raises_rejected(self):
+        """
+        suggestion.is_expired() raises AttributeError.
+        G5 must catch it and return eligible=False.
+        No exception must escape _evaluate_suggestion_eligibility().
+        """
+        import unittest.mock as um
+
+        live_sug = _make_live_suggestion(
+            delivery_mode=DeliveryMode.VOICE,
+            confidence=0.85,
+            activity_confidence=0.75,
+            activity_type=ActivityType.CODING,
+        )
+
+        # Wrap suggestion so is_expired() raises
+        broken_sug = um.MagicMock(wraps=live_sug)
+        broken_sug.is_none.return_value = False
+        broken_sug.is_expired.side_effect = AttributeError("expires_at missing")
+        broken_sug.delivery_mode = live_sug.delivery_mode
+        broken_sug.cooldown_key = live_sug.cooldown_key
+        broken_sug.confidence = live_sug.confidence
+        broken_sug.activity_confidence = live_sug.activity_confidence
+
+        presence = _make_presence_mock(suggestion=live_sug, mode=PresenceMode.LIVE)
+        presence.get_suggestion.return_value = broken_sug
+        cm = _make_cm_d1(presence=presence)
+
+        event = _make_suggestion_ready_event()
+        result = cm._evaluate_suggestion_eligibility(event)
+
+        assert result.eligible is False
+        assert "expiry check error" in result.rejection_reason.lower() or \
+               "error" in result.rejection_reason.lower(), (
+            f"Expected rejection_reason to mention expiry error, got: {result.rejection_reason!r}"
+        )
+        cm.shutdown(timeout_s=2)
