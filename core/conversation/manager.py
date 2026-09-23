@@ -139,6 +139,34 @@ _RESPONSE_DEADLINE_S: float   = 90.0    # seconds — after this, result is aban
 
 _SUGGESTION_QUEUE_MAXSIZE: int = 4       # bounded suggestion event buffer
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 21E-D Slice 1 — Suggestion eligibility result (internal only)
+# ─────────────────────────────────────────────────────────────────────────────
+# This is an INTERNAL advisory result only.
+# It does NOT trigger delivery, TTS, confirmation, or execution.
+# SUGGESTION_READY does NOT mean permission to speak or interrupt.
+# Delivery decisions are deferred to future slices.
+
+@dataclass(frozen=True)
+class _SuggestionEligibilityResult:
+    """
+    Internal advisory result of a single suggestion eligibility evaluation.
+
+    Phase 21E-D Slice 1 produces this only — no delivery occurs.
+
+    Fields
+    ------
+    eligible         : True iff the suggestion passed all eligibility gates.
+    suggestion       : The candidate Suggestion object (may be SUGGESTION_NONE).
+    rejection_reason : Human-readable reason when eligible=False.
+    interruptibility : Interruptibility level from InterruptionPolicy
+                       (Interruptibility.NEVER when not eligible).
+    """
+    eligible         : bool = False
+    suggestion       : Any  = None   # Suggestion | SUGGESTION_NONE
+    rejection_reason : str  = ""
+    interruptibility : Any  = None   # Interruptibility enum value
+
 # Conversational intents: LLMEngine path (ask_for_capability → ModelRouter in AUTO mode).
 # All other intents: AgentController executable path.
 #
@@ -364,6 +392,23 @@ class ConversationManager:
         )
         self._subscribed_to_presence = False
 
+        # Phase 21E-D Slice 1: CM-local SuggestionHistory for InterruptionPolicy.
+        #
+        # Design note: SuggestionHistory is owned by SuggestionEngine._history
+        # (frozen, private). PresenceEngine exposes no public accessor for it.
+        # Modifying frozen components to expose history is prohibited.
+        #
+        # Therefore CM maintains its own SuggestionHistory used ONLY for
+        # compute_interruptibility(). It starts fresh — it does not reflect
+        # dismissals that occurred before this CM was constructed or via
+        # PresenceEngine directly. This is conservative: zero prior dismissals
+        # means fewer NEVER suppressions from the dismissal-count rule,
+        # which is acceptable (errs toward allowing evaluation, not silencing).
+        # CM will record eligible suggestions into this history via
+        # _evaluate_suggestion_eligibility() so future evaluations in this
+        # session benefit from the accumulated record.
+        self._suggestion_history: Any = None  # Lazy-loaded (SuggestionHistory)
+
         log.debug("[CM] ConversationManager initialised.")
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -580,6 +625,10 @@ class ConversationManager:
             try:
                 req = self._request_queue.get(timeout=_WORKER_QUEUE_GET_TIMEOUT)
             except queue.Empty:
+                # No user turn pending. Opportunistically evaluate one queued
+                # suggestion using CURRENT state. This is the only consumption
+                # point — no new thread, no new queue, no new engine.
+                self._drain_suggestion_queue_once()
                 continue
 
             if req is None:  # sentinel → shutdown
@@ -1491,6 +1540,340 @@ class ConversationManager:
             privacy_level=privacy_level_str,
             session_id=session_id,
             request_id=request_id or uuid.uuid4().hex,
+        )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 1 — Proactive Suggestion Eligibility Pipeline
+    #
+    # Safety invariants (ALL must hold at every code path):
+    # 1. PresenceEngine remains advisory only. SUGGESTION_READY is not permission
+    #    to speak, interrupt, execute, or confirm.
+    # 2. No LLM, ModelRouter, CSE, or AgentController is called.
+    # 3. No VoiceAdapter, VoiceEngine, or TTS is called.
+    # 4. No new thread, daemon, or secondary queue is created.
+    # 5. WAITING_CONFIRMATION and WAITING_CLARIFICATION states are never mutated.
+    # 6. No lock held while calling external/frozen subsystems.
+    # 7. All eligibility is determined using CURRENT state at evaluation time.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _get_suggestion_history(self) -> Any:
+        """
+        Lazy-load CM-local SuggestionHistory for compute_interruptibility().
+
+        This instance is owned by ConversationManager and is separate from
+        the SuggestionHistory inside SuggestionEngine (frozen, inaccessible).
+        It is used ONLY to satisfy InterruptionPolicy.compute_interruptibility()
+        and to record suggestions that CM considers eligible in this session.
+
+        Why a separate instance?
+        SuggestionHistory lives in SuggestionEngine._history (private attribute).
+        PresenceEngine exposes no public accessor for SuggestionEngine or its
+        history. Modifying frozen components to add such an accessor is prohibited.
+        The CM-local instance starts with zero dismissal history, which is
+        conservative: it errs toward allowing evaluation rather than silencing.
+        """
+        if self._suggestion_history is None:
+            try:
+                from core.presence.suggestion_history import SuggestionHistory
+                self._suggestion_history = SuggestionHistory()
+            except Exception as exc:
+                log.debug("[CM] Could not load SuggestionHistory: %s", exc)
+        return self._suggestion_history
+
+    def _drain_suggestion_queue_once(self) -> None:
+        """
+        Retrieve all currently queued suggestion events, select at most ONE
+        candidate by highest priority, evaluate its eligibility using CURRENT
+        state, and re-queue the rest.
+
+        Called by _worker_loop on each idle poll (queue.Empty on _request_queue).
+        MUST NOT block — uses get_nowait() throughout.
+
+        Priority selection
+        ------------------
+        SuggestionPriority is declared in ascending order:
+            NONE < LOW < MEDIUM < HIGH < CRITICAL  (by enum declaration index)
+        String comparison does not reflect this order, so we use the list index.
+        This is the "existing contract" established by SuggestionPriority.from_confidence().
+        If SuggestionPriority is unavailable, queue order (FIFO) is preserved.
+
+        Safety
+        ------
+        - Does NOT deliver, speak, or execute anything.
+        - WAITING_CONFIRMATION / WAITING_CLARIFICATION prevents processing;
+          non-expired events are re-queued rather than lost.
+        - No lock held while calling InterruptionPolicy or PresenceEngine.
+        - At most one suggestion is evaluated per call cycle.
+        """
+        # Drain all currently queued events (non-blocking)
+        pending: List[Any] = []
+        while True:
+            try:
+                pending.append(self._suggestion_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        if not pending:
+            return
+
+        # Priority ordering: use enum declaration index (ascending = better)
+        _priority_order: List[str] = ["NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
+
+        def _priority_rank(evt: Any) -> int:
+            """Higher rank = higher priority."""
+            try:
+                from core.presence.suggestion_models import SuggestionPriority
+                # Try to read priority from the event metadata first
+                meta = getattr(evt, "metadata", {}) or {}
+                pstr = meta.get("priority", "")
+                if not pstr:
+                    # Fall back to live suggestion
+                    if self._presence is not None:
+                        sug = self._presence.get_suggestion()
+                        pstr = str(getattr(sug, "priority", "NONE"))
+                try:
+                    return _priority_order.index(pstr)
+                except ValueError:
+                    return 0
+            except Exception:
+                return 0
+
+        # Select the event with the highest priority rank.
+        # Stable sort preserves FIFO order within equal priority.
+        if len(pending) > 1:
+            pending.sort(key=_priority_rank, reverse=True)
+
+        selected = pending[0]
+        remainder = pending[1:]
+
+        # Re-queue remaining events (bounded; silently drop if full)
+        for evt in remainder:
+            try:
+                self._suggestion_queue.put_nowait(evt)
+            except queue.Full:
+                log.debug("[CM-D1] Re-queue overflow — dropping lower-priority event.")
+
+        # Evaluate the selected candidate
+        try:
+            result = self._evaluate_suggestion_eligibility(selected)
+            if result.eligible:
+                log.debug(
+                    "[CM-D1] Eligible suggestion: type=%s, priority=%s, "
+                    "mode=%s, interruptibility=%s",
+                    getattr(result.suggestion, "suggestion_type", "?"),
+                    getattr(result.suggestion, "priority", "?"),
+                    getattr(result.suggestion, "delivery_mode", "?"),
+                    result.interruptibility,
+                )
+                # Record eligible in CM-local history for future interruptibility
+                hist = self._get_suggestion_history()
+                if hist is not None and result.suggestion is not None:
+                    try:
+                        hist.record_eligible(result.suggestion)
+                    except Exception as exc:
+                        log.debug("[CM-D1] history.record_eligible error: %s", exc)
+            else:
+                log.debug("[CM-D1] Suggestion rejected: %s", result.rejection_reason)
+        except Exception as exc:
+            log.debug("[CM-D1] _drain_suggestion_queue_once error: %s", exc)
+
+    def _evaluate_suggestion_eligibility(self, event: Any) -> "_SuggestionEligibilityResult":
+        """
+        Evaluate whether a queued suggestion event passes all eligibility gates.
+
+        Contract
+        --------
+        - event : A PresenceEvent (event_type == SUGGESTION_READY) received from
+                  PresenceEngine.subscribe() via EventMonitor.
+                  The PresenceEvent does NOT embed the Suggestion object directly;
+                  the live Suggestion is retrieved via presence.get_suggestion().
+        - Returns _SuggestionEligibilityResult (eligible=False on any failure).
+        - Does NOT deliver, speak, confirm, or execute.
+        - No LLM, ModelRouter, CSE, AgentController calls.
+        - No TTS, VoiceAdapter, VoiceEngine calls.
+        - No lock held while calling external subsystems.
+
+        Gates (in order)
+        ----------------
+        G1. Event type check: only SUGGESTION_READY events are evaluated.
+        G2. Session state gate: WAITING_CONFIRMATION / WAITING_CLARIFICATION
+            prevents eligibility. Expired suggestions are dropped; live ones
+            are re-queued rather than lost.
+        G3. Presence check: self._presence must be set.
+        G4. Suggestion retrieval: self._presence.get_suggestion() must return
+            a non-None, non-NONE suggestion.
+        G5. Expiry check: suggestion.is_expired() → reject.
+        G6. Delivery mode: SILENT → reject from user-facing eligibility.
+        G7. InterruptionPolicy: NEVER → reject.
+        G8. Eligible. Record advisory result (no delivery).
+        """
+        from core.presence.models import PresenceEventType
+
+        # ── G1: Only process SUGGESTION_READY events ──────────────────────────
+        event_type = getattr(event, "event_type", None)
+        if event_type != PresenceEventType.SUGGESTION_READY:
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                rejection_reason=f"unexpected event_type={event_type!r}",
+            )
+
+        # ── G2: Session state gate ─────────────────────────────────────────────
+        # Do NOT hold _pending_lock or any CM lock while calling external systems.
+        # Read pending state under lock, release lock before doing anything else.
+        with self._pending_lock:
+            in_confirmation   = self._pending_confirm is not None
+            in_clarification  = self._pending_clarify is not None
+
+        if in_confirmation or in_clarification:
+            # Do not silently drop: attempt to re-queue if not expired.
+            # We must first get the suggestion to check expiry.
+            live_suggestion = None
+            if self._presence is not None:
+                try:
+                    live_suggestion = self._presence.get_suggestion()
+                except Exception:
+                    pass
+
+            # Check expiry only if we have a real suggestion
+            is_expired = False
+            if live_suggestion is not None and not getattr(live_suggestion, "is_none", lambda: True)():
+                try:
+                    is_expired = live_suggestion.is_expired()
+                except Exception:
+                    is_expired = False
+
+            if not is_expired:
+                # Retain in queue — do NOT alter user's confirmation/clarification state
+                try:
+                    self._suggestion_queue.put_nowait(event)
+                except queue.Full:
+                    pass  # queue still full — drop; bounded by design
+
+            state_label = "WAITING_CONFIRMATION" if in_confirmation else "WAITING_CLARIFICATION"
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                rejection_reason=f"session in {state_label}",
+            )
+
+        # ── G3: Presence engine must be available ──────────────────────────────
+        if self._presence is None:
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                rejection_reason="no presence engine",
+            )
+
+        # ── G4: Retrieve live Suggestion — NOT from event.metadata ────────────
+        # PresenceEvent embeds only metadata strings, not the Suggestion object.
+        # The authoritative live Suggestion is held by SuggestionEngine and
+        # exposed via PresenceEngine.get_suggestion().
+        try:
+            suggestion = self._presence.get_suggestion()
+        except Exception as exc:
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                rejection_reason=f"get_suggestion() error: {exc}",
+            )
+
+        if suggestion is None:
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                rejection_reason="get_suggestion() returned None",
+            )
+
+        # Reject SUGGESTION_NONE sentinel
+        try:
+            if suggestion.is_none():
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason="suggestion is NONE sentinel",
+                )
+        except Exception:
+            pass  # is_none() unavailable — continue; we check expiry next
+
+        # ── G5: Expiry check ───────────────────────────────────────────────────
+        try:
+            if suggestion.is_expired():
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason="suggestion expired",
+                )
+        except Exception as exc:
+            # expires_at unavailable — conservative reject
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                suggestion=suggestion,
+                rejection_reason=f"expiry check error: {exc}",
+            )
+
+        # ── G6: Delivery mode gate ─────────────────────────────────────────────
+        # SILENT suggestions are not user-delivery eligible.
+        # No delivery, TTS, or text output occurs here regardless.
+        try:
+            from core.presence.suggestion_models import DeliveryMode
+            delivery_mode = getattr(suggestion, "delivery_mode", None)
+            if delivery_mode == DeliveryMode.SILENT:
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason="delivery_mode=SILENT",
+                )
+        except Exception as exc:
+            log.debug("[CM-D1] delivery_mode check error: %s", exc)
+
+        # ── G7: InterruptionPolicy gate ────────────────────────────────────────
+        # Use CURRENT presence state — do NOT hold any CM lock during this call.
+        try:
+            from core.presence import interruption_policy
+            from core.presence.opportunity_models import Interruptibility
+
+            try:
+                presence_state = self._presence.get_state()
+            except Exception as exc:
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason=f"get_state() error: {exc}",
+                )
+
+            hist = self._get_suggestion_history()
+            if hist is None:
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason="SuggestionHistory unavailable",
+                )
+
+            interruptibility = interruption_policy.compute_interruptibility(
+                suggestion=suggestion,
+                state=presence_state,
+                history=hist,
+                config=None,
+            )
+
+            if interruptibility == Interruptibility.NEVER:
+                return _SuggestionEligibilityResult(
+                    eligible=False,
+                    suggestion=suggestion,
+                    rejection_reason="InterruptionPolicy=NEVER",
+                    interruptibility=interruptibility,
+                )
+
+        except Exception as exc:
+            return _SuggestionEligibilityResult(
+                eligible=False,
+                suggestion=suggestion,
+                rejection_reason=f"InterruptionPolicy error: {exc}",
+            )
+
+        # ── G8: Eligible ───────────────────────────────────────────────────────
+        # Advisory result only. No delivery, TTS, confirmation, or execution.
+        return _SuggestionEligibilityResult(
+            eligible=True,
+            suggestion=suggestion,
+            rejection_reason="",
+            interruptibility=interruptibility,
         )
 
 
