@@ -224,6 +224,54 @@ class PresenceEngine:
             from core.presence.suggestion_models import SUGGESTION_NONE
             return SUGGESTION_NONE
 
+    def dismiss(self, cooldown_key: str) -> None:
+        """Record user dismissal into the authoritative SuggestionHistory.
+
+        Delegates to SuggestionEngine.dismiss() which records the dismissal
+        with escalating cooldown in the authoritative SuggestionHistory.
+
+        Phase 21E-D Slice 2A — Authoritative History Bridge.
+
+        This method is exception-safe: if the underlying SuggestionEngine is
+        unavailable or raises, the error is logged and the caller is not
+        affected.
+
+        Parameters
+        ----------
+        cooldown_key : str
+            The suggestion cooldown key to dismiss (e.g. ``"CODING:BREAK"``).
+        """
+        try:
+            se = self._get_suggestion_engine()
+            se.dismiss(cooldown_key)
+        except Exception as exc:
+            log.debug("[PRESENCE] dismiss() error: %s", exc)
+
+    def accept(self, cooldown_key: str) -> None:
+        """Record user acceptance into the authoritative SuggestionHistory.
+
+        Delegates to SuggestionEngine.accept() which records the acceptance
+        in the authoritative SuggestionHistory.  Currently a no-op in the
+        underlying history (accepted suggestions do not add extra cooldown),
+        but the write path is established for future use.
+
+        Phase 21E-D Slice 2A — Authoritative History Bridge.
+
+        This method is exception-safe: if the underlying SuggestionEngine is
+        unavailable or raises, the error is logged and the caller is not
+        affected.
+
+        Parameters
+        ----------
+        cooldown_key : str
+            The suggestion cooldown key to accept.
+        """
+        try:
+            se = self._get_suggestion_engine()
+            se.accept(cooldown_key)
+        except Exception as exc:
+            log.debug("[PRESENCE] accept() error: %s", exc)
+
     def status(self) -> Dict:
         s = self.get_state()
         d = {
