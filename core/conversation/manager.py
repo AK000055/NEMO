@@ -167,6 +167,144 @@ class _SuggestionEligibilityResult:
     rejection_reason : str  = ""
     interruptibility : Any  = None   # Interruptibility enum value
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 21E-D Slice 2B — Suggestion delivery state infrastructure
+# ─────────────────────────────────────────────────────────────────────────────
+# These types live in ConversationManager, NOT in frozen presence/* components.
+# No delivery, TTS, LLM, AgentController, or execution occurs in Slice 2B.
+# This is infrastructure only — the state machine and data structures required
+# for later slices to implement actual suggestion delivery.
+
+import enum as _enum  # local alias to avoid polluting module namespace
+
+
+class _SuggestionDeliveryState(_enum.Enum):
+    """
+    Delivery lifecycle for a proactive suggestion tracked by ConversationManager.
+
+    Lifecycle::
+
+        INFERRED → ELIGIBLE → AUTHORIZED → PRESENTATION_PENDING → PRESENTED
+                                                                        │
+                                                   ┌──────────┬────────┤
+                                                   ▼          ▼        ▼
+                                               ACCEPTED   DISMISSED  ABANDONED
+                                                              ▲
+                                                              │
+                                                           EXPIRED
+
+    Terminal states: ACCEPTED, DISMISSED, ABANDONED, EXPIRED.
+    Once a suggestion reaches a terminal state it MUST NOT be resurrected.
+    """
+    INFERRED             = "inferred"
+    ELIGIBLE             = "eligible"
+    AUTHORIZED           = "authorized"
+    PRESENTATION_PENDING = "presentation_pending"
+    PRESENTED            = "presented"
+    ACCEPTED             = "accepted"
+    DISMISSED            = "dismissed"
+    ABANDONED            = "abandoned"
+    EXPIRED              = "expired"
+
+
+# Terminal states — once entered, no further transitions are allowed.
+_TERMINAL_DELIVERY_STATES: frozenset = frozenset({
+    _SuggestionDeliveryState.ACCEPTED,
+    _SuggestionDeliveryState.DISMISSED,
+    _SuggestionDeliveryState.ABANDONED,
+    _SuggestionDeliveryState.EXPIRED,
+})
+
+# Valid forward transitions. Any transition NOT listed here is invalid.
+_VALID_DELIVERY_TRANSITIONS: Dict[_SuggestionDeliveryState, frozenset] = {
+    _SuggestionDeliveryState.INFERRED: frozenset({
+        _SuggestionDeliveryState.ELIGIBLE,
+        _SuggestionDeliveryState.EXPIRED,
+        _SuggestionDeliveryState.ABANDONED,
+    }),
+    _SuggestionDeliveryState.ELIGIBLE: frozenset({
+        _SuggestionDeliveryState.AUTHORIZED,
+        _SuggestionDeliveryState.EXPIRED,
+        _SuggestionDeliveryState.ABANDONED,
+    }),
+    _SuggestionDeliveryState.AUTHORIZED: frozenset({
+        _SuggestionDeliveryState.PRESENTATION_PENDING,
+        _SuggestionDeliveryState.EXPIRED,
+        _SuggestionDeliveryState.ABANDONED,
+    }),
+    _SuggestionDeliveryState.PRESENTATION_PENDING: frozenset({
+        _SuggestionDeliveryState.PRESENTED,
+        _SuggestionDeliveryState.EXPIRED,
+        _SuggestionDeliveryState.ABANDONED,
+    }),
+    _SuggestionDeliveryState.PRESENTED: frozenset({
+        _SuggestionDeliveryState.ACCEPTED,
+        _SuggestionDeliveryState.DISMISSED,
+        _SuggestionDeliveryState.ABANDONED,
+        _SuggestionDeliveryState.EXPIRED,
+    }),
+    # Terminal states — no outgoing transitions.
+    _SuggestionDeliveryState.ACCEPTED:  frozenset(),
+    _SuggestionDeliveryState.DISMISSED: frozenset(),
+    _SuggestionDeliveryState.ABANDONED: frozenset(),
+    _SuggestionDeliveryState.EXPIRED:   frozenset(),
+}
+
+
+@dataclass
+class _SuggestionDeliveryContext:
+    """
+    Bounded context for a pending suggestion delivery tracked by ConversationManager.
+
+    At most ONE instance exists at a time (stored as CM._pending_suggestion_ctx).
+    Protected by CM._pending_suggestion_lock.
+
+    Fields
+    ------
+    suggestion_id   : Unique identity for duplicate detection (cooldown_key + timestamp).
+    cooldown_key    : Authoritative cooldown_key from the Suggestion.
+    state           : Current delivery lifecycle state.
+    created_at      : Timestamp when context was created (monotonic for ordering).
+    delivered_at    : Timestamp when presentation occurred (0.0 if not yet presented).
+    delivery_mode   : "text" or "voice" — how the suggestion should be delivered.
+    expires_at      : Absolute expiry time — after which the suggestion is stale.
+    session_id      : Session that owns this context — stale if session rotates.
+    """
+    suggestion_id : str
+    cooldown_key  : str
+    state         : _SuggestionDeliveryState = _SuggestionDeliveryState.INFERRED
+    created_at    : float = field(default_factory=time.time)
+    delivered_at  : float = 0.0
+    delivery_mode : str   = "text"    # "text" | "voice"
+    expires_at    : float = 0.0       # 0.0 = no expiry
+    session_id    : str   = ""
+
+
+def _is_valid_delivery_transition(
+    current: _SuggestionDeliveryState,
+    target:  _SuggestionDeliveryState,
+) -> bool:
+    """
+    Return True iff transitioning from *current* to *target* is valid.
+
+    Rules:
+    1. Terminal states have no outgoing transitions (cannot be resurrected).
+    2. Only transitions listed in _VALID_DELIVERY_TRANSITIONS are allowed.
+    3. Self-transitions (current == target) are NOT allowed (no-op should be
+       handled by the caller before reaching this function).
+    """
+    if current == target:
+        return False
+    if current in _TERMINAL_DELIVERY_STATES:
+        return False
+    return target in _VALID_DELIVERY_TRANSITIONS.get(current, frozenset())
+
+
+# Suggestion expiry default — 120 seconds from creation.
+_SUGGESTION_EXPIRY_DEFAULT_S: float = 120.0
+
+
 # Conversational intents: LLMEngine path (ask_for_capability → ModelRouter in AUTO mode).
 # All other intents: AgentController executable path.
 #
@@ -409,6 +547,36 @@ class ConversationManager:
         # session benefit from the accumulated record.
         self._suggestion_history: Any = None  # Lazy-loaded (SuggestionHistory)
 
+        # Phase 21E-D Slice 2B: Suggestion delivery state infrastructure.
+        #
+        # At most ONE pending suggestion at a time. Protected by
+        # _pending_suggestion_lock (threading.Lock), following the same
+        # pattern as _pending_lock for confirmation/clarification.
+        #
+        # _pending_suggestion_ctx:
+        #     _SuggestionDeliveryContext or None.
+        #     Tracks the delivery lifecycle of a single suggestion.
+        #     Mutually exclusive with _pending_confirm in later slices
+        #     (G2 gate prevents delivery during confirmation).
+        #
+        # _pending_suggestion_text:
+        #     The human-readable suggestion text to present.
+        #     Set when a suggestion reaches PRESENTATION_PENDING.
+        #     Cleared with _pending_suggestion_ctx.
+        #
+        # _last_presented_suggestion_id:
+        #     The suggestion_id of the last suggestion that reached
+        #     PRESENTED state. Used for duplicate detection: if a new
+        #     suggestion has the same suggestion_id, it is silently
+        #     skipped (NOT treated as a dismissal).
+        #
+        # No new thread, no new daemon, no new queue beyond Slice 1.
+        # No LLM, no TTS, no AgentController, no delivery.
+        self._pending_suggestion_ctx:  Optional[_SuggestionDeliveryContext] = None
+        self._pending_suggestion_text: Optional[str] = None
+        self._pending_suggestion_lock = threading.Lock()
+        self._last_presented_suggestion_id: Optional[str] = None
+
         log.debug("[CM] ConversationManager initialised.")
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -471,6 +639,11 @@ class ConversationManager:
         with self._pending_lock:
             self._pending_confirm = None
             self._pending_clarify = None
+
+        # Clear pending suggestion delivery state (Slice 2B)
+        with self._pending_suggestion_lock:
+            self._pending_suggestion_ctx  = None
+            self._pending_suggestion_text = None
 
         self._started = False
         log.debug("[CM] Shutdown complete.")
@@ -1386,6 +1559,10 @@ class ConversationManager:
                 with self._pending_lock:
                     self._pending_confirm = None
                     self._pending_clarify = None
+                # Clear pending suggestion delivery state (Slice 2B)
+                with self._pending_suggestion_lock:
+                    self._pending_suggestion_ctx  = None
+                    self._pending_suggestion_text = None
                 log.debug("[CM] Session rotated (%s → %s) — generation bumped.", last_id[:8], new_id[:8])
 
             return session
@@ -1500,6 +1677,184 @@ class ConversationManager:
     def _increment_generation(self) -> None:
         with self._gen_lock:
             self._generation += 1
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2B — Suggestion delivery state management
+    #
+    # Infrastructure only — no delivery, TTS, LLM, or AgentController calls.
+    # These methods manage the bounded _pending_suggestion_ctx lifecycle.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _try_transition_suggestion(
+        self,
+        target: _SuggestionDeliveryState,
+    ) -> bool:
+        """
+        Attempt to transition the pending suggestion to *target* state.
+
+        Returns True if the transition succeeded. Returns False (safe failure)
+        if:
+        - There is no pending suggestion context.
+        - The transition is invalid (per _is_valid_delivery_transition).
+        - The suggestion has expired (lazy expiry evaluation).
+
+        Thread-safe: acquires _pending_suggestion_lock internally.
+        Does NOT call any external subsystem (no lock-during-call violations).
+        """
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return False
+
+            # Lazy expiry check before attempting transition
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                if ctx.state not in _TERMINAL_DELIVERY_STATES:
+                    ctx.state = _SuggestionDeliveryState.EXPIRED
+                    log.debug(
+                        "[CM-2B] Suggestion %s expired (was %s).",
+                        ctx.suggestion_id[:16], ctx.state.value,
+                    )
+                return False
+
+            if not _is_valid_delivery_transition(ctx.state, target):
+                log.debug(
+                    "[CM-2B] Invalid transition %s -> %s for %s.",
+                    ctx.state.value, target.value, ctx.suggestion_id[:16],
+                )
+                return False
+
+            ctx.state = target
+            if target == _SuggestionDeliveryState.PRESENTED:
+                ctx.delivered_at = time.time()
+                self._last_presented_suggestion_id = ctx.suggestion_id
+            return True
+
+    def _create_suggestion_delivery_ctx(
+        self,
+        cooldown_key: str,
+        delivery_mode: str,
+        expires_at: float,
+        session_id: str,
+    ) -> bool:
+        """
+        Create a new _SuggestionDeliveryContext in ELIGIBLE state.
+
+        Returns True if the context was created. Returns False (safe failure) if:
+        - A non-terminal suggestion is already pending (at most 1 active).
+        - The cooldown_key matches the last presented suggestion (duplicate).
+
+        The context starts in ELIGIBLE, NOT INFERRED, because the Slice 1
+        eligibility pipeline has already determined eligibility. The INFERRED
+        state represents the moment SuggestionEngine created the suggestion
+        (before CM ever sees it) — CM only acts on suggestions that have
+        already passed the eligibility gates.
+
+        Thread-safe: acquires _pending_suggestion_lock internally.
+        """
+        suggestion_id = f"{cooldown_key}:{time.time():.6f}"
+
+        with self._pending_suggestion_lock:
+            # Duplicate detection: same cooldown_key as last presented
+            if (self._last_presented_suggestion_id is not None
+                    and self._last_presented_suggestion_id.startswith(
+                        f"{cooldown_key}:")):
+                log.debug(
+                    "[CM-2B] Duplicate suggestion skipped: %s "
+                    "(last presented: %s).",
+                    cooldown_key,
+                    self._last_presented_suggestion_id[:24],
+                )
+                return False
+
+            # Bounds check: at most 1 active (non-terminal) suggestion
+            existing = self._pending_suggestion_ctx
+            if existing is not None:
+                # Lazy expiry on existing context
+                if (existing.expires_at > 0.0
+                        and time.time() > existing.expires_at):
+                    if existing.state not in _TERMINAL_DELIVERY_STATES:
+                        existing.state = _SuggestionDeliveryState.EXPIRED
+                elif existing.state not in _TERMINAL_DELIVERY_STATES:
+                    log.debug(
+                        "[CM-2B] Cannot create: active suggestion %s "
+                        "in state %s.",
+                        existing.suggestion_id[:16],
+                        existing.state.value,
+                    )
+                    return False
+
+            self._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id=suggestion_id,
+                cooldown_key=cooldown_key,
+                state=_SuggestionDeliveryState.ELIGIBLE,
+                delivery_mode=delivery_mode,
+                expires_at=expires_at,
+                session_id=session_id,
+            )
+            self._pending_suggestion_text = None
+            log.debug(
+                "[CM-2B] Created delivery context: %s "
+                "(mode=%s, expires_at=%.1f).",
+                suggestion_id[:24], delivery_mode, expires_at,
+            )
+            return True
+
+    def _check_suggestion_expired(self) -> bool:
+        """
+        Lazily evaluate whether the pending suggestion has expired.
+
+        Returns True if the suggestion was expired (or was already in a
+        terminal state). Returns False if the suggestion is still live
+        or there is no pending suggestion.
+
+        Thread-safe: acquires _pending_suggestion_lock internally.
+        """
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return False
+            if ctx.state in _TERMINAL_DELIVERY_STATES:
+                return True
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2B] Suggestion %s lazily expired.",
+                    ctx.suggestion_id[:16],
+                )
+                return True
+            return False
+
+    def _clear_pending_suggestion(self) -> None:
+        """
+        Unconditionally clear pending suggestion state.
+
+        Used during shutdown and session rotation. Does NOT record a
+        dismissal — abandonment is silent cleanup, not user feedback.
+
+        Thread-safe: acquires _pending_suggestion_lock internally.
+        """
+        with self._pending_suggestion_lock:
+            self._pending_suggestion_ctx  = None
+            self._pending_suggestion_text = None
+
+    def _get_pending_suggestion_ctx(
+        self,
+    ) -> Optional[_SuggestionDeliveryContext]:
+        """
+        Return the current pending suggestion context (or None).
+
+        Performs lazy expiry evaluation before returning.
+        Thread-safe: acquires _pending_suggestion_lock internally.
+        """
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return None
+            # Lazy expiry
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                if ctx.state not in _TERMINAL_DELIVERY_STATES:
+                    ctx.state = _SuggestionDeliveryState.EXPIRED
+            return ctx
 
     def _stale_result(self, source: str = "text") -> ConversationTurnResult:
         """Return an empty result for a discarded stale turn (session/generation mismatch)."""

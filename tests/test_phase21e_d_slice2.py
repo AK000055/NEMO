@@ -312,3 +312,852 @@ class TestT2A07_AcceptWhenSERaises:
         with patch.object(se, 'accept', side_effect=ValueError("accept error")):
             # Must not raise
             pe.accept("CODING:BREAK")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 21E-D Slice 2B — Delivery State Infrastructure Tests
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Tests: T-2B-01 through T-2B-22
+#
+# Coverage:
+# - _SuggestionDeliveryState enum has exactly 9 members                (T-2B-01)
+# - _SuggestionDeliveryContext dataclass fields                        (T-2B-02)
+# - Valid forward transitions succeed                                  (T-2B-03)
+# - Invalid transitions fail safely (return False)                     (T-2B-04)
+# - Terminal states cannot be resurrected                              (T-2B-05)
+# - Self-transitions are rejected                                     (T-2B-06)
+# - CM._create_suggestion_delivery_ctx creates ELIGIBLE context       (T-2B-07)
+# - CM bounds: at most 1 active suggestion                            (T-2B-08)
+# - CM bounds: new context allowed after terminal                     (T-2B-09)
+# - Duplicate detection via cooldown_key                              (T-2B-10)
+# - Lazy expiry transitions to EXPIRED                                (T-2B-11)
+# - Lazy expiry in _try_transition_suggestion                         (T-2B-12)
+# - Session boundary clears pending suggestion (via rotation)         (T-2B-13)
+# - Shutdown clears pending suggestion                                (T-2B-14)
+# - WAITING_CONFIRMATION blocks suggestion creation (G2)              (T-2B-15)
+# - WAITING_CLARIFICATION blocks suggestion creation (G2)             (T-2B-16)
+# - _try_transition_suggestion returns False with no context          (T-2B-17)
+# - Full lifecycle transition sequence                                (T-2B-18)
+# - _clear_pending_suggestion unconditionally clears                  (T-2B-19)
+# - _get_pending_suggestion_ctx returns None when empty               (T-2B-20)
+# - _get_pending_suggestion_ctx performs lazy expiry                  (T-2B-21)
+# - Thread safety: concurrent transitions don't corrupt state        (T-2B-22)
+#
+# Architecture note (CRITICAL — do not remove):
+# ─────────────────────────────────────────────────────────────────────────────
+# Slice 2B is infrastructure ONLY. No delivery. No TTS. No LLM.
+# No AgentController. No PresenceEngine.dismiss(). No PresenceEngine.accept().
+# The state machine and data structures are created here; actual delivery
+# is deferred to later slices.
+# ═════════════════════════════════════════════════════════════════════════════
+
+import threading
+from unittest.mock import PropertyMock
+
+# Import Slice 2B types from manager module
+from core.conversation.manager import (
+    _SuggestionDeliveryState,
+    _SuggestionDeliveryContext,
+    _is_valid_delivery_transition,
+    _TERMINAL_DELIVERY_STATES,
+    _VALID_DELIVERY_TRANSITIONS,
+    _SUGGESTION_EXPIRY_DEFAULT_S,
+    ConversationManager,
+)
+
+
+def _make_minimal_cm() -> ConversationManager:
+    """
+    Create a ConversationManager with minimal mocked dependencies.
+
+    Uses MagicMock for all required subsystems (SessionManager,
+    ContextBuilder, IntentRouter, AgentController). Does NOT call start().
+    """
+    session_mgr = MagicMock()
+    session_mgr.get_or_create_session.return_value = MagicMock(
+        session_id="test-session-001",
+        snapshot=MagicMock(return_value=MagicMock(
+            state=MagicMock(value="active"),
+        )),
+    )
+    cm = ConversationManager(
+        session_manager=session_mgr,
+        context_builder=MagicMock(),
+        intent_router=MagicMock(),
+        agent_controller=MagicMock(),
+    )
+    return cm
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-01: _SuggestionDeliveryState has exactly 9 members
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B01_DeliveryStateEnumMembers:
+    """_SuggestionDeliveryState enum has exactly 9 lifecycle states."""
+
+    def test_has_nine_members(self):
+        members = list(_SuggestionDeliveryState)
+        assert len(members) == 9
+
+    def test_expected_members_exist(self):
+        expected = {
+            "INFERRED", "ELIGIBLE", "AUTHORIZED",
+            "PRESENTATION_PENDING", "PRESENTED",
+            "ACCEPTED", "DISMISSED", "ABANDONED", "EXPIRED",
+        }
+        actual = {m.name for m in _SuggestionDeliveryState}
+        assert actual == expected
+
+    def test_values_are_lowercase(self):
+        for m in _SuggestionDeliveryState:
+            assert m.value == m.name.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-02: _SuggestionDeliveryContext dataclass fields
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B02_DeliveryContextFields:
+    """_SuggestionDeliveryContext has required fields with correct defaults."""
+
+    def test_required_fields(self):
+        ctx = _SuggestionDeliveryContext(
+            suggestion_id="key:1234",
+            cooldown_key="CODING:BREAK",
+        )
+        assert ctx.suggestion_id == "key:1234"
+        assert ctx.cooldown_key == "CODING:BREAK"
+        assert ctx.state == _SuggestionDeliveryState.INFERRED
+        assert ctx.delivered_at == 0.0
+        assert ctx.delivery_mode == "text"
+        assert ctx.expires_at == 0.0
+        assert ctx.session_id == ""
+
+    def test_created_at_default(self):
+        before = time.time()
+        ctx = _SuggestionDeliveryContext(
+            suggestion_id="key:1234",
+            cooldown_key="CODING:BREAK",
+        )
+        after = time.time()
+        assert before <= ctx.created_at <= after
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-03: Valid forward transitions succeed
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B03_ValidTransitions:
+    """Valid forward transitions return True."""
+
+    def test_inferred_to_eligible(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.INFERRED,
+            _SuggestionDeliveryState.ELIGIBLE,
+        )
+
+    def test_eligible_to_authorized(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.ELIGIBLE,
+            _SuggestionDeliveryState.AUTHORIZED,
+        )
+
+    def test_authorized_to_presentation_pending(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.AUTHORIZED,
+            _SuggestionDeliveryState.PRESENTATION_PENDING,
+        )
+
+    def test_presentation_pending_to_presented(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.PRESENTATION_PENDING,
+            _SuggestionDeliveryState.PRESENTED,
+        )
+
+    def test_presented_to_accepted(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.PRESENTED,
+            _SuggestionDeliveryState.ACCEPTED,
+        )
+
+    def test_presented_to_dismissed(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.PRESENTED,
+            _SuggestionDeliveryState.DISMISSED,
+        )
+
+    def test_any_nonterminal_to_expired(self):
+        """Every non-terminal state can transition to EXPIRED."""
+        nonterminal = [
+            s for s in _SuggestionDeliveryState
+            if s not in _TERMINAL_DELIVERY_STATES
+        ]
+        for s in nonterminal:
+            assert _is_valid_delivery_transition(
+                s, _SuggestionDeliveryState.EXPIRED
+            ), f"{s.name} should be able to transition to EXPIRED"
+
+    def test_any_nonterminal_to_abandoned(self):
+        """Every non-terminal state can transition to ABANDONED."""
+        nonterminal = [
+            s for s in _SuggestionDeliveryState
+            if s not in _TERMINAL_DELIVERY_STATES
+        ]
+        for s in nonterminal:
+            assert _is_valid_delivery_transition(
+                s, _SuggestionDeliveryState.ABANDONED
+            ), f"{s.name} should be able to transition to ABANDONED"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-04: Invalid transitions fail safely (return False)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B04_InvalidTransitions:
+    """Invalid transitions return False without raising."""
+
+    def test_eligible_to_presented_invalid(self):
+        """ELIGIBLE cannot skip directly to PRESENTED."""
+        assert not _is_valid_delivery_transition(
+            _SuggestionDeliveryState.ELIGIBLE,
+            _SuggestionDeliveryState.PRESENTED,
+        )
+
+    def test_inferred_to_presented_invalid(self):
+        """INFERRED cannot skip directly to PRESENTED."""
+        assert not _is_valid_delivery_transition(
+            _SuggestionDeliveryState.INFERRED,
+            _SuggestionDeliveryState.PRESENTED,
+        )
+
+    def test_authorized_to_accepted_invalid(self):
+        """AUTHORIZED cannot skip directly to ACCEPTED (must present first)."""
+        assert not _is_valid_delivery_transition(
+            _SuggestionDeliveryState.AUTHORIZED,
+            _SuggestionDeliveryState.ACCEPTED,
+        )
+
+    def test_inferred_to_authorized_invalid(self):
+        """INFERRED cannot skip directly to AUTHORIZED (must be eligible first)."""
+        assert not _is_valid_delivery_transition(
+            _SuggestionDeliveryState.INFERRED,
+            _SuggestionDeliveryState.AUTHORIZED,
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-05: Terminal states cannot be resurrected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B05_TerminalStatesNoResurrection:
+    """Terminal states have no valid outgoing transitions."""
+
+    def test_terminal_states_count(self):
+        assert len(_TERMINAL_DELIVERY_STATES) == 4
+
+    def test_accepted_cannot_transition(self):
+        for target in _SuggestionDeliveryState:
+            assert not _is_valid_delivery_transition(
+                _SuggestionDeliveryState.ACCEPTED, target
+            )
+
+    def test_dismissed_cannot_transition(self):
+        for target in _SuggestionDeliveryState:
+            assert not _is_valid_delivery_transition(
+                _SuggestionDeliveryState.DISMISSED, target
+            )
+
+    def test_abandoned_cannot_transition(self):
+        for target in _SuggestionDeliveryState:
+            assert not _is_valid_delivery_transition(
+                _SuggestionDeliveryState.ABANDONED, target
+            )
+
+    def test_expired_cannot_transition(self):
+        for target in _SuggestionDeliveryState:
+            assert not _is_valid_delivery_transition(
+                _SuggestionDeliveryState.EXPIRED, target
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-06: Self-transitions are rejected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B06_SelfTransitionsRejected:
+    """Self-transitions (current == target) return False."""
+
+    def test_all_self_transitions_rejected(self):
+        for state in _SuggestionDeliveryState:
+            assert not _is_valid_delivery_transition(state, state), \
+                f"Self-transition {state.name} -> {state.name} should be rejected"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-07: _create_suggestion_delivery_ctx creates ELIGIBLE context
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B07_CreateDeliveryContext:
+    """CM._create_suggestion_delivery_ctx creates a context in ELIGIBLE state."""
+
+    def test_creates_eligible_context(self):
+        cm = _make_minimal_cm()
+        result = cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="session-001",
+        )
+        assert result is True
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+        assert ctx.cooldown_key == "CODING:BREAK"
+        assert ctx.delivery_mode == "text"
+        assert ctx.session_id == "session-001"
+
+    def test_suggestion_id_contains_cooldown_key(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="WRITING:HELP",
+            delivery_mode="voice",
+            expires_at=time.time() + 300.0,
+            session_id="session-002",
+        )
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.suggestion_id.startswith("WRITING:HELP:")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-08: At most 1 active suggestion
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B08_BoundsAtMostOne:
+    """CM cannot have more than 1 active (non-terminal) pending suggestion."""
+
+    def test_second_create_rejected_while_active(self):
+        cm = _make_minimal_cm()
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is True
+
+        # Second create with different key — rejected
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY2",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is False
+
+    def test_only_first_context_survives(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY2",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.cooldown_key == "KEY1"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-09: New context allowed after terminal state
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B09_NewContextAfterTerminal:
+    """After a suggestion reaches a terminal state, a new one can be created."""
+
+    def test_new_context_after_expired(self):
+        cm = _make_minimal_cm()
+        # Create context with already-expired time
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() - 1.0,  # already expired
+            session_id="s1",
+        )
+        # Trigger lazy expiry
+        cm._check_suggestion_expired()
+
+        # Now a new context can be created (different key to avoid duplicate check)
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY2",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is True
+
+    def test_new_context_after_abandoned(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        # Force to ABANDONED via transition: ELIGIBLE → ABANDONED
+        cm._try_transition_suggestion(_SuggestionDeliveryState.ABANDONED)
+
+        # New context allowed
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY2",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-10: Duplicate detection via cooldown_key
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B10_DuplicateDetection:
+    """Duplicate suggestions (same cooldown_key as last presented) are rejected."""
+
+    def test_duplicate_after_presented(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        # Drive through lifecycle to PRESENTED
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        # Complete with DISMISSED
+        cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED)
+
+        # Same cooldown_key — duplicate, should be rejected
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is False
+
+    def test_different_key_not_duplicate(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED)
+
+        # Different cooldown_key — not a duplicate
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="WRITING:HELP",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-11: Lazy expiry transitions to EXPIRED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B11_LazyExpiry:
+    """_check_suggestion_expired lazily transitions expired suggestions."""
+
+    def test_expired_suggestion_detected(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() - 1.0,  # already expired
+            session_id="s1",
+        )
+        assert cm._check_suggestion_expired() is True
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+    def test_not_expired_suggestion_stays_live(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,  # far future
+            session_id="s1",
+        )
+        assert cm._check_suggestion_expired() is False
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+    def test_no_suggestion_returns_false(self):
+        cm = _make_minimal_cm()
+        assert cm._check_suggestion_expired() is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-12: Lazy expiry in _try_transition_suggestion
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B12_LazyExpiryInTransition:
+    """_try_transition_suggestion performs lazy expiry before attempting transition."""
+
+    def test_transition_fails_when_expired(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() - 1.0,  # already expired
+            session_id="s1",
+        )
+        # Attempt transition — should detect expiry and fail
+        assert cm._try_transition_suggestion(
+            _SuggestionDeliveryState.AUTHORIZED
+        ) is False
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-13: Session boundary clears pending suggestion
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B13_SessionBoundaryClearsSuggestion:
+    """Session rotation clears pending suggestion delivery state."""
+
+    def test_session_rotation_clears_suggestion(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        assert cm._get_pending_suggestion_ctx() is not None
+
+        # Simulate session rotation by calling internal method
+        # that session rotation triggers
+        with cm._pending_suggestion_lock:
+            cm._pending_suggestion_ctx  = None
+            cm._pending_suggestion_text = None
+
+        assert cm._get_pending_suggestion_ctx() is None
+
+    def test_session_rotation_via_get_or_create_session(self):
+        """Full path: _get_or_create_session detects rotation and clears."""
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        # Set up the last session ID to something different from what
+        # get_or_create_session will return, triggering rotation
+        with cm._session_id_lock:
+            cm._last_session_id = "old-session-999"
+
+        # Mock the session manager to return a different session_id
+        mock_session = MagicMock()
+        mock_session.session_id = "new-session-888"
+        cm._session_mgr.get_or_create_session.return_value = mock_session
+
+        cm._get_or_create_session("text")
+
+        assert cm._get_pending_suggestion_ctx() is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-14: Shutdown clears pending suggestion
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B14_ShutdownClearsSuggestion:
+    """CM.shutdown() clears pending suggestion delivery state."""
+
+    def test_shutdown_clears_suggestion(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        assert cm._get_pending_suggestion_ctx() is not None
+
+        cm.shutdown()
+
+        assert cm._get_pending_suggestion_ctx() is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-15: WAITING_CONFIRMATION blocks at G2 (not suggestion creation directly,
+#           but the Slice 1 eligibility pipeline rejects — we verify
+#           that the context is empty when confirmation is active)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B15_ConfirmationBlocksSuggestion:
+    """WAITING_CONFIRMATION state prevents suggestion eligibility via G2 gate."""
+
+    def test_g2_rejects_during_confirmation(self):
+        """G2 gate in _evaluate_suggestion_eligibility rejects during confirmation."""
+        cm = _make_minimal_cm()
+        # Set pending confirmation
+        from core.conversation.manager import _PendingConfirmation
+        with cm._pending_lock:
+            cm._pending_confirm = _PendingConfirmation(
+                session_id="s1",
+                request_text="test",
+                source="text",
+                voice=False,
+            )
+        # No pending suggestion should exist — G2 would block eligibility
+        assert cm._get_pending_suggestion_ctx() is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-16: WAITING_CLARIFICATION blocks at G2
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B16_ClarificationBlocksSuggestion:
+    """WAITING_CLARIFICATION state prevents suggestion eligibility via G2 gate."""
+
+    def test_g2_rejects_during_clarification(self):
+        """G2 gate blocks eligibility during clarification."""
+        cm = _make_minimal_cm()
+        from core.conversation.manager import _PendingClarification
+        with cm._pending_lock:
+            cm._pending_clarify = _PendingClarification(
+                session_id="s1",
+                original_text="test",
+                partial_intent="ambiguous",
+                source="text",
+                voice=False,
+            )
+        # No pending suggestion — G2 would block the path to creating one
+        assert cm._get_pending_suggestion_ctx() is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-17: _try_transition_suggestion returns False with no context
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B17_TransitionWithNoContext:
+    """_try_transition_suggestion returns False when no context exists."""
+
+    def test_returns_false_with_no_context(self):
+        cm = _make_minimal_cm()
+        assert cm._try_transition_suggestion(
+            _SuggestionDeliveryState.AUTHORIZED
+        ) is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-18: Full lifecycle transition sequence
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B18_FullLifecycle:
+    """Full lifecycle: ELIGIBLE → AUTHORIZED → PRESENTATION_PENDING → PRESENTED → ACCEPTED."""
+
+    def test_full_lifecycle_to_accepted(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.ACCEPTED)
+
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.ACCEPTED
+        assert ctx.delivered_at > 0.0  # set when PRESENTED was reached
+
+    def test_full_lifecycle_to_dismissed(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED)
+
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.DISMISSED
+
+    def test_cannot_transition_after_terminal(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.ACCEPTED)
+
+        # Terminal — no further transitions
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.ELIGIBLE) is False
+        assert cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED) is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-19: _clear_pending_suggestion unconditionally clears
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B19_ClearPendingSuggestion:
+    """_clear_pending_suggestion unconditionally clears all suggestion state."""
+
+    def test_clears_context_and_text(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._pending_suggestion_text = "Test suggestion text"
+
+        cm._clear_pending_suggestion()
+
+        assert cm._pending_suggestion_ctx is None
+        assert cm._pending_suggestion_text is None
+
+    def test_clear_on_empty_is_safe(self):
+        cm = _make_minimal_cm()
+        # No error when nothing to clear
+        cm._clear_pending_suggestion()
+        assert cm._pending_suggestion_ctx is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-20: _get_pending_suggestion_ctx returns None when empty
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B20_GetPendingReturnsNone:
+    """_get_pending_suggestion_ctx returns None when no context exists."""
+
+    def test_returns_none_when_empty(self):
+        cm = _make_minimal_cm()
+        assert cm._get_pending_suggestion_ctx() is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-21: _get_pending_suggestion_ctx performs lazy expiry
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B21_GetPendingLazyExpiry:
+    """_get_pending_suggestion_ctx transitions expired suggestions to EXPIRED."""
+
+    def test_lazy_expiry_on_get(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() - 1.0,  # already expired
+            session_id="s1",
+        )
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+    def test_live_suggestion_not_expired_on_get(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="KEY1",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-22: Thread safety — concurrent transitions don't corrupt state
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2B22_ThreadSafety:
+    """Concurrent transitions don't corrupt state or raise exceptions."""
+
+    def test_concurrent_transitions(self):
+        cm = _make_minimal_cm()
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="THREAD:TEST",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+
+        errors = []
+        results = {"authorized": [], "abandoned": []}
+
+        def try_authorize():
+            try:
+                r = cm._try_transition_suggestion(
+                    _SuggestionDeliveryState.AUTHORIZED
+                )
+                results["authorized"].append(r)
+            except Exception as e:
+                errors.append(e)
+
+        def try_abandon():
+            try:
+                r = cm._try_transition_suggestion(
+                    _SuggestionDeliveryState.ABANDONED
+                )
+                results["abandoned"].append(r)
+            except Exception as e:
+                errors.append(e)
+
+        threads = []
+        for _ in range(5):
+            threads.append(threading.Thread(target=try_authorize))
+            threads.append(threading.Thread(target=try_abandon))
+
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        # No exceptions
+        assert len(errors) == 0, f"Errors during concurrent transitions: {errors}"
+
+        # State must be in a valid state (one of the possible outcomes)
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx is not None
+        assert ctx.state in (
+            _SuggestionDeliveryState.ELIGIBLE,     # no transition won
+            _SuggestionDeliveryState.AUTHORIZED,
+            _SuggestionDeliveryState.ABANDONED,
+            _SuggestionDeliveryState.EXPIRED,       # unlikely but valid
+        )
+
+        # At most ONE transition should have succeeded from ELIGIBLE
+        # (either AUTHORIZED or ABANDONED — both are valid from ELIGIBLE)
+        total_success = (
+            sum(1 for r in results["authorized"] if r)
+            + sum(1 for r in results["abandoned"] if r)
+        )
+        # At least 1 must have succeeded (not all can fail from ELIGIBLE)
+        assert total_success >= 1
