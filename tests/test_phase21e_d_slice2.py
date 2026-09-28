@@ -1161,3 +1161,248 @@ class TestT2B22_ThreadSafety:
         )
         # At least 1 must have succeeded (not all can fail from ELIGIBLE)
         assert total_success >= 1
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 21E-D Slice 2B — Audit Correction Tests
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Tests: T-2B-CORR-01 through T-2B-CORR-05
+#
+# Coverage:
+# - Session rotation clears _last_presented_suggestion_id       (T-2B-CORR-01)
+# - Shutdown clears _last_presented_suggestion_id               (T-2B-CORR-02)
+# - Previously presented key re-creatable after rotation        (T-2B-CORR-03)
+# - Shutdown clears and enables re-creation                     (T-2B-CORR-04)
+# - Expiry log records actual previous state                    (T-2B-CORR-05)
+#
+# These tests verify the material defect correction identified by
+# the Phase 21E-D Slice 2B source-level correctness audit.
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-CORR-01: Session rotation clears _last_presented_suggestion_id
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2BCORR01_SessionRotationClearsLastPresented:
+    """Session rotation must clear _last_presented_suggestion_id."""
+
+    def test_session_rotation_clears_last_presented(self):
+        cm = _make_minimal_cm()
+        # Create and drive suggestion to PRESENTED
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+
+        # Verify it was set
+        assert cm._last_presented_suggestion_id is not None
+        assert cm._last_presented_suggestion_id.startswith("CODING:BREAK:")
+
+        # Trigger session rotation via _get_or_create_session
+        with cm._session_id_lock:
+            cm._last_session_id = "old-session-aaa"
+
+        mock_session = MagicMock()
+        mock_session.session_id = "new-session-bbb"
+        cm._session_mgr.get_or_create_session.return_value = mock_session
+
+        cm._get_or_create_session("text")
+
+        # _last_presented_suggestion_id must be None after rotation
+        assert cm._last_presented_suggestion_id is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-CORR-02: Shutdown clears _last_presented_suggestion_id
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2BCORR02_ShutdownClearsLastPresented:
+    """CM.shutdown() must clear _last_presented_suggestion_id."""
+
+    def test_shutdown_clears_last_presented(self):
+        cm = _make_minimal_cm()
+        # Create and drive suggestion to PRESENTED
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+
+        # Verify it was set
+        assert cm._last_presented_suggestion_id is not None
+
+        cm.shutdown()
+
+        # _last_presented_suggestion_id must be None after shutdown
+        assert cm._last_presented_suggestion_id is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-CORR-03: After session rotation, a previously presented cooldown_key
+#                can be created again (not blocked as duplicate)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2BCORR03_PreviousKeyRecreatableAfterRotation:
+    """After session rotation, same cooldown_key must not be blocked."""
+
+    def test_previously_presented_key_works_after_rotation(self):
+        cm = _make_minimal_cm()
+        # Create and drive suggestion to PRESENTED, then DISMISSED
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED)
+
+        # Before rotation: same key would be rejected as duplicate
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is False
+
+        # Trigger session rotation
+        with cm._session_id_lock:
+            cm._last_session_id = "old-session-xxx"
+
+        mock_session = MagicMock()
+        mock_session.session_id = "new-session-yyy"
+        cm._session_mgr.get_or_create_session.return_value = mock_session
+
+        cm._get_or_create_session("text")
+
+        # After rotation: same key must now succeed
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="CODING:BREAK",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s2",
+        ) is True
+
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx is not None
+        assert ctx.cooldown_key == "CODING:BREAK"
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-CORR-04: After shutdown, _last_presented_suggestion_id is cleared
+#                (complementary to T-2B-CORR-02 — tests via re-creation)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2BCORR04_ShutdownEnablesReCreation:
+    """After shutdown, a previously presented cooldown_key can be re-created."""
+
+    def test_previously_presented_key_works_after_shutdown(self):
+        cm = _make_minimal_cm()
+        # Create and drive to PRESENTED, then DISMISSED
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="WRITING:HELP",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTATION_PENDING)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.PRESENTED)
+        cm._try_transition_suggestion(_SuggestionDeliveryState.DISMISSED)
+
+        # Before shutdown: same key blocked as duplicate
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="WRITING:HELP",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        ) is False
+
+        cm.shutdown()
+
+        # After shutdown: same key must succeed
+        assert cm._last_presented_suggestion_id is None
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="WRITING:HELP",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s2",
+        ) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2B-CORR-05: Expiry log records the actual previous state (not "expired")
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2BCORR05_ExpiryLogRecordsPreviousState:
+    """_try_transition_suggestion logs the pre-expiry state, not 'expired'."""
+
+    def test_expiry_log_shows_previous_state(self):
+        import logging
+        cm = _make_minimal_cm()
+
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="LOG:TEST",
+            delivery_mode="text",
+            expires_at=time.time() + 300.0,
+            session_id="s1",
+        )
+        # Drive to AUTHORIZED
+        cm._try_transition_suggestion(_SuggestionDeliveryState.AUTHORIZED)
+        ctx = cm._get_pending_suggestion_ctx()
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+        # Now manually expire it
+        ctx.expires_at = time.time() - 1.0
+
+        # Capture log output
+        log_records = []
+        logger = logging.getLogger("orbit.conversation")
+        handler = logging.Handler()
+        handler.emit = lambda record: log_records.append(record)
+        handler.setLevel(logging.DEBUG)
+        original_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+
+        try:
+            # This should trigger lazy expiry — the log must say
+            # "expired (was authorized)" NOT "expired (was expired)"
+            result = cm._try_transition_suggestion(
+                _SuggestionDeliveryState.PRESENTATION_PENDING
+            )
+            assert result is False  # expired, transition blocked
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(original_level)
+
+        # Find the expiry log message
+        expiry_msgs = [
+            r.getMessage() for r in log_records
+            if "expired" in r.getMessage().lower() and "was" in r.getMessage().lower()
+        ]
+        assert len(expiry_msgs) >= 1, (
+            f"Expected expiry log message, got: {[r.getMessage() for r in log_records]}"
+        )
+
+        # The log must say "was authorized", NOT "was expired"
+        msg = expiry_msgs[0]
+        assert "was authorized" in msg.lower(), (
+            f"Expected 'was authorized' in log message, got: {msg!r}"
+        )
+

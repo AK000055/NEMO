@@ -644,6 +644,7 @@ class ConversationManager:
         with self._pending_suggestion_lock:
             self._pending_suggestion_ctx  = None
             self._pending_suggestion_text = None
+            self._last_presented_suggestion_id = None
 
         self._started = False
         log.debug("[CM] Shutdown complete.")
@@ -1563,6 +1564,7 @@ class ConversationManager:
                 with self._pending_suggestion_lock:
                     self._pending_suggestion_ctx  = None
                     self._pending_suggestion_text = None
+                    self._last_presented_suggestion_id = None
                 log.debug("[CM] Session rotated (%s → %s) — generation bumped.", last_id[:8], new_id[:8])
 
             return session
@@ -1709,10 +1711,11 @@ class ConversationManager:
             # Lazy expiry check before attempting transition
             if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
                 if ctx.state not in _TERMINAL_DELIVERY_STATES:
+                    old_state = ctx.state.value
                     ctx.state = _SuggestionDeliveryState.EXPIRED
                     log.debug(
                         "[CM-2B] Suggestion %s expired (was %s).",
-                        ctx.suggestion_id[:16], ctx.state.value,
+                        ctx.suggestion_id[:16], old_state,
                     )
                 return False
 
