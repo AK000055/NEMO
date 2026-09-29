@@ -1859,6 +1859,229 @@ class ConversationManager:
                     ctx.state = _SuggestionDeliveryState.EXPIRED
             return ctx
 
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2C — Suggestion delivery authorization
+    #
+    # This method decides whether an ELIGIBLE suggestion may advance to
+    # AUTHORIZED.  It does NOT deliver the suggestion.  Authorization and
+    # presentation are separate concerns.
+    #
+    # Safety invariants:
+    # - No LLM, ModelRouter, AgentController, CSE calls.
+    # - No TTS, VoiceEngine, VoiceAdapter calls.
+    # - No PresenceEngine.dismiss() or PresenceEngine.accept() calls.
+    # - No UI output, no text appended to responses.
+    # - No new thread, no new queue.
+    # - Uses existing _pending_suggestion_lock for synchronisation.
+    # - No lock held while calling external InterruptionPolicy.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _authorize_pending_suggestion(self) -> bool:
+        """
+        Attempt to authorize the pending suggestion: ELIGIBLE → AUTHORIZED.
+
+        Returns True if the suggestion was successfully authorized.
+        Returns False (safe failure) if any authorization condition fails.
+
+        Authorization conditions (all must pass):
+            A1. Context exists.
+            A2. Context is in ELIGIBLE state (non-terminal, correct phase).
+            A3. Context has not expired (re-check at authorization time).
+            A4. Context belongs to the current session.
+            A5. ConversationManager is not WAITING_CONFIRMATION.
+            A6. ConversationManager is not WAITING_CLARIFICATION.
+            A7. Delivery mode is not SILENT.
+            A8. Suggestion identity is still valid (not duplicate-suppressed).
+            A9. InterruptionPolicy does not return NEVER.
+                (external call — lock released during evaluation)
+            A10. Post-policy revalidation: context still exists, still
+                 ELIGIBLE, not expired, same session — prevents stale
+                 authorization after concurrent mutation.
+
+        Locking strategy:
+            1. Acquire _pending_suggestion_lock → snapshot state.
+            2. Release _pending_suggestion_lock.
+            3. Snapshot _pending_lock state (confirm/clarify).
+            4. Call external InterruptionPolicy (no CM lock held).
+            5. Reacquire _pending_suggestion_lock → revalidate ALL conditions.
+            6. Transition ELIGIBLE → AUTHORIZED only if still valid.
+
+        Thread-safe. Never delivers. Never calls forbidden subsystems.
+        """
+        # ── Phase 1: Snapshot under lock ──────────────────────────────────────
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                log.debug("[CM-2C] Authorization: no pending context.")
+                return False
+
+            # A2: Must be ELIGIBLE
+            if ctx.state != _SuggestionDeliveryState.ELIGIBLE:
+                log.debug(
+                    "[CM-2C] Authorization: wrong state %s (need ELIGIBLE).",
+                    ctx.state.value,
+                )
+                return False
+
+            # A3: Expiry re-check
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2C] Authorization: suggestion %s expired.",
+                    ctx.suggestion_id[:16],
+                )
+                return False
+
+            # A4: Session validity
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if not ctx.session_id or ctx.session_id != current_session:
+                log.debug(
+                    "[CM-2C] Authorization: stale session %s (current=%s).",
+                    ctx.session_id[:8] if ctx.session_id else "''",
+                    current_session[:8] if current_session else "''",
+                )
+                return False
+
+            # A7: SILENT cannot be authorized for user-facing delivery
+            if ctx.delivery_mode == "silent":
+                log.debug("[CM-2C] Authorization: SILENT delivery mode rejected.")
+                return False
+
+            # A8: Duplicate/presented suppression
+            if (self._last_presented_suggestion_id is not None
+                    and self._last_presented_suggestion_id.startswith(
+                        f"{ctx.cooldown_key}:")):
+                log.debug(
+                    "[CM-2C] Authorization: duplicate suppression "
+                    "(last presented: %s).",
+                    self._last_presented_suggestion_id[:24],
+                )
+                return False
+
+            # Snapshot values needed for external policy call
+            snap_suggestion_id = ctx.suggestion_id
+            snap_cooldown_key  = ctx.cooldown_key
+            snap_session_id    = ctx.session_id
+            snap_expires_at    = ctx.expires_at
+
+        # ── Phase 2: Check pending confirm/clarify state (separate lock) ─────
+        with self._pending_lock:
+            in_confirmation  = self._pending_confirm is not None
+            in_clarification = self._pending_clarify is not None
+
+        # A5 / A6: Conversation state gate
+        if in_confirmation:
+            log.debug("[CM-2C] Authorization: blocked by WAITING_CONFIRMATION.")
+            return False
+
+        if in_clarification:
+            log.debug("[CM-2C] Authorization: blocked by WAITING_CLARIFICATION.")
+            return False
+
+        # ── Phase 3: External policy call (NO CM LOCK HELD) ──────────────────
+        # A9: InterruptionPolicy evaluation
+        interruptibility = None
+        try:
+            if self._presence is not None:
+                from core.presence import interruption_policy
+                from core.presence.opportunity_models import Interruptibility
+
+                try:
+                    presence_state = self._presence.get_state()
+                except Exception as exc:
+                    log.debug("[CM-2C] Authorization: get_state() error: %s", exc)
+                    return False
+
+                try:
+                    suggestion_obj = self._presence.get_suggestion()
+                except Exception as exc:
+                    log.debug("[CM-2C] Authorization: get_suggestion() error: %s", exc)
+                    return False
+
+                if suggestion_obj is None:
+                    log.debug("[CM-2C] Authorization: no live suggestion for policy.")
+                    return False
+
+                hist = self._get_suggestion_history()
+                if hist is None:
+                    log.debug("[CM-2C] Authorization: SuggestionHistory unavailable.")
+                    return False
+
+                interruptibility = interruption_policy.compute_interruptibility(
+                    suggestion=suggestion_obj,
+                    state=presence_state,
+                    history=hist,
+                    config=None,
+                )
+
+                if interruptibility == Interruptibility.NEVER:
+                    log.debug("[CM-2C] Authorization: InterruptionPolicy=NEVER.")
+                    return False
+            # If no presence engine, policy check is vacuously passed
+            # (no policy to consult — authorization proceeds on remaining gates)
+        except Exception as exc:
+            log.debug("[CM-2C] Authorization: policy error: %s", exc)
+            return False
+
+        # ── Phase 4: Revalidate under lock (stale-authorization guard) ────────
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                log.debug("[CM-2C] Authorization: context cleared during policy call.")
+                return False
+
+            # Revalidate identity — must be the same suggestion we snapshotted
+            if ctx.suggestion_id != snap_suggestion_id:
+                log.debug(
+                    "[CM-2C] Authorization: context replaced during policy call "
+                    "(was %s, now %s).",
+                    snap_suggestion_id[:16], ctx.suggestion_id[:16],
+                )
+                return False
+
+            # Revalidate state — must still be ELIGIBLE
+            if ctx.state != _SuggestionDeliveryState.ELIGIBLE:
+                log.debug(
+                    "[CM-2C] Authorization: state changed during policy call "
+                    "(now %s).", ctx.state.value,
+                )
+                return False
+
+            # Revalidate expiry
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2C] Authorization: expired during policy call (%s).",
+                    ctx.suggestion_id[:16],
+                )
+                return False
+
+            # Revalidate session
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if ctx.session_id != current_session:
+                log.debug(
+                    "[CM-2C] Authorization: session rotated during policy call.")
+                return False
+
+            # ── All conditions passed — transition ELIGIBLE → AUTHORIZED ─────
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.AUTHORIZED
+            ):
+                log.debug("[CM-2C] Authorization: invalid transition (unexpected).")
+                return False
+
+            ctx.state = _SuggestionDeliveryState.AUTHORIZED
+            log.debug(
+                "[CM-2C] Suggestion %s authorized (interruptibility=%s).",
+                ctx.suggestion_id[:24],
+                interruptibility,
+            )
+            return True
+
     def _stale_result(self, source: str = "text") -> ConversationTurnResult:
         """Return an empty result for a discarded stale turn (session/generation mismatch)."""
         return ConversationTurnResult(

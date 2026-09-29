@@ -1406,3 +1406,796 @@ class TestT2BCORR05_ExpiryLogRecordsPreviousState:
             f"Expected 'was authorized' in log message, got: {msg!r}"
         )
 
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 21E-D Slice 2C — Suggestion Authorization Tests
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Tests: T-2C-01 through T-2C-24
+#
+# Coverage:
+# - Happy path: ELIGIBLE → AUTHORIZED                                 (T-2C-01)
+# - No context → returns False                                        (T-2C-02)
+# - Wrong state (INFERRED, not ELIGIBLE) → returns False              (T-2C-03)
+# - Expired at authorization time → EXPIRED + returns False           (T-2C-04)
+# - Stale session → returns False                                     (T-2C-05)
+# - WAITING_CONFIRMATION blocks authorization                         (T-2C-06)
+# - WAITING_CLARIFICATION blocks authorization                        (T-2C-07)
+# - SILENT delivery mode rejected                                     (T-2C-08)
+# - Duplicate suppression via last_presented_suggestion_id            (T-2C-09)
+# - InterruptionPolicy returns NEVER → rejected                      (T-2C-10)
+# - InterruptionPolicy returns LOW → authorized                      (T-2C-11)
+# - InterruptionPolicy returns NORMAL → authorized                   (T-2C-12)
+# - InterruptionPolicy returns HIGH → authorized                     (T-2C-13)
+# - No PresenceEngine → policy vacuously passes                      (T-2C-14)
+# - get_state() raises → returns False                               (T-2C-15)
+# - get_suggestion() raises → returns False                          (T-2C-16)
+# - get_suggestion() returns None → returns False                    (T-2C-17)
+# - SuggestionHistory unavailable → returns False                    (T-2C-18)
+# - Policy exception → returns False                                 (T-2C-19)
+# - Context cleared during policy call → returns False               (T-2C-20)
+# - Context replaced during policy call → returns False              (T-2C-21)
+# - State changed during policy call → returns False                 (T-2C-22)
+# - AUTHORIZED does not auto-advance to PRESENTATION_PENDING         (T-2C-23)
+# - Race: Thread A snapshots, Thread B expires, Thread A revalidates (T-2C-24)
+#
+# Architecture note (CRITICAL — do not remove):
+# ─────────────────────────────────────────────────────────────────────────────
+# Slice 2C is authorization ONLY. No delivery. No TTS. No LLM.
+# No AgentController. No PresenceEngine.dismiss(). No PresenceEngine.accept().
+# The method transitions ELIGIBLE → AUTHORIZED; it does NOT auto-advance
+# to PRESENTATION_PENDING. Presentation is a separate concern (Slice 2D).
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+def _make_authorized_cm(
+    session_id="test-session-001",
+    presence=None,
+    interruptibility_value=None,
+):
+    """
+    Create a CM with an ELIGIBLE suggestion context set up for authorization
+    testing.
+
+    Optionally configures presence engine with controllable policy responses.
+    """
+    cm = _make_minimal_cm()
+
+    # Set the session ID so context session matches
+    with cm._session_id_lock:
+        cm._last_session_id = session_id
+
+    # If a presence mock is provided, attach it
+    if presence is not None:
+        cm._presence = presence
+
+    return cm
+
+
+def _create_eligible_ctx(
+    cm,
+    cooldown_key="activity:test",
+    delivery_mode="text",
+    expires_at=0.0,
+    session_id="test-session-001",
+):
+    """Create an ELIGIBLE context on the CM."""
+    return cm._create_suggestion_delivery_ctx(
+        cooldown_key=cooldown_key,
+        delivery_mode=delivery_mode,
+        expires_at=expires_at,
+        session_id=session_id,
+    )
+
+
+def _make_presence_mock(
+    interruptibility_value="NORMAL",
+    suggestion=None,
+    state=None,
+    get_state_error=None,
+    get_suggestion_error=None,
+    get_suggestion_returns_none=False,
+):
+    """
+    Create a mock PresenceEngine with controllable get_state(),
+    get_suggestion() and interruptibility behaviour.
+    """
+    mock_pe = MagicMock()
+
+    if get_state_error is not None:
+        mock_pe.get_state.side_effect = get_state_error
+    else:
+        mock_pe.get_state.return_value = state or MagicMock()
+
+    if get_suggestion_error is not None:
+        mock_pe.get_suggestion.side_effect = get_suggestion_error
+    elif get_suggestion_returns_none:
+        mock_pe.get_suggestion.return_value = None
+    else:
+        mock_sug = suggestion or MagicMock()
+        mock_sug.is_none.return_value = False
+        mock_sug.is_expired.return_value = False
+        mock_pe.get_suggestion.return_value = mock_sug
+
+    return mock_pe
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-01: Happy path — ELIGIBLE → AUTHORIZED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C01_HappyPathAuthorization:
+    """ELIGIBLE suggestion is authorized when all conditions pass."""
+
+    def test_eligible_becomes_authorized(self):
+        mock_pe = _make_presence_mock(interruptibility_value="NORMAL")
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        # Patch InterruptionPolicy to return NORMAL
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NORMAL
+
+            result = cm._authorize_pending_suggestion()
+
+        assert result is True
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+    def test_authorized_result_is_true(self):
+        """_authorize_pending_suggestion returns True on success."""
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.HIGH
+
+            assert cm._authorize_pending_suggestion() is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-02: No context → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C02_NoContext:
+    """Authorization returns False when no pending context exists."""
+
+    def test_returns_false_no_context(self):
+        cm = _make_authorized_cm()
+        assert cm._authorize_pending_suggestion() is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-03: Wrong state (INFERRED, not ELIGIBLE) → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C03_WrongState:
+    """Authorization returns False when context is not in ELIGIBLE state."""
+
+    def test_inferred_state_rejected(self):
+        cm = _make_authorized_cm()
+        # Directly create context in INFERRED state
+        with cm._pending_suggestion_lock:
+            cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id="key:1234",
+                cooldown_key="activity:test",
+                state=_SuggestionDeliveryState.INFERRED,
+                session_id="test-session-001",
+            )
+        assert cm._authorize_pending_suggestion() is False
+
+    def test_authorized_state_rejected(self):
+        """Cannot re-authorize an already AUTHORIZED suggestion."""
+        cm = _make_authorized_cm()
+        with cm._pending_suggestion_lock:
+            cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id="key:1234",
+                cooldown_key="activity:test",
+                state=_SuggestionDeliveryState.AUTHORIZED,
+                session_id="test-session-001",
+            )
+        assert cm._authorize_pending_suggestion() is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-04: Expired at authorization time
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C04_ExpiredAtAuthorization:
+    """Authorization transitions to EXPIRED and returns False when TTL passed."""
+
+    def test_expired_during_phase1(self):
+        cm = _make_authorized_cm()
+        # Create context that has already expired
+        assert _create_eligible_ctx(cm, expires_at=time.time() - 10.0)
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-05: Stale session → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C05_StaleSession:
+    """Authorization returns False when session has rotated."""
+
+    def test_mismatched_session_rejected(self):
+        cm = _make_authorized_cm(session_id="test-session-001")
+        assert _create_eligible_ctx(cm, session_id="test-session-001")
+
+        # Rotate the session
+        with cm._session_id_lock:
+            cm._last_session_id = "test-session-002"
+
+        assert cm._authorize_pending_suggestion() is False
+
+    def test_empty_session_id_rejected(self):
+        cm = _make_authorized_cm(session_id="test-session-001")
+        # Manually create context with empty session_id
+        with cm._pending_suggestion_lock:
+            cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id="key:1234",
+                cooldown_key="activity:test",
+                state=_SuggestionDeliveryState.ELIGIBLE,
+                session_id="",
+            )
+        assert cm._authorize_pending_suggestion() is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-06: WAITING_CONFIRMATION blocks authorization
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C06_ConfirmationBlocks:
+    """Authorization returns False when CM is WAITING_CONFIRMATION."""
+
+    def test_confirmation_blocks_authorization(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        # Set pending confirmation
+        from core.conversation.manager import _PendingConfirmation
+        with cm._pending_lock:
+            cm._pending_confirm = _PendingConfirmation(
+                session_id="test-session-001",
+                request_text="test",
+                source="text",
+                voice=False,
+            )
+
+        assert cm._authorize_pending_suggestion() is False
+        # State must still be ELIGIBLE (not mutated)
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-07: WAITING_CLARIFICATION blocks authorization
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C07_ClarificationBlocks:
+    """Authorization returns False when CM is WAITING_CLARIFICATION."""
+
+    def test_clarification_blocks_authorization(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        from core.conversation.manager import _PendingClarification
+        with cm._pending_lock:
+            cm._pending_clarify = _PendingClarification(
+                session_id="test-session-001",
+                original_text="test",
+                partial_intent="ambiguous",
+                source="text",
+                voice=False,
+            )
+
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-08: SILENT delivery mode rejected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C08_SilentRejected:
+    """SILENT suggestions must never become AUTHORIZED."""
+
+    def test_silent_delivery_mode_rejected(self):
+        cm = _make_authorized_cm()
+        # Create context with "silent" delivery_mode
+        with cm._pending_suggestion_lock:
+            cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id="key:1234",
+                cooldown_key="activity:test",
+                state=_SuggestionDeliveryState.ELIGIBLE,
+                delivery_mode="silent",
+                session_id="test-session-001",
+            )
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-09: Duplicate suppression via last_presented_suggestion_id
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C09_DuplicateSuppression:
+    """Authorization rejects if cooldown_key matches last presented."""
+
+    def test_duplicate_cooldown_key_rejected(self):
+        cm = _make_authorized_cm()
+        assert _create_eligible_ctx(cm, cooldown_key="activity:test")
+
+        # Simulate: same cooldown_key was already presented
+        with cm._pending_suggestion_lock:
+            cm._last_presented_suggestion_id = "activity:test:99999.0"
+
+        assert cm._authorize_pending_suggestion() is False
+
+    def test_different_cooldown_key_allowed(self):
+        """Different cooldown_key should NOT trigger duplicate suppression."""
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm, cooldown_key="activity:test")
+
+        with cm._pending_suggestion_lock:
+            cm._last_presented_suggestion_id = "other:key:99999.0"
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NORMAL
+
+            assert cm._authorize_pending_suggestion() is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-10: InterruptionPolicy returns NEVER → rejected
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C10_PolicyNever:
+    """InterruptionPolicy returning NEVER blocks authorization."""
+
+    def test_never_rejects_authorization(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NEVER
+
+            assert cm._authorize_pending_suggestion() is False
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-11: InterruptionPolicy returns LOW → authorized
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C11_PolicyLow:
+    """LOW interruptibility permits authorization."""
+
+    def test_low_authorizes(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.LOW
+
+            assert cm._authorize_pending_suggestion() is True
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-12: InterruptionPolicy returns NORMAL → authorized
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C12_PolicyNormal:
+    """NORMAL interruptibility permits authorization."""
+
+    def test_normal_authorizes(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NORMAL
+
+            assert cm._authorize_pending_suggestion() is True
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-13: InterruptionPolicy returns HIGH → authorized
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C13_PolicyHigh:
+    """HIGH interruptibility permits authorization."""
+
+    def test_high_authorizes(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.HIGH
+
+            assert cm._authorize_pending_suggestion() is True
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-14: No PresenceEngine → policy vacuously passes
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C14_NoPresenceEngine:
+    """Without PresenceEngine, policy check is vacuously passed."""
+
+    def test_no_presence_vacuous_pass(self):
+        cm = _make_authorized_cm()
+        cm._presence = None  # explicitly no presence engine
+        assert _create_eligible_ctx(cm)
+
+        result = cm._authorize_pending_suggestion()
+        assert result is True
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-15: get_state() raises → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C15_GetStateError:
+    """Authorization returns False when get_state() raises."""
+
+    def test_get_state_error_rejects(self):
+        mock_pe = _make_presence_mock(
+            get_state_error=RuntimeError("state unavailable")
+        )
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-16: get_suggestion() raises → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C16_GetSuggestionError:
+    """Authorization returns False when get_suggestion() raises."""
+
+    def test_get_suggestion_error_rejects(self):
+        mock_pe = _make_presence_mock(
+            get_suggestion_error=RuntimeError("suggestion unavailable")
+        )
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-17: get_suggestion() returns None → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C17_GetSuggestionNone:
+    """Authorization returns False when get_suggestion() returns None."""
+
+    def test_no_live_suggestion_rejects(self):
+        mock_pe = _make_presence_mock(get_suggestion_returns_none=True)
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        assert cm._authorize_pending_suggestion() is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-18: SuggestionHistory unavailable → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C18_HistoryUnavailable:
+    """Authorization returns False when SuggestionHistory cannot be loaded."""
+
+    def test_no_history_rejects(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        # Force _get_suggestion_history to return None
+        cm._suggestion_history = None
+        with patch.object(cm, "_get_suggestion_history", return_value=None):
+            assert cm._authorize_pending_suggestion() is False
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-19: Policy exception → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C19_PolicyException:
+    """Authorization returns False when compute_interruptibility raises."""
+
+    def test_policy_exception_rejects(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility",
+            side_effect=RuntimeError("policy broken"),
+        ):
+            assert cm._authorize_pending_suggestion() is False
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-20: Context cleared during policy call → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C20_ContextClearedDuringPolicy:
+    """Authorization returns False when context is cleared during policy eval."""
+
+    def test_context_cleared_during_policy(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        def _clear_ctx_side_effect(*args, **kwargs):
+            """Simulate: another thread clears context during policy call."""
+            with cm._pending_suggestion_lock:
+                cm._pending_suggestion_ctx = None
+                cm._pending_suggestion_text = None
+            from core.presence.opportunity_models import Interruptibility
+            return Interruptibility.NORMAL
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility",
+            side_effect=_clear_ctx_side_effect,
+        ):
+            assert cm._authorize_pending_suggestion() is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-21: Context replaced during policy call → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C21_ContextReplacedDuringPolicy:
+    """Authorization returns False when context is replaced during policy eval."""
+
+    def test_context_replaced_during_policy(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm, cooldown_key="activity:original")
+
+        original_id = cm._pending_suggestion_ctx.suggestion_id
+
+        def _replace_ctx_side_effect(*args, **kwargs):
+            """Simulate: another thread replaces context with a new suggestion."""
+            with cm._pending_suggestion_lock:
+                cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                    suggestion_id="activity:replacement:999.0",
+                    cooldown_key="activity:replacement",
+                    state=_SuggestionDeliveryState.ELIGIBLE,
+                    session_id="test-session-001",
+                )
+            from core.presence.opportunity_models import Interruptibility
+            return Interruptibility.NORMAL
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility",
+            side_effect=_replace_ctx_side_effect,
+        ):
+            assert cm._authorize_pending_suggestion() is False
+
+        # The replacement context should still be ELIGIBLE (not mutated)
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.suggestion_id == "activity:replacement:999.0"
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-22: State changed during policy call → False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C22_StateChangedDuringPolicy:
+    """Authorization returns False when state changes during policy eval."""
+
+    def test_state_changed_to_expired_during_policy(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        def _expire_ctx_side_effect(*args, **kwargs):
+            """Simulate: another thread expires the suggestion during policy."""
+            with cm._pending_suggestion_lock:
+                ctx = cm._pending_suggestion_ctx
+                if ctx is not None:
+                    ctx.state = _SuggestionDeliveryState.EXPIRED
+            from core.presence.opportunity_models import Interruptibility
+            return Interruptibility.NORMAL
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility",
+            side_effect=_expire_ctx_side_effect,
+        ):
+            assert cm._authorize_pending_suggestion() is False
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-23: AUTHORIZED does NOT auto-advance to PRESENTATION_PENDING
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C23_NoAutoAdvance:
+    """Successful authorization leaves state at AUTHORIZED, not PRESENTATION_PENDING."""
+
+    def test_no_auto_advance(self):
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NORMAL
+            cm._authorize_pending_suggestion()
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+        assert ctx.state != _SuggestionDeliveryState.PRESENTATION_PENDING
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2C-24: Race condition — Thread A snapshots, Thread B expires/replaces,
+#           Thread A revalidates and rejects stale authorization
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2C24_RaceCondition:
+    """Concurrent mutation during policy call prevents stale authorization."""
+
+    def test_race_thread_b_expires_before_revalidation(self):
+        """
+        Thread A: snapshots ELIGIBLE suggestion.
+        Thread B: expires the suggestion (sets EXPIRED).
+        Thread A: receives authorization result → revalidation fails.
+
+        The stale result must NOT authorize the obsolete context.
+        """
+        import threading
+
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        barrier = threading.Barrier(2, timeout=5)
+        results = {"thread_a": None}
+
+        def _concurrent_expire_side_effect(*args, **kwargs):
+            """Called by Thread A during policy eval.
+            Signal Thread B to expire, then wait for it."""
+            barrier.wait()  # Release Thread B
+            barrier.wait()  # Wait for Thread B to finish expiry
+            from core.presence.opportunity_models import Interruptibility
+            return Interruptibility.NORMAL
+
+        def thread_a():
+            with patch(
+                "core.presence.interruption_policy.compute_interruptibility",
+                side_effect=_concurrent_expire_side_effect,
+            ):
+                results["thread_a"] = cm._authorize_pending_suggestion()
+
+        def thread_b():
+            barrier.wait()  # Wait for Thread A to be in policy call
+            with cm._pending_suggestion_lock:
+                ctx = cm._pending_suggestion_ctx
+                if ctx is not None:
+                    ctx.state = _SuggestionDeliveryState.EXPIRED
+            barrier.wait()  # Signal Thread A to continue
+
+        t_a = threading.Thread(target=thread_a)
+        t_b = threading.Thread(target=thread_b)
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=10)
+        t_b.join(timeout=10)
+
+        # Thread A must NOT have authorized the expired suggestion
+        assert results["thread_a"] is False
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+    def test_race_thread_b_clears_before_revalidation(self):
+        """
+        Thread A: snapshots ELIGIBLE suggestion.
+        Thread B: clears the context entirely.
+        Thread A: receives authorization result → revalidation fails.
+        """
+        import threading
+
+        mock_pe = _make_presence_mock()
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        barrier = threading.Barrier(2, timeout=5)
+        results = {"thread_a": None}
+
+        def _concurrent_clear_side_effect(*args, **kwargs):
+            barrier.wait()
+            barrier.wait()
+            from core.presence.opportunity_models import Interruptibility
+            return Interruptibility.NORMAL
+
+        def thread_a():
+            with patch(
+                "core.presence.interruption_policy.compute_interruptibility",
+                side_effect=_concurrent_clear_side_effect,
+            ):
+                results["thread_a"] = cm._authorize_pending_suggestion()
+
+        def thread_b():
+            barrier.wait()
+            with cm._pending_suggestion_lock:
+                cm._pending_suggestion_ctx = None
+                cm._pending_suggestion_text = None
+            barrier.wait()
+
+        t_a = threading.Thread(target=thread_a)
+        t_b = threading.Thread(target=thread_b)
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=10)
+        t_b.join(timeout=10)
+
+        assert results["thread_a"] is False
+        assert cm._pending_suggestion_ctx is None
