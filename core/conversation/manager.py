@@ -116,6 +116,7 @@ import queue
 import threading
 import time
 import uuid
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -994,6 +995,14 @@ class ConversationManager:
                 request_id=request_id,
                 privacy_level_str=privacy_level_str,
             )
+
+        # ── Step 9: Suggestion presentation (Slice 2D) ────────────────────────
+        # Attempt to present a pending AUTHORIZED suggestion as text.
+        # Answer-first: the suggestion is appended after the normal response.
+        # At most one suggestion per response.  No-op if nothing is pending.
+        presented_text = self._present_pending_suggestion(result.response_text)
+        if presented_text is not result.response_text:
+            result = dataclasses.replace(result, response_text=presented_text)
 
         return result
 
@@ -2081,6 +2090,206 @@ class ConversationManager:
                 interruptibility,
             )
             return True
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2D — Text delivery / presentation
+    #
+    # Consumes an AUTHORIZED suggestion and appends bounded suggestion text
+    # to the current textual response.  The suggestion text is appended AFTER
+    # the normal response (answer-first rule).
+    #
+    # Lifecycle: AUTHORIZED → PRESENTATION_PENDING → construct text →
+    #            verify context → PRESENTED.
+    #
+    # Safety invariants:
+    # - No LLM, ModelRouter, AgentController, CSE calls.
+    # - No TTS, VoiceEngine, VoiceAdapter calls.
+    # - No PresenceEngine.dismiss() or PresenceEngine.accept() calls.
+    # - No new thread, no new queue.
+    # - Uses existing _pending_suggestion_lock for synchronisation.
+    # - TEXT delivery only.  SILENT: no presentation.  VOICE: not handled here.
+    # - At most ONE suggestion per response.
+    # - PRESENTED is set ONLY AFTER the text is actually committed.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _present_pending_suggestion(self, response_text: str) -> str:
+        """
+        Attempt to present a pending AUTHORIZED suggestion as text.
+
+        Returns *response_text* with the suggestion appended on success,
+        or the original *response_text* unchanged on failure.
+
+        Concurrency pattern (matches user specification):
+            1. lock → 2. snapshot authorized context → 3. revalidate
+               session/state/expiry → 4. transition to PRESENTATION_PENDING →
+            5. release lock → 6. construct bounded text → 7. integrate into
+               current response → 8. reacquire lock → 9. verify context is
+               still the same → 10. transition to PRESENTED.
+
+        Thread-safe.  Never calls forbidden subsystems.
+        """
+        # ── Step 1–4: Lock, snapshot, revalidate, transition ─────────────────
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return response_text
+
+            # Must be AUTHORIZED
+            if ctx.state != _SuggestionDeliveryState.AUTHORIZED:
+                return response_text
+
+            # Re-check expiry
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2D] Presentation: suggestion %s expired.",
+                    ctx.suggestion_id[:16],
+                )
+                return response_text
+
+            # Session must still be current
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if not ctx.session_id or ctx.session_id != current_session:
+                log.debug(
+                    "[CM-2D] Presentation: stale session %s (current=%s).",
+                    ctx.session_id[:8] if ctx.session_id else "''",
+                    current_session[:8] if current_session else "''",
+                )
+                return response_text
+
+            # TEXT delivery only — SILENT and VOICE are not presented here
+            if ctx.delivery_mode != "text":
+                log.debug(
+                    "[CM-2D] Presentation: delivery_mode=%s, not TEXT.",
+                    ctx.delivery_mode,
+                )
+                return response_text
+
+            # Check confirm/clarify state
+            with self._pending_lock:
+                in_confirmation = self._pending_confirm is not None
+                in_clarification = self._pending_clarify is not None
+
+            if in_confirmation:
+                log.debug("[CM-2D] Presentation: blocked by WAITING_CONFIRMATION.")
+                return response_text
+
+            if in_clarification:
+                log.debug("[CM-2D] Presentation: blocked by WAITING_CLARIFICATION.")
+                return response_text
+
+            # Transition AUTHORIZED → PRESENTATION_PENDING
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.PRESENTATION_PENDING
+            ):
+                log.debug("[CM-2D] Presentation: invalid transition (unexpected).")
+                return response_text
+
+            ctx.state = _SuggestionDeliveryState.PRESENTATION_PENDING
+
+            # Snapshot identity for post-construction verification
+            snap_suggestion_id = ctx.suggestion_id
+            snap_cooldown_key = ctx.cooldown_key
+            snap_session_id = ctx.session_id
+
+        # ── Steps 5–7: Release lock, construct text, integrate ───────────────
+        # Build the suggestion text from the Suggestion object via PresenceEngine
+        suggestion_text = None
+        try:
+            if self._presence is not None:
+                suggestion_obj = self._presence.get_suggestion()
+                if suggestion_obj is not None:
+                    stype = getattr(suggestion_obj, "suggestion_type", None)
+                    reason = getattr(suggestion_obj, "reason", "")
+                    if stype is not None and reason:
+                        suggestion_text = f"[Suggestion] {stype}: {reason}"
+        except Exception as exc:
+            log.debug("[CM-2D] Presentation: get_suggestion error: %s", exc)
+
+        if suggestion_text is None:
+            # Cannot construct text — roll back to AUTHORIZED
+            with self._pending_suggestion_lock:
+                ctx2 = self._pending_suggestion_ctx
+                if (ctx2 is not None
+                        and ctx2.suggestion_id == snap_suggestion_id
+                        and ctx2.state == _SuggestionDeliveryState.PRESENTATION_PENDING):
+                    ctx2.state = _SuggestionDeliveryState.AUTHORIZED
+                    log.debug(
+                        "[CM-2D] Presentation: rolled back to AUTHORIZED "
+                        "(no suggestion text)."
+                    )
+            return response_text
+
+        # Integrate: answer-first, suggestion appended after
+        modified_response = f"{response_text}\n\n{suggestion_text}"
+
+        # ── Steps 8–10: Reacquire lock, verify, transition to PRESENTED ──────
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                log.debug(
+                    "[CM-2D] Presentation: context cleared during text construction."
+                )
+                return response_text
+
+            # Verify identity — must be the same suggestion
+            if ctx.suggestion_id != snap_suggestion_id:
+                log.debug(
+                    "[CM-2D] Presentation: context replaced during text "
+                    "construction (was %s, now %s).",
+                    snap_suggestion_id[:16], ctx.suggestion_id[:16],
+                )
+                return response_text
+
+            # Must still be PRESENTATION_PENDING
+            if ctx.state != _SuggestionDeliveryState.PRESENTATION_PENDING:
+                log.debug(
+                    "[CM-2D] Presentation: state changed during text "
+                    "construction (now %s).", ctx.state.value,
+                )
+                return response_text
+
+            # Re-check session
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if ctx.session_id != current_session:
+                log.debug(
+                    "[CM-2D] Presentation: session rotated during text "
+                    "construction."
+                )
+                return response_text
+
+            # Re-check expiry
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2D] Presentation: expired during text construction."
+                )
+                return response_text
+
+            # Transition PRESENTATION_PENDING → PRESENTED
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.PRESENTED
+            ):
+                log.debug(
+                    "[CM-2D] Presentation: invalid PRESENTED transition "
+                    "(unexpected)."
+                )
+                return response_text
+
+            ctx.state = _SuggestionDeliveryState.PRESENTED
+            ctx.delivered_at = time.time()
+            self._pending_suggestion_text = suggestion_text
+            self._last_presented_suggestion_id = ctx.suggestion_id
+            log.debug(
+                "[CM-2D] Suggestion %s presented as text.",
+                ctx.suggestion_id[:24],
+            )
+
+        return modified_response
 
     def _stale_result(self, source: str = "text") -> ConversationTurnResult:
         """Return an empty result for a discarded stale turn (session/generation mismatch)."""

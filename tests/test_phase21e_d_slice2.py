@@ -2199,3 +2199,668 @@ class TestT2C24_RaceCondition:
 
         assert results["thread_a"] is False
         assert cm._pending_suggestion_ctx is None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 21E-D Slice 2D — Text Delivery Tests
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Tests: T-2D-01 through T-2D-24 (+ edge-case extras)
+#
+# Coverage:
+# - AUTHORIZED → PRESENTATION_PENDING transition                     (T-2D-01)
+# - TEXT suggestion appended to textual response                      (T-2D-02)
+# - Suggestion appears AFTER normal response                          (T-2D-03)
+# - Exact format: [Suggestion] {SuggestionType}: {reason}             (T-2D-04)
+# - SILENT suggestion not presented                                   (T-2D-05)
+# - VOICE suggestion not presented by 2D                              (T-2D-06)
+# - Unrelated user response not interpreted as dismissal              (T-2D-07)
+# - Expired authorized suggestion not presented                       (T-2D-08)
+# - Session rotation prevents presentation                            (T-2D-09)
+# - WAITING_CONFIRMATION blocks presentation                          (T-2D-10)
+# - WAITING_CLARIFICATION blocks presentation                         (T-2D-11)
+# - PRESENTATION_PENDING → PRESENTED only after response mutation     (T-2D-12)
+# - Failed response integration does not produce PRESENTED            (T-2D-13)
+# - At most one suggestion per response                               (T-2D-14)
+# - Second suggestion not appended to same response                   (T-2D-15)
+# - Terminal state cannot be presented                                 (T-2D-16)
+# - No VoiceEngine/TTS call                                           (T-2D-17)
+# - No ModelRouter/LLM call                                           (T-2D-18)
+# - No AgentController/execution call                                  (T-2D-19)
+# - No PresenceEngine.dismiss()/accept() call                         (T-2D-20)
+# - Concurrent session change cannot result in stale PRESENTED state  (T-2D-21)
+# - Concurrent context replacement cannot mark replacement PRESENTED  (T-2D-22)
+# - Existing 2C authorization tests remain green                      (T-2D-23)
+# - Existing 2B lifecycle tests remain green                          (T-2D-24)
+#
+# Architecture note (CRITICAL — do not remove):
+# ─────────────────────────────────────────────────────────────────────────────
+# Slice 2D is presentation only.  TEXT delivery only.
+# No LLM.  No TTS.  No AgentController.  No PresenceEngine.dismiss()/accept().
+# No new thread, no new queue.  The method transitions
+# AUTHORIZED → PRESENTATION_PENDING → PRESENTED.
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+def _make_authorized_ctx_cm(
+    session_id="test-session-001",
+    cooldown_key="activity:test",
+    delivery_mode="text",
+    suggestion_type=SuggestionType.OFFER_DEBUGGING_HELP,
+    reason="Test suggestion reason",
+    expires_at=0.0,
+):
+    """
+    Create a CM with an AUTHORIZED suggestion context and a matching
+    PresenceEngine mock that returns a Suggestion with the given type/reason.
+
+    Returns (cm, suggestion_obj).
+    """
+    cm = _make_minimal_cm()
+    with cm._session_id_lock:
+        cm._last_session_id = session_id
+
+    # Create a suggestion object for the presence mock
+    sug = _make_suggestion(
+        cooldown_key=cooldown_key,
+        suggestion_type=suggestion_type,
+        delivery_mode=DeliveryMode.TEXT,
+    )
+    # Override reason via object.__setattr__ since Suggestion is frozen
+    object.__setattr__(sug, "reason", reason)
+
+    mock_pe = MagicMock()
+    mock_pe.get_suggestion.return_value = sug
+    mock_pe.get_state.return_value = MagicMock()
+    cm._presence = mock_pe
+
+    # Create ELIGIBLE context and advance to AUTHORIZED
+    assert cm._create_suggestion_delivery_ctx(
+        cooldown_key=cooldown_key,
+        delivery_mode=delivery_mode,
+        expires_at=expires_at,
+        session_id=session_id,
+    )
+    ctx = cm._pending_suggestion_ctx
+    assert ctx is not None
+    # Manually advance to AUTHORIZED (mimics _authorize_pending_suggestion)
+    ctx.state = _SuggestionDeliveryState.AUTHORIZED
+
+    return cm, sug
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-01: AUTHORIZED → PRESENTATION_PENDING transition
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D01_AuthorizedToPresentationPending:
+    """AUTHORIZED suggestion transitions through PRESENTATION_PENDING."""
+
+    def test_presentation_transitions_through_pending(self):
+        cm, sug = _make_authorized_ctx_cm()
+        result = cm._present_pending_suggestion("Hello user")
+        # Should have succeeded — ctx should be PRESENTED (passed through PENDING)
+        ctx = cm._pending_suggestion_ctx
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-02: TEXT suggestion appended to textual response
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D02_TextSuggestionAppended:
+    """Presented suggestion is appended to the response text."""
+
+    def test_suggestion_text_in_response(self):
+        cm, sug = _make_authorized_ctx_cm(reason="You might need debugging help")
+        result = cm._present_pending_suggestion("Here is your answer.")
+        assert "[Suggestion]" in result
+        assert "You might need debugging help" in result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-03: Suggestion appears AFTER normal response
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D03_AnswerFirstOrder:
+    """The user's answer comes first; the suggestion is appended after."""
+
+    def test_answer_precedes_suggestion(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Debug help available")
+        response = "Here is your answer."
+        result = cm._present_pending_suggestion(response)
+        # Answer must come first
+        answer_pos = result.index("Here is your answer.")
+        suggestion_pos = result.index("[Suggestion]")
+        assert answer_pos < suggestion_pos
+
+    def test_separated_by_double_newline(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Debug help available")
+        result = cm._present_pending_suggestion("Answer text")
+        assert "Answer text\n\n[Suggestion]" in result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-04: Exact format: [Suggestion] {SuggestionType}: {reason}
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D04_ExactFormat:
+    """Suggestion text follows exact format specification."""
+
+    def test_exact_format_debugging(self):
+        cm, sug = _make_authorized_ctx_cm(
+            suggestion_type=SuggestionType.OFFER_DEBUGGING_HELP,
+            reason="Error pattern detected",
+        )
+        result = cm._present_pending_suggestion("Your answer.")
+        assert "[Suggestion] OFFER_DEBUGGING_HELP: Error pattern detected" in result
+
+    def test_exact_format_research(self):
+        cm, sug = _make_authorized_ctx_cm(
+            suggestion_type=SuggestionType.OFFER_RESEARCH_HELP,
+            reason="Topic matches research query",
+        )
+        result = cm._present_pending_suggestion("Response.")
+        assert "[Suggestion] OFFER_RESEARCH_HELP: Topic matches research query" in result
+
+    def test_no_emoji_in_output(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help available")
+        result = cm._present_pending_suggestion("Answer.")
+        # Check no common emoji ranges
+        import re
+        emoji_pattern = re.compile(
+            "[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
+            "\U0001F1E0-\U0001F1FF\U00002702-\U000027B0\U000024C2-\U0001F251]+",
+            flags=re.UNICODE,
+        )
+        assert not emoji_pattern.search(result)
+
+    def test_no_internal_ids_exposed(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        result = cm._present_pending_suggestion("Answer.")
+        ctx = cm._pending_suggestion_ctx
+        # Internal suggestion_id, cooldown_key must not appear in output
+        assert ctx.suggestion_id not in result
+        assert "cooldown" not in result.lower()
+        assert "confidence" not in result.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-05: SILENT suggestion not presented
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D05_SilentNotPresented:
+    """SILENT delivery mode is not presented as text."""
+
+    def test_silent_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm(delivery_mode="silent")
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+        assert "[Suggestion]" not in result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-06: VOICE suggestion not presented by 2D
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D06_VoiceNotPresented:
+    """VOICE delivery mode is not converted to text in 2D."""
+
+    def test_voice_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm(delivery_mode="voice")
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+        assert "[Suggestion]" not in result
+
+    def test_voice_stays_authorized(self):
+        """VOICE suggestion remains in AUTHORIZED state (not advanced)."""
+        cm, sug = _make_authorized_ctx_cm(delivery_mode="voice")
+        cm._present_pending_suggestion("Answer.")
+        ctx = cm._pending_suggestion_ctx
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-07: Unrelated user response not interpreted as dismissal
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D07_UnrelatedNotDismissal:
+    """Calling _present_pending_suggestion does not dismiss or expire."""
+
+    def test_failed_presentation_does_not_dismiss(self):
+        """When presentation fails (no presence), state stays AUTHORIZED, not DISMISSED."""
+        cm = _make_minimal_cm()
+        with cm._session_id_lock:
+            cm._last_session_id = "test-session-001"
+        cm._create_suggestion_delivery_ctx(
+            cooldown_key="activity:test",
+            delivery_mode="text",
+            expires_at=0.0,
+            session_id="test-session-001",
+        )
+        cm._pending_suggestion_ctx.state = _SuggestionDeliveryState.AUTHORIZED
+        # No presence engine → can't get suggestion text → rolls back
+        cm._presence = None
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+        assert ctx.state != _SuggestionDeliveryState.DISMISSED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-08: Expired authorized suggestion not presented
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D08_ExpiredNotPresented:
+    """Expired AUTHORIZED suggestion is not presented."""
+
+    def test_expired_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm(expires_at=time.time() - 10.0)
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-09: Session rotation prevents presentation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D09_SessionRotationPrevents:
+    """Session rotation between authorization and presentation blocks delivery."""
+
+    def test_rotated_session_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm(session_id="session-A")
+        # Rotate session
+        with cm._session_id_lock:
+            cm._last_session_id = "session-B"
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-10: WAITING_CONFIRMATION blocks presentation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D10_ConfirmationBlocks:
+    """Pending confirmation blocks text presentation."""
+
+    def test_confirmation_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm()
+        with cm._pending_lock:
+            cm._pending_confirm = MagicMock()  # simulate pending confirmation
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-11: WAITING_CLARIFICATION blocks presentation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D11_ClarificationBlocks:
+    """Pending clarification blocks text presentation."""
+
+    def test_clarification_returns_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm()
+        with cm._pending_lock:
+            cm._pending_clarify = MagicMock()  # simulate pending clarification
+        response = "Your answer."
+        result = cm._present_pending_suggestion(response)
+        assert result == response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-12: PRESENTATION_PENDING → PRESENTED only after response mutation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D12_PresentedAfterMutation:
+    """PRESENTED is only set after the suggestion text is committed to the response."""
+
+    def test_presented_state_after_success(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help available")
+        result = cm._present_pending_suggestion("Answer.")
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+        assert "[Suggestion]" in result  # text was committed
+
+    def test_delivered_at_is_set(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        before = time.time()
+        cm._present_pending_suggestion("Answer.")
+        after = time.time()
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.delivered_at >= before
+        assert ctx.delivered_at <= after
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-13: Failed response integration does not produce PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D13_FailedIntegrationNotPresented:
+    """Failed text construction does not mark as PRESENTED."""
+
+    def test_no_presence_engine_stays_authorized(self):
+        """No PresenceEngine → cannot get suggestion text → stays AUTHORIZED."""
+        cm, sug = _make_authorized_ctx_cm()
+        cm._presence = None  # remove presence engine
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+    def test_get_suggestion_returns_none_stays_authorized(self):
+        """get_suggestion() returns None → stays AUTHORIZED."""
+        cm, sug = _make_authorized_ctx_cm()
+        cm._presence.get_suggestion.return_value = None
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+    def test_get_suggestion_raises_stays_authorized(self):
+        """get_suggestion() raises → stays AUTHORIZED."""
+        cm, sug = _make_authorized_ctx_cm()
+        cm._presence.get_suggestion.side_effect = RuntimeError("PE error")
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+    def test_suggestion_with_empty_reason_stays_authorized(self):
+        """Suggestion with empty reason cannot construct text → stays AUTHORIZED."""
+        cm, sug = _make_authorized_ctx_cm()
+        mock_sug = MagicMock()
+        mock_sug.suggestion_type = SuggestionType.OFFER_DEBUGGING_HELP
+        mock_sug.reason = ""
+        cm._presence.get_suggestion.return_value = mock_sug
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-14: At most one suggestion per response
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D14_AtMostOne:
+    """At most one suggestion is appended per call."""
+
+    def test_single_suggestion_only(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help 1")
+        result = cm._present_pending_suggestion("Answer.")
+        # Count occurrences of [Suggestion]
+        count = result.count("[Suggestion]")
+        assert count == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-15: Second suggestion not appended to same response
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D15_SecondNotAppended:
+    """After first suggestion is presented, second call is a no-op."""
+
+    def test_second_call_unchanged(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        result1 = cm._present_pending_suggestion("Answer.")
+        assert "[Suggestion]" in result1
+        # Context is now PRESENTED — a second call should be no-op
+        result2 = cm._present_pending_suggestion(result1)
+        assert result2 == result1  # unchanged
+        assert result2.count("[Suggestion]") == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-16: Terminal state cannot be presented
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D16_TerminalNotPresented:
+    """Suggestions in terminal states cannot be presented."""
+
+    def test_dismissed_not_presented(self):
+        cm, sug = _make_authorized_ctx_cm()
+        cm._pending_suggestion_ctx.state = _SuggestionDeliveryState.DISMISSED
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+
+    def test_abandoned_not_presented(self):
+        cm, sug = _make_authorized_ctx_cm()
+        cm._pending_suggestion_ctx.state = _SuggestionDeliveryState.ABANDONED
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+
+    def test_expired_not_presented(self):
+        cm, sug = _make_authorized_ctx_cm()
+        cm._pending_suggestion_ctx.state = _SuggestionDeliveryState.EXPIRED
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+
+    def test_accepted_not_presented(self):
+        cm, sug = _make_authorized_ctx_cm()
+        cm._pending_suggestion_ctx.state = _SuggestionDeliveryState.ACCEPTED
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-17: No VoiceEngine/TTS call
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D17_NoVoiceTTS:
+    """_present_pending_suggestion never calls VoiceEngine or TTS."""
+
+    def test_no_voice_engine_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._voice = MagicMock()  # attach a mock voice engine
+        cm._present_pending_suggestion("Answer.")
+        cm._voice.assert_not_called()
+
+    def test_no_tts_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._tts = MagicMock()
+        cm._present_pending_suggestion("Answer.")
+        cm._tts.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-18: No ModelRouter/LLM call
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D18_NoModelRouterLLM:
+    """_present_pending_suggestion never calls ModelRouter or LLM."""
+
+    def test_no_llm_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._llm = MagicMock()
+        cm._present_pending_suggestion("Answer.")
+        cm._llm.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-19: No AgentController/execution call
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D19_NoAgentController:
+    """_present_pending_suggestion never calls AgentController."""
+
+    def test_no_agent_controller_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._agent_controller = MagicMock()
+        cm._present_pending_suggestion("Answer.")
+        cm._agent_controller.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-20: No PresenceEngine.dismiss()/accept() call
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D20_NoDismissAccept:
+    """_present_pending_suggestion never calls dismiss() or accept()."""
+
+    def test_no_dismiss_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._present_pending_suggestion("Answer.")
+        cm._presence.dismiss.assert_not_called()
+
+    def test_no_accept_call(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        cm._present_pending_suggestion("Answer.")
+        cm._presence.accept.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-21: Concurrent session change cannot result in stale PRESENTED state
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D21_ConcurrentSessionChange:
+    """Session rotation during text construction prevents PRESENTED."""
+
+    def test_session_rotation_during_construction(self):
+        cm, sug = _make_authorized_ctx_cm(
+            session_id="session-A", reason="Help"
+        )
+        # Intercept get_suggestion to rotate session during text construction
+        original_get = cm._presence.get_suggestion
+
+        def rotating_get():
+            result = original_get()
+            with cm._session_id_lock:
+                cm._last_session_id = "session-B"
+            return result
+
+        cm._presence.get_suggestion.side_effect = lambda: rotating_get()
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        # Must NOT be PRESENTED
+        assert ctx.state != _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-22: Concurrent context replacement cannot mark replacement PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D22_ConcurrentContextReplacement:
+    """Context replacement during text construction prevents PRESENTED."""
+
+    def test_context_replacement_during_construction(self):
+        cm, sug = _make_authorized_ctx_cm(
+            cooldown_key="activity:original", reason="Help"
+        )
+        original_ctx_id = cm._pending_suggestion_ctx.suggestion_id
+        # Store the suggestion object to return it without calling the mock
+        stored_sug = cm._presence.get_suggestion.return_value
+
+        def replacing_get():
+            # Replace context with a new one (simulates concurrent replacement)
+            cm._pending_suggestion_ctx = _SuggestionDeliveryContext(
+                suggestion_id="REPLACED:9999",
+                cooldown_key="activity:replaced",
+                state=_SuggestionDeliveryState.AUTHORIZED,
+                delivery_mode="text",
+                session_id="test-session-001",
+            )
+            return stored_sug
+
+        cm._presence.get_suggestion.side_effect = replacing_get
+        result = cm._present_pending_suggestion("Answer.")
+        assert result == "Answer."
+        ctx = cm._pending_suggestion_ctx
+        # The replacement context must NOT be marked PRESENTED
+        assert ctx.suggestion_id == "REPLACED:9999"
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-23: Existing 2C authorization tests remain green
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D23_Slice2CRegression:
+    """Slice 2C authorization remains functional after 2D additions."""
+
+    def test_authorize_still_works(self):
+        mock_pe = _make_presence_mock(interruptibility_value="NORMAL")
+        cm = _make_authorized_cm(presence=mock_pe)
+        assert _create_eligible_ctx(cm)
+
+        with patch(
+            "core.presence.interruption_policy.compute_interruptibility"
+        ) as mock_policy:
+            from core.presence.opportunity_models import Interruptibility
+            mock_policy.return_value = Interruptibility.NORMAL
+            assert cm._authorize_pending_suggestion() is True
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-24: Existing 2B lifecycle tests remain green
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D24_Slice2BRegression:
+    """Slice 2B delivery state infrastructure remains functional."""
+
+    def test_create_eligible_context(self):
+        cm = _make_minimal_cm()
+        with cm._session_id_lock:
+            cm._last_session_id = "test-session-001"
+        assert cm._create_suggestion_delivery_ctx(
+            cooldown_key="activity:test",
+            delivery_mode="text",
+            expires_at=0.0,
+            session_id="test-session-001",
+        )
+        ctx = cm._pending_suggestion_ctx
+        assert ctx is not None
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+
+    def test_valid_transitions(self):
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.AUTHORIZED,
+            _SuggestionDeliveryState.PRESENTATION_PENDING,
+        )
+        assert _is_valid_delivery_transition(
+            _SuggestionDeliveryState.PRESENTATION_PENDING,
+            _SuggestionDeliveryState.PRESENTED,
+        )
+
+    def test_terminal_states_final(self):
+        for terminal in _TERMINAL_DELIVERY_STATES:
+            assert not _is_valid_delivery_transition(
+                terminal, _SuggestionDeliveryState.AUTHORIZED
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2D-25 (extra): _pending_suggestion_text is set on success
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2D25_PendingSuggestionTextSet:
+    """_pending_suggestion_text is set to the constructed text on success."""
+
+    def test_pending_text_set(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Available help")
+        assert cm._pending_suggestion_text is None
+        cm._present_pending_suggestion("Answer.")
+        assert cm._pending_suggestion_text is not None
+        assert "[Suggestion]" in cm._pending_suggestion_text
+        assert "Available help" in cm._pending_suggestion_text
+
+    def test_last_presented_id_set(self):
+        cm, sug = _make_authorized_ctx_cm(reason="Help")
+        assert cm._last_presented_suggestion_id is None
+        cm._present_pending_suggestion("Answer.")
+        assert cm._last_presented_suggestion_id is not None
+        assert cm._last_presented_suggestion_id == cm._pending_suggestion_ctx.suggestion_id
