@@ -2864,3 +2864,1014 @@ class TestT2D25_PendingSuggestionTextSet:
         cm._present_pending_suggestion("Answer.")
         assert cm._last_presented_suggestion_id is not None
         assert cm._last_presented_suggestion_id == cm._pending_suggestion_ctx.suggestion_id
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 21E-D Slice 2E — Voice Delivery Tests
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Tests: T-2E-01 through T-2E-30
+#
+# Coverage:
+# - attach_voice_engine() stores reference                            (T-2E-01)
+# - voice_engine= constructor param wired                            (T-2E-02)
+# - No VoiceEngine → ABANDONED                                       (T-2E-03)
+# - VoiceEngine not running (is_running=False) → ABANDONED            (T-2E-04)
+# - VoiceEngine busy (state=SPEAKING) → ABANDONED                    (T-2E-05)
+# - Happy path: AUTHORIZED → PRESENTED via speak()                   (T-2E-06)
+# - speak() called exactly once on happy path                        (T-2E-07)
+# - speak() called with priority=False                               (T-2E-08)
+# - TEXT delivery mode: voice not called                             (T-2E-09)
+# - SILENT delivery mode: voice not called                           (T-2E-10)
+# - Session mismatch → skips voice (returns without transition)      (T-2E-11)
+# - Expiry before delivery → EXPIRED, no speak()                     (T-2E-12)
+# - WAITING_CONFIRMATION → no voice delivery                         (T-2E-13)
+# - WAITING_CLARIFICATION → no voice delivery                        (T-2E-14)
+# - Voice text build failure → rollback to AUTHORIZED                (T-2E-15)
+# - speak() exception → ABANDONED                                    (T-2E-16)
+# - Context replaced during speak() → not PRESENTED                  (T-2E-17)
+# - State changed during speak() → not PRESENTED                     (T-2E-18)
+# - Session rotated during speak() → not PRESENTED                   (T-2E-19)
+# - Expiry during speak() → EXPIRED                                   (T-2E-20)
+# - ABANDONED is terminal (no further transition)                    (T-2E-21)
+# - VoiceEngine.start() is never called                              (T-2E-22)
+# - VoiceEngine._is_speaking not accessed (no private field access)  (T-2E-23)
+# - VoiceEngine._tts_queue not accessed (no private field access)    (T-2E-24)
+# - delivered_at set on PRESENTED                                    (T-2E-25)
+# - _last_presented_suggestion_id set on PRESENTED                   (T-2E-26)
+# - _pending_suggestion_text set on PRESENTED                        (T-2E-27)
+# - attach_voice_engine(None) detaches engine                        (T-2E-28)
+# - Non-AUTHORIZED suggestion → no voice delivery                    (T-2E-29)
+# - No pending suggestion → no voice delivery                        (T-2E-30)
+#
+# Architecture note (CRITICAL — do not remove):
+# ─────────────────────────────────────────────────────────────────────────────
+# VoiceEngine.speak() is the public delivery boundary for proactive voice.
+# VoiceAdapter._speak() is private and MUST NOT be called from CM.
+# PRESENTED means speak() was accepted (queued), not TTS playback completed.
+# Voice busy → ABANDONED (one attempt). Not running → ABANDONED. No auto-start.
+# No lock held while calling VoiceEngine.speak().
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2E Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _make_mock_voice_engine(
+    is_running: bool = True,
+    state_value: str = "idle",  # "idle", "listening", "processing", "speaking", "executing"
+) -> MagicMock:
+    """
+    Create a mock VoiceEngine with controlled public API responses.
+
+    Uses PropertyMock for is_running and state properties.
+    speak() is a regular mock that returns None (matching real behaviour).
+    """
+    ve = MagicMock(spec_set=[
+        "is_running", "state", "speak",
+        "is_mic_available", "voice_mode", "status",
+        "list_voices", "set_voice", "set_voice_mode",
+        "set_wake_words", "set_speed", "set_volume",
+        "drain_print_queue", "speak_progress",
+        "listen_once", "check_thread_health",
+        # Intentionally exclude private members:
+        # _is_speaking, _state, _tts_queue, interrupt, start, stop
+    ])
+    type(ve).is_running = PropertyMock(return_value=is_running)
+
+    # Build a mock state object whose .value attribute equals state_value
+    state_mock = MagicMock()
+    state_mock.value = state_value
+    type(ve).state = PropertyMock(return_value=state_mock)
+
+    ve.speak.return_value = None  # speak() always returns None
+    return ve
+
+
+def _make_voice_authorized_cm(
+    session_id: str = "test-session-voice-001",
+    cooldown_key: str = "activity:voice_test",
+    delivery_mode: str = "voice",
+    suggestion_type: "SuggestionType" = SuggestionType.OFFER_DEBUGGING_HELP,
+    reason: str = "Voice test suggestion reason",
+    expires_at: float = 0.0,
+    voice_engine: object = None,
+) -> "tuple[ConversationManager, object]":
+    """
+    Create a CM with an AUTHORIZED VOICE suggestion context.
+
+    Wires a mock PresenceEngine that returns a matching Suggestion.
+    Optionally wires a VoiceEngine via attach_voice_engine().
+
+    Returns (cm, suggestion_obj).
+    """
+    cm = _make_minimal_cm()
+    with cm._session_id_lock:
+        cm._last_session_id = session_id
+
+    sug = _make_suggestion(
+        cooldown_key=cooldown_key,
+        suggestion_type=suggestion_type,
+        delivery_mode=DeliveryMode.VOICE,
+    )
+    object.__setattr__(sug, "reason", reason)
+
+    mock_pe = MagicMock()
+    mock_pe.get_suggestion.return_value = sug
+    mock_pe.get_state.return_value = MagicMock()
+    cm._presence = mock_pe
+
+    assert cm._create_suggestion_delivery_ctx(
+        cooldown_key=cooldown_key,
+        delivery_mode=delivery_mode,
+        expires_at=expires_at,
+        session_id=session_id,
+    )
+    ctx = cm._pending_suggestion_ctx
+    assert ctx is not None
+    ctx.state = _SuggestionDeliveryState.AUTHORIZED
+
+    if voice_engine is not None:
+        cm.attach_voice_engine(voice_engine)
+
+    return cm, sug
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-01: attach_voice_engine() stores reference
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E01_AttachVoiceEngine:
+    """attach_voice_engine() sets _voice_engine on CM."""
+
+    def test_attach_stores_reference(self):
+        cm = _make_minimal_cm()
+        ve = _make_mock_voice_engine()
+        cm.attach_voice_engine(ve)
+        assert cm._voice_engine is ve
+
+    def test_attach_overwrites_previous(self):
+        cm = _make_minimal_cm()
+        ve1 = _make_mock_voice_engine()
+        ve2 = _make_mock_voice_engine()
+        cm.attach_voice_engine(ve1)
+        cm.attach_voice_engine(ve2)
+        assert cm._voice_engine is ve2
+
+    def test_initial_voice_engine_is_none(self):
+        cm = _make_minimal_cm()
+        assert cm._voice_engine is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-02: voice_engine= constructor param
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E02_ConstructorParam:
+    """voice_engine= constructor param wires _voice_engine at construction."""
+
+    def test_constructor_param_wired(self):
+        ve = _make_mock_voice_engine()
+        session_mgr = MagicMock()
+        session_mgr.get_or_create_session.return_value = MagicMock(
+            session_id="s1",
+            snapshot=MagicMock(return_value=MagicMock(
+                state=MagicMock(value="active"),
+            )),
+        )
+        cm = ConversationManager(
+            session_manager=session_mgr,
+            context_builder=MagicMock(),
+            intent_router=MagicMock(),
+            agent_controller=MagicMock(),
+            voice_engine=ve,
+        )
+        assert cm._voice_engine is ve
+
+    def test_default_voice_engine_is_none(self):
+        cm = _make_minimal_cm()
+        assert cm._voice_engine is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-03: No VoiceEngine → ABANDONED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E03_NoVoiceEngine:
+    """When no VoiceEngine is attached, VOICE suggestion is ABANDONED."""
+
+    def test_no_engine_abandoned(self):
+        cm, _ = _make_voice_authorized_cm(voice_engine=None)
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+    def test_no_engine_speak_not_called(self):
+        """When there is no engine, speak() is obviously not called."""
+        cm, _ = _make_voice_authorized_cm(voice_engine=None)
+        # No exception should be raised
+        cm._present_pending_suggestion_voice()
+        # State is ABANDONED — not PRESENTED, not PRESENTATION_PENDING
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-04: VoiceEngine not running → ABANDONED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E04_VoiceEngineNotRunning:
+    """When VoiceEngine.is_running == False, suggestion is ABANDONED."""
+
+    def test_not_running_abandoned(self):
+        ve = _make_mock_voice_engine(is_running=False, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+    def test_not_running_speak_never_called(self):
+        """speak() must not be called if engine is not running."""
+        ve = _make_mock_voice_engine(is_running=False, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_not_running_start_never_called(self):
+        """VoiceEngine.start() must never be called — user must enable voice."""
+        ve = _make_mock_voice_engine(is_running=False)
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve)
+
+        cm._present_pending_suggestion_voice()
+
+        # Verify start() was not called (it's not even in spec_set, so this
+        # just confirms no AttributeError and state is ABANDONED)
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-05: VoiceEngine busy (SPEAKING) → ABANDONED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E05_VoiceEngineBusy:
+    """When VoiceEngine.state == SPEAKING, suggestion is ABANDONED (one attempt)."""
+
+    def test_speaking_abandoned(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="speaking")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+    def test_speaking_speak_never_called(self):
+        """speak() must NOT be called when voice is busy."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="speaking")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_listening_does_not_abandon(self):
+        """LISTENING state is not 'busy' — speak() is allowed."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="listening")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Test reason")
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+        ve.speak.assert_called_once()
+
+    def test_idle_does_not_abandon(self):
+        """IDLE state is available — speak() is allowed."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Test reason")
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-06: Happy path — AUTHORIZED → PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E06_HappyPath:
+    """Full happy path: AUTHORIZED VOICE suggestion → PRESENTED."""
+
+    def test_authorized_to_presented(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Time for a break")
+
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+
+    def test_no_exception_raised(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Suggestion")
+        # Must not raise
+        cm._present_pending_suggestion_voice()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-07: speak() called exactly once
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E07_SpeakCalledOnce:
+    """VoiceEngine.speak() is called exactly once on the happy path."""
+
+    def test_speak_called_once(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Once only")
+
+        cm._present_pending_suggestion_voice()
+
+        assert ve.speak.call_count == 1
+
+    def test_speak_receives_suggestion_text(self):
+        """speak() receives the formatted suggestion text."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, sug = _make_voice_authorized_cm(
+            voice_engine=ve,
+            reason="You should take a break",
+        )
+
+        cm._present_pending_suggestion_voice()
+
+        call_args = ve.speak.call_args
+        assert call_args is not None
+        # First positional argument is the text
+        spoken_text = call_args[0][0]
+        assert "[Suggestion]" in spoken_text
+        assert "You should take a break" in spoken_text
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-08: speak() called with priority=False
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E08_SpeakPriorityFalse:
+    """VoiceEngine.speak() is called with priority=False (never priority=True)."""
+
+    def test_priority_is_false(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Break time")
+
+        cm._present_pending_suggestion_voice()
+
+        call_kwargs = ve.speak.call_args[1]
+        assert "priority" in call_kwargs
+        assert call_kwargs["priority"] is False
+
+    def test_priority_true_never_passed(self):
+        """Verify priority=True is NEVER passed — it would drain the TTS queue."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Break")
+
+        cm._present_pending_suggestion_voice()
+
+        call_kwargs = ve.speak.call_args[1]
+        assert call_kwargs.get("priority") is not True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-09: TEXT delivery mode — voice not triggered
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E09_TextModeSkipped:
+    """When delivery_mode='text', voice delivery is a no-op."""
+
+    def test_text_mode_no_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        # Use _make_authorized_ctx_cm which defaults delivery_mode="text"
+        cm, _ = _make_authorized_ctx_cm(delivery_mode="text", reason="Text mode")
+        cm.attach_voice_engine(ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_text_mode_state_unchanged(self):
+        """TEXT mode suggestion stays AUTHORIZED after voice call."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_authorized_ctx_cm(delivery_mode="text", reason="Text mode")
+        cm.attach_voice_engine(ve)
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-10: SILENT delivery mode — voice not triggered
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E10_SilentModeSkipped:
+    """When delivery_mode='silent', voice delivery is a no-op."""
+
+    def test_silent_mode_no_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_authorized_ctx_cm(delivery_mode="silent", reason="Silent mode")
+        cm.attach_voice_engine(ve)
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_silent_mode_state_unchanged(self):
+        """SILENT mode suggestion stays AUTHORIZED after voice call."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_authorized_ctx_cm(delivery_mode="silent", reason="Silent mode")
+        cm.attach_voice_engine(ve)
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-11: Session mismatch → no voice delivery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E11_SessionMismatch:
+    """Stale session → voice delivery skipped, suggestion state unchanged."""
+
+    def test_stale_session_no_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            session_id="session-A",
+            reason="Session test",
+        )
+        # Rotate session
+        with cm._session_id_lock:
+            cm._last_session_id = "session-B"
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_stale_session_state_unchanged(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            session_id="session-A",
+            reason="Session test",
+        )
+        ctx = cm._pending_suggestion_ctx
+        with cm._session_id_lock:
+            cm._last_session_id = "session-B"
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-12: Expiry before delivery → EXPIRED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E12_ExpiryBeforeDelivery:
+    """Expired suggestion → state=EXPIRED, speak() not called."""
+
+    def test_expired_no_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            expires_at=time.time() - 10.0,
+            reason="Expired suggestion",
+        )
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_expired_state_is_expired(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            expires_at=time.time() - 10.0,
+            reason="Expired suggestion",
+        )
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-13: WAITING_CONFIRMATION → no voice delivery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E13_WaitingConfirmation:
+    """Voice delivery blocked when CM is WAITING_CONFIRMATION."""
+
+    def test_confirmation_blocks_voice(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Confirmation test")
+
+        # Simulate WAITING_CONFIRMATION by setting _pending_confirm
+        with cm._pending_lock:
+            cm._pending_confirm = MagicMock()  # any non-None value
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_confirmation_state_unchanged(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Confirmation test")
+        ctx = cm._pending_suggestion_ctx
+        with cm._pending_lock:
+            cm._pending_confirm = MagicMock()
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-14: WAITING_CLARIFICATION → no voice delivery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E14_WaitingClarification:
+    """Voice delivery blocked when CM is WAITING_CLARIFICATION."""
+
+    def test_clarification_blocks_voice(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Clarification test")
+        with cm._pending_lock:
+            cm._pending_clarify = MagicMock()
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_clarification_state_unchanged(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Clarification test")
+        ctx = cm._pending_suggestion_ctx
+        with cm._pending_lock:
+            cm._pending_clarify = MagicMock()
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-15: Voice text build failure → rollback to AUTHORIZED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E15_VoiceTextBuildFailure:
+    """When get_suggestion() fails to yield text, state rolls back to AUTHORIZED."""
+
+    def test_no_presence_rollback(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Text fail")
+        # Remove presence engine so text can't be built
+        cm._presence = None
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+        ve.speak.assert_not_called()
+
+    def test_get_suggestion_returns_none_rollback(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Text fail")
+        cm._presence.get_suggestion.return_value = None
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+        ve.speak.assert_not_called()
+
+    def test_get_suggestion_raises_rollback(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Text fail")
+        cm._presence.get_suggestion.side_effect = RuntimeError("PE error")
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+        ve.speak.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-16: speak() raises exception → ABANDONED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E16_SpeakRaisesAbandoned:
+    """If speak() raises (and fallback also fails), suggestion is ABANDONED."""
+
+    def test_speak_raises_abandoned(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        ve.speak.side_effect = RuntimeError("TTS engine error")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Raise test")
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+    def test_speak_raises_not_presented(self):
+        """Speak failure must NEVER result in PRESENTED state."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        ve.speak.side_effect = OSError("Audio device unavailable")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Raise test")
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state != _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-17: Context replaced during speak() → not PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E17_ContextReplacedDuringSpeak:
+    """When context is cleared or replaced during speak(), PRESENTED is not set."""
+
+    def test_context_cleared_during_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Replace test")
+
+        original_snap_id = cm._pending_suggestion_ctx.suggestion_id
+
+        def clear_context(*args, **kwargs):
+            """Simulate context being cleared while speak() executes."""
+            with cm._pending_suggestion_lock:
+                cm._pending_suggestion_ctx = None
+
+        ve.speak.side_effect = clear_context
+
+        # Must not raise
+        cm._present_pending_suggestion_voice()
+
+        # Context is gone — last_presented should not have been set
+        assert cm._last_presented_suggestion_id != original_snap_id
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-18: State changed during speak() → not PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E18_StateChangedDuringSpeak:
+    """When state changes during speak() to non-PRESENTATION_PENDING, not PRESENTED."""
+
+    def test_state_changed_to_abandoned_during_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="State change test")
+        ctx = cm._pending_suggestion_ctx
+
+        def change_state(*args, **kwargs):
+            with cm._pending_suggestion_lock:
+                ctx.state = _SuggestionDeliveryState.ABANDONED
+
+        ve.speak.side_effect = change_state
+
+        cm._present_pending_suggestion_voice()
+
+        # The _abandon_voice_delivery() call from the post-speak check won't
+        # change ABANDONED (already terminal) — but PRESENTED won't be set.
+        assert ctx.state != _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-19: Session rotated during speak() → not PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E19_SessionRotatedDuringSpeak:
+    """Session rotation during speak() prevents PRESENTED transition."""
+
+    def test_session_rotated_during_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            session_id="session-X",
+            reason="Session rotate test",
+        )
+        ctx = cm._pending_suggestion_ctx
+
+        def rotate_session(*args, **kwargs):
+            with cm._session_id_lock:
+                cm._last_session_id = "session-Y"
+
+        ve.speak.side_effect = rotate_session
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state != _SuggestionDeliveryState.PRESENTED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-20: Expiry during speak() → EXPIRED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E20_ExpiryDuringSpeak:
+    """If suggestion expires while speak() is executing, state becomes EXPIRED."""
+
+    def test_expiry_during_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Expiry during speak")
+        ctx = cm._pending_suggestion_ctx
+
+        def expire(*args, **kwargs):
+            # Make the suggestion expire while speak() runs
+            ctx.expires_at = time.time() - 1.0
+
+        ve.speak.side_effect = expire
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.EXPIRED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-21: ABANDONED is terminal (no further transition)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E21_AbandonedIsTerminal:
+    """Once ABANDONED, the state cannot be resurrected or changed."""
+
+    def test_abandoned_is_terminal(self):
+        assert _SuggestionDeliveryState.ABANDONED in _TERMINAL_DELIVERY_STATES
+
+    def test_no_transitions_from_abandoned(self):
+        from core.conversation.manager import _VALID_DELIVERY_TRANSITIONS
+        transitions = _VALID_DELIVERY_TRANSITIONS[_SuggestionDeliveryState.ABANDONED]
+        assert len(transitions) == 0
+
+    def test_voice_busy_abandoned_cannot_be_reused(self):
+        """After voice-busy ABANDONED, calling voice delivery again is a no-op."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="speaking")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Busy test")
+
+        # First call: ABANDONED
+        cm._present_pending_suggestion_voice()
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+        # Second call: still ABANDONED, nothing changes
+        # Simulate engine becomes available — but it doesn't matter
+        type(ve).state = PropertyMock(return_value=MagicMock(value="idle"))
+        cm._present_pending_suggestion_voice()
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        ve.speak.assert_not_called()  # speak() was never called
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-22: VoiceEngine.start() never called
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E22_StartNeverCalled:
+    """CM never calls VoiceEngine.start() — user must enable voice."""
+
+    def test_start_not_called_when_running(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Start test")
+        cm._present_pending_suggestion_voice()
+        # start() is not in spec_set — if it were called, MagicMock would still
+        # accept it. We verify by checking the mock has no 'start' call record.
+        # The spec_set excludes 'start', so any call to ve.start would raise AttributeError.
+        # This test passes if no AttributeError was raised above.
+
+    def test_start_not_called_when_not_running(self):
+        ve = _make_mock_voice_engine(is_running=False)
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Start not running test")
+        # Must not raise AttributeError (start not in spec_set)
+        cm._present_pending_suggestion_voice()
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-23: No private field access — _is_speaking not accessed
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E23_NoPrivateIsSpeak:
+    """CM never accesses VoiceEngine._is_speaking."""
+
+    def test_is_speaking_not_in_spec_set(self):
+        """spec_set excludes _is_speaking — any access would raise AttributeError."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Private test")
+        # If CM accessed _is_speaking, this would raise AttributeError
+        # (spec_set enforces the boundary)
+        cm._present_pending_suggestion_voice()
+        # No AttributeError → _is_speaking was not accessed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-24: No private field access — _tts_queue not accessed
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E24_NoPrivateTtsQueue:
+    """CM never accesses VoiceEngine._tts_queue."""
+
+    def test_tts_queue_not_in_spec_set(self):
+        """spec_set excludes _tts_queue — any access would raise AttributeError."""
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Private test")
+        # If CM accessed _tts_queue, this would raise AttributeError
+        cm._present_pending_suggestion_voice()
+        # No AttributeError → _tts_queue was not accessed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-25: delivered_at set on PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E25_DeliveredAtSet:
+    """ctx.delivered_at is set (non-zero) after PRESENTED."""
+
+    def test_delivered_at_set(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Delivered at test")
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.delivered_at == 0.0
+
+        before = time.time()
+        cm._present_pending_suggestion_voice()
+        after = time.time()
+
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+        assert ctx.delivered_at > 0.0
+        assert before <= ctx.delivered_at <= after
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-26: _last_presented_suggestion_id set on PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E26_LastPresentedIdSet:
+    """_last_presented_suggestion_id is set to the suggestion_id after PRESENTED."""
+
+    def test_last_presented_id_set(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="ID test")
+        ctx = cm._pending_suggestion_ctx
+        assert cm._last_presented_suggestion_id is None
+
+        cm._present_pending_suggestion_voice()
+
+        assert cm._last_presented_suggestion_id == ctx.suggestion_id
+
+    def test_last_presented_id_not_set_on_abandoned(self):
+        ve = _make_mock_voice_engine(is_running=False)
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="ID test")
+
+        cm._present_pending_suggestion_voice()
+
+        assert cm._last_presented_suggestion_id is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-27: _pending_suggestion_text set on PRESENTED
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E27_PendingSuggestionTextSet:
+    """_pending_suggestion_text is set after PRESENTED via voice."""
+
+    def test_pending_text_set(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(
+            voice_engine=ve,
+            reason="Available debugging help",
+        )
+        assert cm._pending_suggestion_text is None
+
+        cm._present_pending_suggestion_voice()
+
+        assert cm._pending_suggestion_text is not None
+        assert "[Suggestion]" in cm._pending_suggestion_text
+        assert "Available debugging help" in cm._pending_suggestion_text
+
+    def test_pending_text_not_set_on_abandoned(self):
+        ve = _make_mock_voice_engine(is_running=False)
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Text test")
+
+        cm._present_pending_suggestion_voice()
+
+        assert cm._pending_suggestion_text is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-28: attach_voice_engine(None) detaches engine
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E28_DetachVoiceEngine:
+    """attach_voice_engine(None) removes VoiceEngine reference."""
+
+    def test_detach_sets_none(self):
+        ve = _make_mock_voice_engine()
+        cm = _make_minimal_cm()
+        cm.attach_voice_engine(ve)
+        assert cm._voice_engine is ve
+
+        cm.attach_voice_engine(None)
+        assert cm._voice_engine is None
+
+    def test_voice_abandoned_after_detach(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Detach test")
+        cm.attach_voice_engine(None)
+        ctx = cm._pending_suggestion_ctx
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        ve.speak.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-29: Non-AUTHORIZED suggestion → no voice delivery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E29_NonAuthorizedSuggestion:
+    """Suggestions not in AUTHORIZED state are not delivered."""
+
+    def test_inferred_not_delivered(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="State test")
+        ctx = cm._pending_suggestion_ctx
+        ctx.state = _SuggestionDeliveryState.INFERRED
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.INFERRED
+        ve.speak.assert_not_called()
+
+    def test_eligible_not_delivered(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="State test")
+        ctx = cm._pending_suggestion_ctx
+        ctx.state = _SuggestionDeliveryState.ELIGIBLE
+
+        cm._present_pending_suggestion_voice()
+
+        assert ctx.state == _SuggestionDeliveryState.ELIGIBLE
+        ve.speak.assert_not_called()
+
+    def test_presented_not_delivered_again(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="State test")
+        ctx = cm._pending_suggestion_ctx
+        ctx.state = _SuggestionDeliveryState.PRESENTED
+
+        cm._present_pending_suggestion_voice()
+
+        # State stays PRESENTED — no transition
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+        ve.speak.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-30: No pending suggestion → no voice delivery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestT2E30_NoPendingSuggestion:
+    """When there is no pending suggestion, voice delivery is a complete no-op."""
+
+    def test_no_context_no_speak(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm = _make_minimal_cm()
+        cm.attach_voice_engine(ve)
+        assert cm._pending_suggestion_ctx is None
+
+        cm._present_pending_suggestion_voice()
+
+        ve.speak.assert_not_called()
+
+    def test_no_context_no_exception(self):
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm = _make_minimal_cm()
+        cm.attach_voice_engine(ve)
+
+        # Must not raise
+        cm._present_pending_suggestion_voice()

@@ -493,6 +493,7 @@ class ConversationManager:
         context_engine:   Optional[Any] = None,  # ContextEngine / OrbitContextEngine
         verbose:          bool = False,
         response_deadline_s: float = _RESPONSE_DEADLINE_S,
+        voice_engine:     Optional[Any] = None,  # VoiceEngine — Phase 21E-D Slice 2E
     ) -> None:
         self._session_mgr    = session_manager
         self._ctx_builder    = context_builder
@@ -504,6 +505,13 @@ class ConversationManager:
         self._ctx_engine     = context_engine
         self._verbose        = verbose
         self._deadline_s     = max(10.0, float(response_deadline_s))
+
+        # Phase 21E-D Slice 2E: VoiceEngine reference for proactive voice delivery.
+        # Optional — CM works without it (voice suggestions are silently skipped).
+        # Set at construction or via attach_voice_engine().
+        # MUST NOT be started by CM. MUST NOT access private VoiceEngine fields.
+        # Public API used: VoiceEngine.is_running, VoiceEngine.state, VoiceEngine.speak().
+        self._voice_engine:  Optional[Any] = voice_engine
 
         # Confirmation / clarification pending state (per active session)
         self._pending_confirm:  Optional[_PendingConfirmation]  = None
@@ -579,6 +587,32 @@ class ConversationManager:
         self._last_presented_suggestion_id: Optional[str] = None
 
         log.debug("[CM] ConversationManager initialised.")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2E — Voice engine wiring
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def attach_voice_engine(self, voice_engine: Optional[Any]) -> None:
+        """
+        Attach (or replace) the VoiceEngine reference used for proactive
+        voice suggestion delivery.
+
+        Safe to call before or after VoiceEngine.start().
+        Does NOT start VoiceEngine.
+        Thread-safe (atomic assignment — reference is read only from
+        _present_pending_suggestion_voice() which checks availability
+        before use).
+
+        Parameters
+        ----------
+        voice_engine : VoiceEngine or None
+            Pass None to detach.
+        """
+        self._voice_engine = voice_engine
+        log.debug(
+            "[CM-2E] VoiceEngine %s.",
+            "attached" if voice_engine is not None else "detached",
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     # Lifecycle
@@ -1003,6 +1037,13 @@ class ConversationManager:
         presented_text = self._present_pending_suggestion(result.response_text)
         if presented_text is not result.response_text:
             result = dataclasses.replace(result, response_text=presented_text)
+
+        # ── Step 10: Suggestion voice delivery (Slice 2E) ─────────────────────
+        # Attempt voice delivery of a pending AUTHORIZED VOICE suggestion.
+        # No-op if delivery_mode is not "voice", or VoiceEngine is unavailable.
+        # Runs after Step 9 (2D text already handled TEXT mode suggestions).
+        # Voice delivery is fire-and-forget: the TTS queue is non-blocking.
+        self._present_pending_suggestion_voice()
 
         return result
 
@@ -2290,6 +2331,355 @@ class ConversationManager:
             )
 
         return modified_response
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2E — Voice delivery / presentation
+    #
+    # Consumes an AUTHORIZED VOICE suggestion and speaks it via VoiceEngine.
+    # Runs AFTER _present_pending_suggestion() (Step 9) so TEXT mode has
+    # already been handled; this method is a no-op for TEXT/SILENT modes.
+    #
+    # Lifecycle: AUTHORIZED → PRESENTATION_PENDING → speak() → PRESENTED
+    #            AUTHORIZED → PRESENTATION_PENDING → [unavailable/busy] → ABANDONED
+    #
+    # Architecture decision — delivery boundary:
+    #   ConversationManager calls VoiceEngine.speak() directly, NOT via
+    #   VoiceAdapter._speak() (private).  VoiceEngine.speak() is the public
+    #   delivery boundary for this proactive path.
+    #
+    #   CM holds a VoiceEngine reference via self._voice_engine, set by
+    #   attach_voice_engine() or the voice_engine= constructor argument.
+    #   This is the only way CM can reach VoiceEngine (it has no other path).
+    #
+    # Double-speak analysis:
+    #   The normal voice response pipeline is:
+    #       VoiceAdapter._speak()  →  VoiceEngine.speak()  (normal response TTS)
+    #   The proactive suggestion pipeline is:
+    #       CM._present_pending_suggestion_voice()  →  VoiceEngine.speak()
+    #   These are SEPARATE utterances queued sequentially in VoiceEngine._tts_queue.
+    #   The normal response TTS fires first (VoiceAdapter's callback runs before
+    #   _process_turn_impl returns in synchronous path, or immediately after the
+    #   worker delivers the result).  The suggestion TTS queues behind it.
+    #   No double-speak: there is no duplication of the same text.
+    #   The suggestion is a SEPARATE proactive voice utterance.
+    #
+    # Safety invariants:
+    # - No LLM, ModelRouter, AgentController, CSE calls.
+    # - No PresenceEngine.dismiss() or PresenceEngine.accept() calls.
+    # - No new thread, no new queue.
+    # - Public VoiceEngine API only: is_running, state, speak(priority=False).
+    # - Do NOT access _is_speaking, _state, _tts_queue directly.
+    # - Do NOT call interrupt(), start(), or use priority=True.
+    # - PRESENTED means the speak() call was accepted (queued) by VoiceEngine.
+    #   It does NOT mean TTS playback completed or the user heard the suggestion.
+    # - Voice busy (SPEAKING state) → ABANDONED.  One attempt only.
+    # - VoiceEngine not running → ABANDONED.  Do NOT call start().
+    # - _pending_suggestion_lock NOT held while calling VoiceEngine.speak().
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _present_pending_suggestion_voice(self) -> None:
+        """
+        Attempt voice delivery of a pending AUTHORIZED VOICE suggestion.
+
+        No-op when:
+        - No pending suggestion.
+        - Suggestion is not AUTHORIZED.
+        - Delivery mode is not "voice".
+        - Session has rotated.
+        - Suggestion has expired.
+        - ConversationManager is WAITING_CONFIRMATION or WAITING_CLARIFICATION.
+        - VoiceEngine is not attached.
+        - VoiceEngine is not running (is_running == False).
+        - VoiceEngine is busy (state == VoiceState.SPEAKING).
+
+        Concurrency pattern (16-step per spec):
+            Steps 1–9: Lock, snapshot, revalidate, transition AUTHORIZED →
+                       PRESENTATION_PENDING, release lock.
+            Step 10:   Inspect public VoiceEngine availability (is_running, state).
+            Step 11:   If unavailable/busy → PRESENTATION_PENDING → ABANDONED, return.
+            Step 12:   Call VoiceEngine.speak(priority=False) — non-blocking.
+            Steps 13–16: Reacquire lock, verify identity/session/state,
+                         transition PRESENTATION_PENDING → PRESENTED on success.
+
+        Thread-safe.  Never calls forbidden subsystems.  Never holds
+        _pending_suggestion_lock while calling VoiceEngine.speak().
+        """
+        # ─────────────────────────────────────────────────────────────────────
+        # Steps 1–9: Acquire lock, snapshot, revalidate, transition,
+        #            release lock.
+        # ─────────────────────────────────────────────────────────────────────
+        with self._pending_suggestion_lock:
+            # Step 1: Check there is a pending context.
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return
+
+            # Step 2: Must be AUTHORIZED.
+            if ctx.state != _SuggestionDeliveryState.AUTHORIZED:
+                return
+
+            # Step 3: VOICE mode only.
+            if ctx.delivery_mode != "voice":
+                log.debug(
+                    "[CM-2E] Delivery mode is %r (not 'voice') — skipping.",
+                    ctx.delivery_mode,
+                )
+                return
+
+            # Step 4: Verify session identity.
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if not ctx.session_id or ctx.session_id != current_session:
+                log.debug(
+                    "[CM-2E] Stale session %s (current=%s) — skipping.",
+                    ctx.session_id[:8] if ctx.session_id else "''",
+                    current_session[:8] if current_session else "''",
+                )
+                return
+
+            # Step 5: Check expiry.
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug(
+                    "[CM-2E] Suggestion %s expired before voice delivery.",
+                    ctx.suggestion_id[:16],
+                )
+                return
+
+            # Step 6: Check confirmation/clarification state.
+            with self._pending_lock:
+                in_confirmation  = self._pending_confirm  is not None
+                in_clarification = self._pending_clarify  is not None
+
+            if in_confirmation:
+                log.debug("[CM-2E] Blocked by WAITING_CONFIRMATION — skipping.")
+                return
+
+            if in_clarification:
+                log.debug("[CM-2E] Blocked by WAITING_CLARIFICATION — skipping.")
+                return
+
+            # Step 7: Validate transition AUTHORIZED → PRESENTATION_PENDING.
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.PRESENTATION_PENDING
+            ):
+                log.debug("[CM-2E] Invalid transition AUTHORIZED→PENDING (unexpected).")
+                return
+
+            # Step 8: Transition AUTHORIZED → PRESENTATION_PENDING.
+            ctx.state = _SuggestionDeliveryState.PRESENTATION_PENDING
+
+            # Step 9: Snapshot suggestion identity and voice text.
+            snap_suggestion_id = ctx.suggestion_id
+            snap_cooldown_key  = ctx.cooldown_key
+            snap_session_id    = ctx.session_id
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Lock released. Build suggestion text while NOT holding lock.
+        # ─────────────────────────────────────────────────────────────────────
+        voice_text: Optional[str] = None
+        try:
+            if self._presence is not None:
+                suggestion_obj = self._presence.get_suggestion()
+                if suggestion_obj is not None:
+                    stype  = getattr(suggestion_obj, "suggestion_type", None)
+                    reason = getattr(suggestion_obj, "reason", "")
+                    if stype is not None and reason:
+                        voice_text = f"[Suggestion] {stype}: {reason}"
+        except Exception as exc:
+            log.debug("[CM-2E] get_suggestion() error: %s", exc)
+
+        if voice_text is None:
+            # Cannot build text — roll back PRESENTATION_PENDING → AUTHORIZED.
+            with self._pending_suggestion_lock:
+                ctx2 = self._pending_suggestion_ctx
+                if (ctx2 is not None
+                        and ctx2.suggestion_id == snap_suggestion_id
+                        and ctx2.state == _SuggestionDeliveryState.PRESENTATION_PENDING):
+                    ctx2.state = _SuggestionDeliveryState.AUTHORIZED
+                    log.debug(
+                        "[CM-2E] Rolled back to AUTHORIZED (no voice text)."
+                    )
+            return
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 10: Inspect public VoiceEngine availability.
+        #
+        # Rules (from spec):
+        # - is_running == False → ABANDONED (do NOT call start()).
+        # - state == SPEAKING  → voice busy → ABANDONED (one attempt only).
+        # ─────────────────────────────────────────────────────────────────────
+        ve = self._voice_engine
+        if ve is None:
+            # No VoiceEngine attached — ABANDONED.
+            log.debug("[CM-2E] No VoiceEngine attached — ABANDONED.")
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 11: Check is_running and state via public API.
+        # ─────────────────────────────────────────────────────────────────────
+        try:
+            ve_running = ve.is_running
+        except Exception as exc:
+            log.debug("[CM-2E] is_running check failed: %s — ABANDONED.", exc)
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        if not ve_running:
+            log.debug("[CM-2E] VoiceEngine not running — ABANDONED (will not start).")
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        # Check voice state — avoid speaking over active TTS.
+        try:
+            ve_state = ve.state
+            # VoiceState.SPEAKING means TTS playback is active.
+            # Import is avoided: compare by value string to stay decoupled.
+            ve_state_val = getattr(ve_state, "value", str(ve_state))
+        except Exception as exc:
+            log.debug("[CM-2E] state check failed: %s — ABANDONED.", exc)
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        if ve_state_val == "speaking":
+            # Voice is busy — one attempt only → ABANDONED.
+            log.debug("[CM-2E] VoiceEngine SPEAKING (busy) — ABANDONED.")
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 12: Call public VoiceEngine.speak(priority=False).
+        # Non-blocking — queues text for TTS processing.
+        # Does NOT hold _pending_suggestion_lock during this call.
+        # ─────────────────────────────────────────────────────────────────────
+        speak_accepted = False
+        try:
+            ve.speak(voice_text, priority=False)
+            speak_accepted = True
+            log.debug(
+                "[CM-2E] VoiceEngine.speak() accepted for suggestion %s.",
+                snap_suggestion_id[:24],
+            )
+        except TypeError:
+            # Older VoiceEngine without priority kwarg — try positional only.
+            try:
+                ve.speak(voice_text)
+                speak_accepted = True
+                log.debug(
+                    "[CM-2E] VoiceEngine.speak() accepted (no priority kwarg) "
+                    "for suggestion %s.",
+                    snap_suggestion_id[:24],
+                )
+            except Exception as exc:
+                log.debug("[CM-2E] VoiceEngine.speak() (positional) raised: %s", exc)
+        except Exception as exc:
+            log.debug("[CM-2E] VoiceEngine.speak() raised: %s", exc)
+
+        if not speak_accepted:
+            # speak() raised — do not mark PRESENTED.
+            log.debug("[CM-2E] speak() failed — not marking PRESENTED.")
+            # Do not abandon (could be transient). Leave in PRESENTATION_PENDING
+            # so the next turn can retry… but spec says ABANDONED on failure.
+            # Actually: spec says fail safely and "do not mark PRESENTED".
+            # "Fail safely" = ABANDONED for voice delivery failures.
+            self._abandon_voice_delivery(snap_suggestion_id)
+            return
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Steps 13–16: Reacquire lock, verify identity/session/state,
+        #              transition PRESENTATION_PENDING → PRESENTED.
+        #
+        # PRESENTED means: speak() successfully queued the text.
+        # It does NOT mean TTS playback completed or the user heard it.
+        # ─────────────────────────────────────────────────────────────────────
+        with self._pending_suggestion_lock:
+            # Step 13: Verify context still exists.
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                log.debug("[CM-2E] Context cleared during speak() — not PRESENTED.")
+                return
+
+            # Step 14a: Verify suggestion identity.
+            if ctx.suggestion_id != snap_suggestion_id:
+                log.debug(
+                    "[CM-2E] Suggestion replaced during speak() "
+                    "(was %s, now %s) — not PRESENTED.",
+                    snap_suggestion_id[:16], ctx.suggestion_id[:16],
+                )
+                return
+
+            # Step 14b: Must still be PRESENTATION_PENDING.
+            if ctx.state != _SuggestionDeliveryState.PRESENTATION_PENDING:
+                log.debug(
+                    "[CM-2E] State changed to %s during speak() — not PRESENTED.",
+                    ctx.state.value,
+                )
+                return
+
+            # Step 14c: Re-check session.
+            with self._session_id_lock:
+                current_session = self._last_session_id
+
+            if ctx.session_id != current_session:
+                log.debug("[CM-2E] Session rotated during speak() — not PRESENTED.")
+                return
+
+            # Step 14d: Re-check expiry.
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                ctx.state = _SuggestionDeliveryState.EXPIRED
+                log.debug("[CM-2E] Expired during speak() — not PRESENTED.")
+                return
+
+            # Step 15: Transition PRESENTATION_PENDING → PRESENTED.
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.PRESENTED
+            ):
+                log.debug("[CM-2E] Invalid transition PENDING→PRESENTED (unexpected).")
+                return
+
+            ctx.state    = _SuggestionDeliveryState.PRESENTED
+            ctx.delivered_at = time.time()
+            self._pending_suggestion_text        = voice_text
+            self._last_presented_suggestion_id   = ctx.suggestion_id
+            log.debug(
+                "[CM-2E] Suggestion %s PRESENTED via voice (speak queued).",
+                ctx.suggestion_id[:24],
+            )
+            # Step 16: Delivery complete.
+
+    def _abandon_voice_delivery(self, snap_suggestion_id: str) -> None:
+        """
+        Transition PRESENTATION_PENDING → ABANDONED for the specified suggestion.
+
+        Called when voice delivery cannot proceed (not running, busy, no engine,
+        speak() failed, or no voice text).
+
+        Safe to call without holding _pending_suggestion_lock — acquires it internally.
+        Does NOT call PresenceEngine.dismiss(), accept(), or any forbidden system.
+        Voice-busy ABANDONED is NOT a user dismissal.
+        """
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+            if ctx is None:
+                return
+            if ctx.suggestion_id != snap_suggestion_id:
+                # Different suggestion now — leave it alone.
+                return
+            if ctx.state != _SuggestionDeliveryState.PRESENTATION_PENDING:
+                # Already transitioned elsewhere — leave it.
+                return
+            if not _is_valid_delivery_transition(
+                ctx.state, _SuggestionDeliveryState.ABANDONED
+            ):
+                log.debug("[CM-2E] Cannot transition to ABANDONED (invalid).")
+                return
+            ctx.state = _SuggestionDeliveryState.ABANDONED
+            log.debug(
+                "[CM-2E] Suggestion %s ABANDONED (voice delivery did not proceed).",
+                snap_suggestion_id[:24],
+            )
 
     def _stale_result(self, source: str = "text") -> ConversationTurnResult:
         """Return an empty result for a discarded stale turn (session/generation mismatch)."""
