@@ -3059,42 +3059,47 @@ class TestT2E02_ConstructorParam:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestT2E03_NoVoiceEngine:
-    """When no VoiceEngine is attached, VOICE suggestion is ABANDONED."""
+    """When no VoiceEngine is attached, VOICE suggestion stays AUTHORIZED (no delivery attempt)."""
 
     def test_no_engine_abandoned(self):
+        """No VE attached → no delivery attempt → suggestion stays AUTHORIZED."""
         cm, _ = _make_voice_authorized_cm(voice_engine=None)
         ctx = cm._pending_suggestion_ctx
         assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
 
         cm._present_pending_suggestion_voice()
 
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        # No VE attached → no delivery attempt made → stays AUTHORIZED.
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
 
     def test_no_engine_speak_not_called(self):
-        """When there is no engine, speak() is obviously not called."""
+        """When there is no engine, speak() is obviously not called; state stays AUTHORIZED."""
         cm, _ = _make_voice_authorized_cm(voice_engine=None)
         # No exception should be raised
         cm._present_pending_suggestion_voice()
-        # State is ABANDONED — not PRESENTED, not PRESENTATION_PENDING
+        # State stays AUTHORIZED — no delivery attempt was made.
         ctx = cm._pending_suggestion_ctx
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# T-2E-04: VoiceEngine not running → ABANDONED
+# T-2E-04: VoiceEngine not running → no delivery attempt → AUTHORIZED stays
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestT2E04_VoiceEngineNotRunning:
-    """When VoiceEngine.is_running == False, suggestion is ABANDONED."""
+    """When VoiceEngine.is_running == False, no delivery attempt is made — suggestion stays AUTHORIZED."""
 
     def test_not_running_abandoned(self):
+        """VE not running → no delivery attempt → suggestion stays AUTHORIZED."""
         ve = _make_mock_voice_engine(is_running=False, state_value="idle")
         cm, _ = _make_voice_authorized_cm(voice_engine=ve)
 
         cm._present_pending_suggestion_voice()
 
+        # No delivery attempt → stays AUTHORIZED.
         ctx = cm._pending_suggestion_ctx
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
 
     def test_not_running_speak_never_called(self):
         """speak() must not be called if engine is not running."""
@@ -3113,9 +3118,9 @@ class TestT2E04_VoiceEngineNotRunning:
         cm._present_pending_suggestion_voice()
 
         # Verify start() was not called (it's not even in spec_set, so this
-        # just confirms no AttributeError and state is ABANDONED)
+        # just confirms no AttributeError and state stays AUTHORIZED).
         ctx = cm._pending_suggestion_ctx
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3662,12 +3667,14 @@ class TestT2E22_StartNeverCalled:
         # This test passes if no AttributeError was raised above.
 
     def test_start_not_called_when_not_running(self):
+        """VE not running → no delivery attempt → state stays AUTHORIZED. start() is never called."""
         ve = _make_mock_voice_engine(is_running=False)
         cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Start not running test")
         # Must not raise AttributeError (start not in spec_set)
         cm._present_pending_suggestion_voice()
+        # No delivery attempt made → stays AUTHORIZED.
         ctx = cm._pending_suggestion_ctx
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3798,6 +3805,7 @@ class TestT2E28_DetachVoiceEngine:
         assert cm._voice_engine is None
 
     def test_voice_abandoned_after_detach(self):
+        """After detach (ve=None), no delivery attempt → suggestion stays AUTHORIZED."""
         ve = _make_mock_voice_engine(is_running=True, state_value="idle")
         cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Detach test")
         cm.attach_voice_engine(None)
@@ -3805,7 +3813,8 @@ class TestT2E28_DetachVoiceEngine:
 
         cm._present_pending_suggestion_voice()
 
-        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+        # No VE → no delivery attempt → stays AUTHORIZED.
+        assert ctx.state == _SuggestionDeliveryState.AUTHORIZED
         ve.speak.assert_not_called()
 
 
@@ -3875,3 +3884,119 @@ class TestT2E30_NoPendingSuggestion:
 
         # Must not raise
         cm._present_pending_suggestion_voice()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-2E-31: PRESENTED semantics regression — speak() does NOT guarantee delivery
+#
+# BACKGROUND (audit of VoiceEngine.speak() at L993-1006 of voice_engine.py):
+#
+#   Two silent-drop cases exist in the VoiceEngine public API:
+#   (a) self._tts is None  → early return, nothing queued, no exception raised.
+#   (b) queue.Full         → put_nowait caught, logged as warning, no exception.
+#
+#   In both cases speak() returns None normally — the caller sees a normal return.
+#
+# CONSEQUENCE FOR CM:
+#   CM currently transitions PRESENTATION_PENDING → PRESENTED when speak()
+#   returns without raising.  PRESENTED therefore means:
+#
+#       "VoiceEngine.speak() was invoked and returned without raising an
+#        exception, per the existing public API contract."
+#
+#   It does NOT mean audio was delivered, queued, or heard by the user.
+#
+# POLICY (2E spec):
+#   This limitation is DOCUMENTED, not fixed, because:
+#   - VoiceEngine.speak() has no return value indicating acceptance.
+#   - CM MUST NOT access _tts_queue, _is_speaking, or _state to verify.
+#   - The existing public API contract is the boundary.
+#
+# These tests assert the current (documented-limitation) behaviour so that
+# any future change that accidentally promotes PRESENTED to mean "confirmed
+# delivery" fails loudly here and references this comment.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestT2E31_PresentedSemanticsRegression:
+    """
+    Regression: PRESENTED means 'speak() returned without raising' per public
+    API contract.  It does NOT guarantee audio delivery.
+
+    Documented limitation: VoiceEngine.speak() silently drops under two
+    conditions without raising an exception (queue.Full, _tts is None).
+    CM has no way to detect this via the public API.
+    """
+
+    def test_presented_means_speak_returned_without_raising(self):
+        """
+        PRESENTED is set when speak() returns normally, regardless of whether
+        audio was actually queued or delivered.
+        """
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Semantics test")
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        # PRESENTED means speak() returned without raising — nothing more.
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+        ve.speak.assert_called_once()
+
+    def test_presented_not_confirmed_audio_delivery(self):
+        """
+        LIMITATION: If speak() silently drops the request (e.g. queue full),
+        CM still transitions to PRESENTED because it cannot detect the drop
+        via the public API.
+
+        This test simulates the silent-drop scenario: speak() raises no
+        exception (returns None), but we configure the mock to record the
+        call so we can assert PRESENTED is set even if delivery was silent.
+
+        Future implementers: do NOT rely on PRESENTED == confirmed delivery.
+        See VoiceEngine.speak() implementation for the two silent-drop cases.
+        """
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        # Simulate silent drop: speak() returns None (like queue.Full case)
+        # Mock already returns None by default — so this is the real behaviour.
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Silent drop test")
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        # CM transitions to PRESENTED even though speak() may have silently dropped.
+        # This is documented behaviour, not a bug to fix here.
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
+
+    def test_presented_only_when_speak_does_not_raise(self):
+        """
+        PRESENTED is NOT set if speak() raises.  Only silent-return cases
+        (including silent drops) result in PRESENTED.
+        """
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        ve.speak.side_effect = RuntimeError("simulated speak failure")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Raise test")
+
+        cm._present_pending_suggestion_voice()
+
+        ctx = cm._pending_suggestion_ctx
+        # speak() raised → ABANDONED, not PRESENTED.
+        assert ctx.state == _SuggestionDeliveryState.ABANDONED
+
+    def test_no_private_members_accessed_during_delivery(self):
+        """
+        Regression: CM must never access _tts_queue, _is_speaking, or _state
+        during voice delivery.  The mock spec_set enforces this — any access
+        to a disallowed attribute raises AttributeError.
+
+        Public API used: is_running (property), state (property), speak() (method).
+        """
+        ve = _make_mock_voice_engine(is_running=True, state_value="idle")
+        cm, _ = _make_voice_authorized_cm(voice_engine=ve, reason="Private access test")
+
+        # Would raise AttributeError if _tts_queue, _is_speaking, or _state accessed.
+        cm._present_pending_suggestion_voice()
+
+        # If we reach here, no forbidden private members were accessed.
+        ctx = cm._pending_suggestion_ctx
+        assert ctx.state == _SuggestionDeliveryState.PRESENTED
