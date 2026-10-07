@@ -336,6 +336,47 @@ _NEGATIVES: frozenset = frozenset({
     "forget it", "skip",
 })
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 21E-D Slice 2F — Suggestion feedback phrase sets
+#
+# These are DISTINCT from _AFFIRMATIVES/_NEGATIVES (which are for
+# WAITING_CONFIRMATION only).  Matching is deterministic: normalize the
+# user's text (strip + lowercase + collapse internal whitespace), then compare
+# against the frozenset using exact equality.  No LLM, no fuzzy matching.
+#
+# Voice and text input use the same rules.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SUGGESTION_AFFIRMATIVES: frozenset = frozenset({
+    "yes", "yeah", "yep", "sure", "okay", "ok", "please", "do it", "go ahead",
+})
+
+_SUGGESTION_NEGATIVES: frozenset = frozenset({
+    "no", "nope", "don't", "dont", "do not", "not now", "no thanks",
+    "dismiss", "skip", "ignore", "cancel",
+})
+
+
+import re as _re  # noqa: E402  — module-level import used by _normalize_suggestion_feedback
+
+
+def _normalize_suggestion_feedback(text: str) -> str:
+    """
+    Normalize user input for deterministic suggestion feedback comparison.
+
+    Steps:
+      1. Strip leading/trailing whitespace.
+      2. Lowercase (case-fold).
+      3. Collapse repeated internal whitespace to a single space.
+
+    Returns the normalized string.  Never raises.
+    """
+    try:
+        return _re.sub(r"\s+", " ", text.strip().lower())
+    except Exception:
+        return text.strip().lower()
+
+
 # Minimum confidence to abandon stale clarification when a new intent arrives
 _ABANDON_CLARIFICATION_CONFIDENCE: float = 0.75
 
@@ -984,8 +1025,27 @@ class ConversationManager:
                 session=session, request_id=request_id,
             )
 
+        # ── Step 3.5: Suggestion feedback (Slice 2F) ─────────────────────────
+        # Evaluate ONLY when an active PRESENTED suggestion exists.
+        # Priority: WAITING_CONFIRMATION / WAITING_CLARIFICATION (Step 3) are
+        # already handled above and short-circuit — this code is never reached
+        # while those states are active.
+        #
+        # Returns (handled=True, result)  → ACCEPTED or DISMISSED: return result.
+        # Returns (handled=False, None)   → ABANDONED or no active PRESENTED ctx:
+        #   continue to Step 4 with the original text.  The user's actual
+        #   request is NOT consumed.
+        fb_handled, fb_result = self._handle_presented_suggestion_feedback(
+            text=text, source=source, voice=voice,
+            session=session, request_id=request_id,
+        )
+        if fb_handled:
+            return fb_result  # type: ignore[return-value]
+        # ABANDONED or no PRESENTED ctx — fall through to normal pipeline.
+
         # ── Step 4: Reference resolution ──────────────────────────────────────
         resolved_text = self._resolve_references(text)
+
 
         # ── Step 5: Presence context (privacy-gated) ─────────────────────────
         presence_state, presence_context, task_context, activity = (
@@ -2728,6 +2788,214 @@ class ConversationManager:
                 "[CM-2E] Suggestion %s ABANDONED (voice delivery did not proceed).",
                 snap_suggestion_id[:24],
             )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Phase 21E-D Slice 2F — Suggestion feedback: ACCEPT / DISMISS / ABANDON
+    #
+    # Invoked from _process_turn_impl() Step 3.5, AFTER confirmation and
+    # clarification checks (Step 3) and BEFORE reference resolution (Step 4).
+    #
+    # Safety invariants:
+    # - No LLM, ModelRouter, AgentController, CSE, or AgentController calls.
+    # - No TTS, VoiceEngine, VoiceAdapter calls.
+    # - No execution of the suggestion whatsoever.  ACCEPTED ≠ EXECUTED.
+    # - No modification of frozen components.
+    # - PresenceEngine bridge (accept/dismiss) called OUTSIDE _pending_suggestion_lock.
+    # - ABANDONED does NOT call PresenceEngine.dismiss().
+    # - Deterministic phrase matching only (frozenset exact match after normalize).
+    # - Voice and text use identical logic.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _handle_presented_suggestion_feedback(
+        self,
+        text:       str,
+        source:     str,
+        voice:      bool,
+        session:    "ConversationSession",
+        request_id: str,
+    ) -> tuple:
+        """
+        Evaluate user input as possible feedback for a PRESENTED suggestion.
+
+        Returns
+        -------
+        (handled: bool, result: Optional[ConversationTurnResult])
+
+        handled=True  → feedback was affirmative (ACCEPTED) or negative (DISMISSED).
+                         result is a ConversationTurnResult to return immediately.
+                         The caller MUST NOT continue to the normal pipeline.
+
+        handled=False → no active PRESENTED suggestion, or feedback was unrelated
+                         (ABANDONED).  result is None.
+                         The caller MUST continue to Step 4 with the original text.
+                         The user's actual request is NOT consumed.
+
+        Concurrency pattern:
+          1. Acquire _pending_suggestion_lock.
+          2. Check ctx exists, state == PRESENTED, session matches, not expired.
+          3. Snapshot cooldown_key and suggestion_id.
+          4. Classify normalized text: affirmative / negative / unrelated.
+          5. Transition state accordingly.
+          6. Release _pending_suggestion_lock.
+          7. Call PresenceEngine bridge (accept/dismiss) OUTSIDE the lock.
+          8. Return (handled, result).
+
+        ACCEPTED ≠ EXECUTED.  The accepted suggestion is recorded as accepted only.
+        No AgentController, ActionDispatcher, or equivalent execution call is made.
+        """
+        normalized = _normalize_suggestion_feedback(text)
+
+        # ── Phase 1: Acquire lock, inspect ctx, classify, transition ─────────
+        snap_cooldown_key  = None
+        snap_suggestion_id = None
+        outcome            = None   # "affirmative" | "negative" | "unrelated" | None
+
+        with self._pending_suggestion_lock:
+            ctx = self._pending_suggestion_ctx
+
+            # Guard 1: No active context → not our business.
+            if ctx is None:
+                return False, None
+
+            # Guard 2: Must be PRESENTED.
+            if ctx.state != _SuggestionDeliveryState.PRESENTED:
+                return False, None
+
+            # Guard 3: Session must match.
+            if ctx.session_id != session.session_id:
+                log.debug(
+                    "[CM-2F] Stale context: session %s != %s — treating as ABANDONED.",
+                    ctx.session_id[:8] if ctx.session_id else "''",
+                    session.session_id[:8] if session.session_id else "''",
+                )
+                # Stale session → ABANDONED (silently, no PE call).
+                if _is_valid_delivery_transition(
+                    ctx.state, _SuggestionDeliveryState.ABANDONED
+                ):
+                    ctx.state = _SuggestionDeliveryState.ABANDONED
+                return False, None
+
+            # Guard 4: Expiry check.
+            if ctx.expires_at > 0.0 and time.time() > ctx.expires_at:
+                if _is_valid_delivery_transition(
+                    ctx.state, _SuggestionDeliveryState.EXPIRED
+                ):
+                    ctx.state = _SuggestionDeliveryState.EXPIRED
+                    log.debug(
+                        "[CM-2F] Suggestion %s expired during feedback evaluation.",
+                        ctx.suggestion_id[:16],
+                    )
+                return False, None
+
+            # Classify (deterministic, no LLM).
+            if normalized in _SUGGESTION_AFFIRMATIVES:
+                outcome = "affirmative"
+            elif normalized in _SUGGESTION_NEGATIVES:
+                outcome = "negative"
+            else:
+                outcome = "unrelated"
+
+            # Snapshot identity for PresenceEngine call (outside lock).
+            snap_cooldown_key  = ctx.cooldown_key
+            snap_suggestion_id = ctx.suggestion_id
+
+            # Transition.
+            if outcome == "affirmative":
+                if _is_valid_delivery_transition(
+                    ctx.state, _SuggestionDeliveryState.ACCEPTED
+                ):
+                    ctx.state = _SuggestionDeliveryState.ACCEPTED
+                    log.debug(
+                        "[CM-2F] Suggestion %s ACCEPTED (input=%r).",
+                        snap_suggestion_id[:24], text[:40],
+                    )
+            elif outcome == "negative":
+                if _is_valid_delivery_transition(
+                    ctx.state, _SuggestionDeliveryState.DISMISSED
+                ):
+                    ctx.state = _SuggestionDeliveryState.DISMISSED
+                    log.debug(
+                        "[CM-2F] Suggestion %s DISMISSED (input=%r).",
+                        snap_suggestion_id[:24], text[:40],
+                    )
+            else:
+                # Unrelated — ABANDONED.
+                if _is_valid_delivery_transition(
+                    ctx.state, _SuggestionDeliveryState.ABANDONED
+                ):
+                    ctx.state = _SuggestionDeliveryState.ABANDONED
+                    log.debug(
+                        "[CM-2F] Suggestion %s ABANDONED (topic change, input=%r).",
+                        snap_suggestion_id[:24], text[:40],
+                    )
+                # Fall through to normal pipeline — do NOT consume the user's request.
+                return False, None
+
+        # ── Phase 2: PresenceEngine bridge (outside lock) ────────────────────
+        # ACCEPTED → PresenceEngine.accept(cooldown_key)
+        # DISMISSED → PresenceEngine.dismiss(cooldown_key)
+        # ABANDONED → no PE call (abandonment ≠ dismissal)
+        if outcome == "affirmative":
+            try:
+                if self._presence is not None and snap_cooldown_key:
+                    self._presence.accept(snap_cooldown_key)
+                    log.debug(
+                        "[CM-2F] PresenceEngine.accept(%r) called for %s.",
+                        snap_cooldown_key, snap_suggestion_id[:24] if snap_suggestion_id else "",
+                    )
+            except Exception as exc:
+                # Bridge failure is non-fatal — state already transitioned to ACCEPTED.
+                log.debug("[CM-2F] PresenceEngine.accept() error (non-fatal): %s", exc)
+
+            # Build ACCEPTED result.
+            # ACCEPTED ≠ EXECUTED.  No AgentController or execution call.
+            response = "Got it — I've noted your acceptance of the suggestion."
+            self._record_assistant_turn(session, response, source)
+            return True, ConversationTurnResult(
+                response_text=response,
+                session_state=session.snapshot().state.value,
+                intent="suggestion.accepted",
+                confidence=1.0,
+                source=source,
+                needs_confirmation=False,
+                needs_clarification=False,
+                success=True,
+                privacy_level=_privacy_str(None),
+                session_id=session.session_id,
+                request_id=request_id,
+            )
+
+        elif outcome == "negative":
+            try:
+                if self._presence is not None and snap_cooldown_key:
+                    self._presence.dismiss(snap_cooldown_key)
+                    log.debug(
+                        "[CM-2F] PresenceEngine.dismiss(%r) called for %s.",
+                        snap_cooldown_key, snap_suggestion_id[:24] if snap_suggestion_id else "",
+                    )
+            except Exception as exc:
+                # Bridge failure is non-fatal — state already transitioned to DISMISSED.
+                log.debug("[CM-2F] PresenceEngine.dismiss() error (non-fatal): %s", exc)
+
+            # Build DISMISSED result.
+            response = "Okay, I've dismissed that suggestion."
+            self._record_assistant_turn(session, response, source)
+            return True, ConversationTurnResult(
+                response_text=response,
+                session_state=session.snapshot().state.value,
+                intent="suggestion.dismissed",
+                confidence=1.0,
+                source=source,
+                needs_confirmation=False,
+                needs_clarification=False,
+                success=True,
+                privacy_level=_privacy_str(None),
+                session_id=session.session_id,
+                request_id=request_id,
+            )
+
+        # Should not reach here — all outcomes handled above.
+        return False, None
 
     def _stale_result(self, source: str = "text") -> ConversationTurnResult:
         """Return an empty result for a discarded stale turn (session/generation mismatch)."""
