@@ -1,0 +1,470 @@
+[
+  {
+    "API": "Cat Facts",
+    "Description": "Daily cat facts",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://alexwohlbruck.github.io/cat-facts/",
+    "Category": "Animals"
+  },
+  {
+    "API": "Cataas",
+    "Description": "Cat as a service (cats pictures and gifs)",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://cataas.com/",
+    "Category": "Animals"
+  },
+  {
+    "API": "Dogs",
+    "Description": "Based on the Stanford Dogs Dataset",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://dog.ceo/dog-api/",
+    "Category": "Animals"
+  },
+  {
+    "API": "RandomFox",
+    "Description": "Random pictures of foxes",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://randomfox.ca/floof/",
+    "Category": "Animals"
+  },
+  {
+    "API": "Open Notify",
+    "Description": "ISS astronauts, current location etc",
+    "Auth": "",
+    "HTTPS": "No",
+    "CORS": "no",
+    "Link": "http://open-notify.org/",
+    "Category": "Science & Math"
+  },
+  {
+    "API": "NASA",
+    "Description": "NASA data, including imagery",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://api.nasa.gov/",
+    "Category": "Science & Math"
+  },
+  {
+    "API": "Open Meteo",
+    "Description": "Global weather forecast API with hourly and daily data",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://open-meteo.com/en/docs",
+    "Category": "Weather"
+  },
+  {
+    "API": "7Timer",
+    "Description": "Weather, especially for astronomical and weather forecasting",
+    "Auth": "",
+    "HTTPS": "No",
+    "CORS": "unknown",
+    "Link": "http://www.7timer.info/doc.php",
+    "Category": "Weather"
+  },
+  {
+    "API": "Open Exchange Rates",
+    "Description": "Real-time and historical exchange rates",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://openexchangerates.org/documentation",
+    "Category": "Finance"
+  },
+  {
+    "API": "Frankfurter",
+    "Description": "Exchange rates, currency conversion and time series",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.frankfurter.app/docs",
+    "Category": "Finance"
+  },
+  {
+    "API": "CoinGecko",
+    "Description": "Cryptocurrency price, market, and developer/social data",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.coingecko.com/en/api/documentation",
+    "Category": "Cryptocurrency"
+  },
+  {
+    "API": "CoinDesk",
+    "Description": "CoinDesk's Bitcoin Price Index (BPI) in multiple currencies",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://old.coindesk.com/coindesk-api/",
+    "Category": "Cryptocurrency"
+  },
+  {
+    "API": "Open Library",
+    "Description": "Books, authors, and more from the Internet Archive",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://openlibrary.org/developers/api",
+    "Category": "Books"
+  },
+  {
+    "API": "Google Books",
+    "Description": "Books",
+    "Auth": "OAuth",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://developers.google.com/books/",
+    "Category": "Books"
+  },
+  {
+    "API": "Gutendex",
+    "Description": "Web-API for browsing data from Project Gutenberg books library",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://gutendex.com/",
+    "Category": "Books"
+  },
+  {
+    "API": "Chuck Norris Jokes",
+    "Description": "JSON API for hand curated Chuck Norris jokes",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://api.chucknorris.io/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "JokeAPI",
+    "Description": "Programming, Miscellaneous and Dark humor jokes",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://jokeapi.dev/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "The Trivia API",
+    "Description": "Trivia Questions and Answers",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://the-trivia-api.com/docs/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "Advice Slip",
+    "Description": "Generate random advice slips",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://api.adviceslip.com/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "ProgrammableWeb",
+    "Description": "Directory of programmable APIs",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://www.programmableweb.com/",
+    "Category": "Development"
+  },
+  {
+    "API": "GitHub",
+    "Description": "Make use of GitHub repositories, code and more",
+    "Auth": "OAuth",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://docs.github.com/en/rest",
+    "Category": "Development"
+  },
+  {
+    "API": "GitLab",
+    "Description": "Automate GitLab interaction programmatically",
+    "Auth": "OAuth",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://docs.gitlab.com/ee/api/",
+    "Category": "Development"
+  },
+  {
+    "API": "Postman Echo",
+    "Description": "Test api server to receive and respond to HTTP requests",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.postman.com/postman/workspace/published-postman-templates/documentation/631643-f695cab7-6da5-4f1f-aca7-7c141f91c9bb",
+    "Category": "Development"
+  },
+  {
+    "API": "IP Geolocation",
+    "Description": "IP address, city, country, latitude and longitude",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://ipgeolocation.io/documentation.html",
+    "Category": "Geocoding"
+  },
+  {
+    "API": "Geocode.xyz",
+    "Description": "Provides worldwide forward/reverse geocoding, batch geocoding and geoparsing",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://geocode.xyz/api",
+    "Category": "Geocoding"
+  },
+  {
+    "API": "Open Food Facts",
+    "Description": "Food products database",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://world.openfoodfacts.org/data",
+    "Category": "Food & Drink"
+  },
+  {
+    "API": "The Cocktail DB",
+    "Description": "Cocktail and drinks database",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.thecocktaildb.com/api.php",
+    "Category": "Food & Drink"
+  },
+  {
+    "API": "The Meal DB",
+    "Description": "Meal and food recipe database",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.themealdb.com/api.php",
+    "Category": "Food & Drink"
+  },
+  {
+    "API": "New York Times",
+    "Description": "The New York Times Developer Network provides APIs",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://developer.nytimes.com/apis",
+    "Category": "News"
+  },
+  {
+    "API": "GNews",
+    "Description": "Search for news from various sources",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://gnews.io/docs/v4",
+    "Category": "News"
+  },
+  {
+    "API": "Currents",
+    "Description": "Latest news published in various news sources, blogs and forums",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://currentsapi.services/en/docs/",
+    "Category": "News"
+  },
+  {
+    "API": "RandomUser",
+    "Description": "Generates random user data",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://randomuser.me/",
+    "Category": "Test Data"
+  },
+  {
+    "API": "JSONPlaceholder",
+    "Description": "Fake data for testing and prototyping",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://jsonplaceholder.typicode.com/",
+    "Category": "Test Data"
+  },
+  {
+    "API": "FakeJSON",
+    "Description": "Service to generate test and fake data",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://fakejson.com",
+    "Category": "Test Data"
+  },
+  {
+    "API": "Nominatim",
+    "Description": "Provides worldwide forward / reverse geocoding",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://nominatim.org/release-docs/latest/api/Overview/",
+    "Category": "Geocoding"
+  },
+  {
+    "API": "SWAPI",
+    "Description": "Star Wars information",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://swapi.dev/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "PokeAPI",
+    "Description": "Pokémon Information",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://pokeapi.co/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "An API of Ice And Fire",
+    "Description": "Game Of Thrones API",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://anapioficeandfire.com/",
+    "Category": "Entertainment"
+  },
+  {
+    "API": "The Cat API",
+    "Description": "Cats as a service",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://thecatapi.com/docs",
+    "Category": "Animals"
+  },
+  {
+    "API": "The Dog API",
+    "Description": "Breeds as a service",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://thedogapi.com/",
+    "Category": "Animals"
+  },
+  {
+    "API": "WordsAPI",
+    "Description": "English words and information about them",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://www.wordsapi.com/",
+    "Category": "Dictionaries"
+  },
+  {
+    "API": "Free Dictionary API",
+    "Description": "Definitions, phonetics, pronunciation, part of speech, examples, synonyms",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://dictionaryapi.dev/",
+    "Category": "Dictionaries"
+  },
+  {
+    "API": "Oxford Dictionaries",
+    "Description": "Dictionary data",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "no",
+    "Link": "https://developer.oxforddictionaries.com/",
+    "Category": "Dictionaries"
+  },
+  {
+    "API": "Mapbox",
+    "Description": "Create custom maps and location services",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://docs.mapbox.com/api/",
+    "Category": "Geocoding"
+  },
+  {
+    "API": "Open Disease",
+    "Description": "API for COVID-19, Ebola, Flu, etc, original data from CDC",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://disease.sh/",
+    "Category": "Health"
+  },
+  {
+    "API": "Nutritionix",
+    "Description": "Worlds largest verified nutrition database",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://trackapi.nutritionix.com/",
+    "Category": "Health"
+  },
+  {
+    "API": "Jikan",
+    "Description": "Unofficial MyAnimeList API",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://jikan.moe/",
+    "Category": "Anime"
+  },
+  {
+    "API": "AniList",
+    "Description": "Anime discovery & tracking",
+    "Auth": "OAuth",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://github.com/AniList/ApiV2-GraphQL-Docs",
+    "Category": "Anime"
+  },
+  {
+    "API": "Kitsu",
+    "Description": "Anime and Manga Database",
+    "Auth": "OAuth",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://kitsu.docs.apiary.io/",
+    "Category": "Anime"
+  },
+  {
+    "API": "TMDB",
+    "Description": "Community-based movie data",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://developers.themoviedb.org/3/getting-started",
+    "Category": "Movies"
+  },
+  {
+    "API": "OMDB",
+    "Description": "Movie information",
+    "Auth": "apiKey",
+    "HTTPS": "Yes",
+    "CORS": "unknown",
+    "Link": "https://www.omdbapi.com/",
+    "Category": "Movies"
+  },
+  {
+    "API": "TVMaze",
+    "Description": "TV Show Data",
+    "Auth": "",
+    "HTTPS": "Yes",
+    "CORS": "yes",
+    "Link": "https://www.tvmaze.com/api",
+    "Category": "Movies"
+  }
+]
