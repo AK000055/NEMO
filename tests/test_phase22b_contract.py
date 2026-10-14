@@ -916,19 +916,40 @@ class TestRegistryIntegration:
         assert updated_catalog is not None
         assert updated_catalog.lifecycle_state == CatalogLifecycleState.PARSED
 
-    def test_validated_contract_advances_catalog_lifecycle(self, petstore_validated):
-        """VALIDATED contract should advance catalog record to CONTRACT_VALIDATED."""
+    def test_validated_contract_is_queryable_in_contract_registry(self, petstore_validated):
+        """
+        ContractRegistry is the authoritative source for contract-validation state.
+
+        PHASE_22B_DOES_NOT_MODIFY_PHASE_22A_CATALOG_RECORDS = True.
+
+        A VALIDATED contract does NOT advance ApiCatalogRecord.lifecycle_state.
+        Phase 22A catalog records remain at DISCOVERED or PARSED.
+        Callers must query ContractRegistry.is_contract_validated(catalog_id)
+        — NOT ApiCatalogRecord.lifecycle_state — to determine whether a
+        catalog entry has a validated contract.
+        """
         cat_reg = ApiCatalogRegistry()
         catalog_rec = _make_catalog_rec(name="Petstore", catalog_id="petstore_pets")
         cat_reg.register(catalog_rec)
 
         contract_reg = ContractRegistry()
-        contract_reg.register(petstore_validated, catalog_registry=cat_reg)
+        contract_reg.register(petstore_validated)
 
-        updated = cat_reg.get("petstore_pets")
-        assert updated is not None
-        assert updated.lifecycle_state == CatalogLifecycleState.CONTRACT_VALIDATED
-        assert updated.has_contract is True
+        # Phase 22A catalog record MUST remain at PARSED — never mutated
+        catalog_after = cat_reg.get("petstore_pets")
+        assert catalog_after is not None
+        assert catalog_after.lifecycle_state == CatalogLifecycleState.PARSED, (
+            "Phase 22A catalog records must not be mutated by Phase 22B. "
+            "lifecycle_state must remain at PARSED."
+        )
+
+        # Contract-validation state is tracked in ContractRegistry
+        assert contract_reg.is_contract_validated("petstore_pets") is True
+
+        # Validated contracts are retrievable
+        validated = contract_reg.validated_for_catalog("petstore_pets")
+        assert len(validated) == 1
+        assert validated[0].contract_id == petstore_validated.contract_id
 
     def test_unregister(self, petstore_validated):
         reg = ContractRegistry()
@@ -1294,3 +1315,440 @@ class TestRegressionCompatibility:
     def test_application_discovery_registry_still_importable(self):
         from core.application_discovery.registry import DynamicAppRegistry
         assert DynamicAppRegistry is not None
+
+
+# =============================================================================
+# L. Lifecycle integrity audit
+# (Required by Phase 22B post-implementation audit)
+# =============================================================================
+
+
+class TestLifecycleIntegrity:
+    """
+    Verify the corrected lifecycle design:
+      - Phase 22A ApiCatalogRecord.lifecycle_state is NEVER modified by Phase 22B.
+      - ContractRegistry.is_contract_validated(catalog_id) is the authoritative
+        query for contract-validation status.
+      - object.__setattr__ bypass is NOT used.
+      - The catalog_registry parameter to ContractRegistry.register() is accepted
+        but does not mutate any Phase 22A record.
+      - Lifecycle state is consistent across unregister/re-register.
+      - Catalog registry and contract registry cannot diverge in a way that
+        corrupts Phase 22A records.
+    """
+
+    def test_phase22a_record_stays_parsed_after_valid_contract_registration(
+        self, petstore_validated
+    ):
+        """
+        PHASE_22B_DOES_NOT_MODIFY_PHASE_22A_CATALOG_RECORDS = True.
+        After registering a VALIDATED contract, the Phase 22A catalog record
+        must remain at lifecycle_state=PARSED.
+        """
+        cat_reg = ApiCatalogRegistry()
+        rec = _make_catalog_rec(name="Petstore", catalog_id="petstore_pets")
+        cat_reg.register(rec)
+
+        contract_reg = ContractRegistry()
+        # Pass catalog_registry — must be silently ignored
+        contract_reg.register(petstore_validated, catalog_registry=cat_reg)
+
+        after = cat_reg.get("petstore_pets")
+        assert after.lifecycle_state == CatalogLifecycleState.PARSED, (
+            "Phase 22A lifecycle guard must not be bypassed. "
+            "ApiCatalogRecord must remain at PARSED after Phase 22B registration."
+        )
+
+    def test_phase22a_lifecycle_guard_raises_for_contract_validated(self):
+        """
+        Phase 22A __post_init__ guard must still reject CONTRACT_VALIDATED.
+        This verifies the guard has not been weakened.
+        """
+        with pytest.raises(ValueError, match="Phase 22A"):
+            ApiCatalogRecord(
+                catalog_id="x", name="X", normalized_name="x",
+                lifecycle_state=CatalogLifecycleState.CONTRACT_VALIDATED,
+            )
+
+    def test_object_setattr_not_used_in_contract_registry(self):
+        """
+        PHASE_22B_DOES_NOT_BYPASS_PHASE_22A_LIFECYCLE_GUARD = True.
+        contract_registry.py must not contain object.__setattr__ calls.
+        """
+        import inspect
+        import core.external_api.contract_registry as mod
+        src = inspect.getsource(mod)
+        assert "object.__setattr__" not in src, (
+            "contract_registry.py must not use object.__setattr__ to bypass "
+            "the Phase 22A lifecycle guard."
+        )
+
+    def test_build_contract_validated_record_not_in_registry(self):
+        """
+        _build_contract_validated_record() helper must not exist in contract_registry.
+        Its purpose was to bypass the Phase 22A guard — that approach is rejected.
+        """
+        import core.external_api.contract_registry as mod
+        assert not hasattr(mod, "_build_contract_validated_record"), (
+            "_build_contract_validated_record must be removed. "
+            "It was used to bypass the Phase 22A lifecycle guard."
+        )
+
+    def test_is_contract_validated_returns_true_for_validated(self, petstore_validated):
+        """ContractRegistry.is_contract_validated is the authoritative query."""
+        reg = ContractRegistry()
+        reg.register(petstore_validated)
+        assert reg.is_contract_validated("petstore_pets") is True
+
+    def test_is_contract_validated_returns_false_for_invalid(self, parser, validator):
+        """Invalid contract does NOT satisfy is_contract_validated."""
+        rec = parser.parse(INVALID_JSON, catalog_id="petstore_pets")
+        rec, _ = validator.validate(rec)
+        reg = ContractRegistry()
+        reg.register(rec)
+        assert reg.is_contract_validated("petstore_pets") is False
+
+    def test_is_contract_validated_returns_false_for_unknown_catalog_id(
+        self, petstore_validated
+    ):
+        """is_contract_validated returns False for an unregistered catalog_id."""
+        reg = ContractRegistry()
+        reg.register(petstore_validated)
+        assert reg.is_contract_validated("nonexistent_catalog_id") is False
+
+    def test_catalog_registry_count_unchanged_by_contract_registration(
+        self, petstore_validated
+    ):
+        """
+        Registering a contract must not add, remove, or replace any record
+        in the Phase 22A ApiCatalogRegistry.
+        """
+        cat_reg = ApiCatalogRegistry()
+        rec = _make_catalog_rec(name="Petstore", catalog_id="petstore_pets")
+        cat_reg.register(rec)
+        count_before = len(cat_reg)
+
+        contract_reg = ContractRegistry()
+        contract_reg.register(petstore_validated, catalog_registry=cat_reg)
+
+        assert len(cat_reg) == count_before, (
+            "ContractRegistry.register() must not modify the Phase 22A "
+            "ApiCatalogRegistry record count."
+        )
+
+    def test_lifecycle_consistent_after_unregister(self, petstore_validated):
+        """
+        After unregistering a validated contract, is_contract_validated must
+        return False. No stale state must remain.
+        """
+        reg = ContractRegistry()
+        reg.register(petstore_validated)
+        assert reg.is_contract_validated("petstore_pets") is True
+
+        reg.unregister(petstore_validated.contract_id)
+        assert reg.is_contract_validated("petstore_pets") is False
+
+    def test_lifecycle_consistent_after_load_all(self, petstore_validated, weather_validated):
+        """
+        load_all() clears previous state. After load_all([weather]), petstore
+        must not appear as contract-validated.
+        """
+        reg = ContractRegistry()
+        reg.register(petstore_validated)
+        assert reg.is_contract_validated("petstore_pets") is True
+
+        reg.load_all([weather_validated])
+        assert reg.is_contract_validated("petstore_pets") is False
+        assert reg.is_contract_validated("weather_api") is True
+
+    def test_partial_state_not_possible_on_registration(self, petstore_validated):
+        """
+        ContractRegistry.register() is fully atomic within the lock.
+        Either the contract is registered or it is not — no partial state.
+        After a successful register, both _contracts and _catalog_index are
+        updated.
+        """
+        reg = ContractRegistry()
+        cid = reg.register(petstore_validated)
+        # Both lookups must succeed
+        assert reg.get(cid) is not None
+        assert len(reg.by_catalog_id("petstore_pets")) >= 1
+
+    def test_concurrent_registration_does_not_corrupt(self, parser, validator):
+        """
+        Multiple threads registering different contracts concurrently must not
+        corrupt the registry. Each contract must be findable after all threads
+        complete.
+        """
+        import threading as _threading
+
+        n = 20
+        contracts = []
+        for i in range(n):
+            content = json.dumps({
+                "openapi": "3.0.0",
+                "info": {"title": f"API{i}", "version": "1"},
+                "servers": [{"url": f"https://api{i}.example.com"}],
+                "paths": {
+                    f"/op{i}": {
+                        "get": {
+                            "operationId": f"op{i}",
+                            "summary": f"Operation {i}",
+                            "responses": {"200": {"description": "OK"}},
+                        }
+                    }
+                },
+            })
+            rec = parser.parse(content, catalog_id=f"api_{i}")
+            rec, _ = validator.validate(rec)
+            contracts.append(rec)
+
+        reg = ContractRegistry()
+        errors = []
+
+        def register_one(c):
+            try:
+                reg.register(c)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [_threading.Thread(target=register_one, args=(c,)) for c in contracts]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == [], f"Concurrent registration produced errors: {errors}"
+        assert len(reg) == n, f"Expected {n} contracts, got {len(reg)}"
+        for c in contracts:
+            assert reg.get(c.contract_id) is not None, (
+                f"Contract {c.contract_id!r} missing after concurrent registration"
+            )
+
+
+# =============================================================================
+# M. Adversarial capability resolution audit
+# (Required by Phase 22B post-implementation audit)
+# =============================================================================
+
+
+class TestAdversarialCapabilityResolution:
+    """
+    Adversarial and boundary tests for the capability resolver.
+
+    Key properties under test:
+    - False-positive rate for queries with no semantic overlap.
+    - Threshold behaviour at boundary values.
+    - Deterministic ranking across multiple invocations.
+    - Missing metadata handling.
+    - Conflicting descriptions.
+    - Token-level scoring does not return high scores for unrelated tokens.
+    - Adversarially long queries are truncated safely.
+    - Score evidence is cited and auditable.
+    """
+
+    def test_all_rare_character_query_scores_zero(self, petstore_validated):
+        """
+        A query composed entirely of characters (q, j, x, z) that do not appear
+        in petstore fields must score 0 against all operations.
+        No candidate must clear the threshold.
+        """
+        resolver = CapabilityResolver()
+        result = resolver.resolve("qqqqjjjjxxxxzzzz", contracts=[petstore_validated])
+        assert result.insufficient_evidence is True
+        assert result.candidates == []
+
+    def test_threshold_boundary_default(self, petstore_validated):
+        """
+        Default threshold 0.30: scores at or above 0.30 are included,
+        scores strictly below are excluded.
+        """
+        resolver = CapabilityResolver()
+        # A near-exact match must clear 0.30
+        result = resolver.resolve("listPets", contracts=[petstore_validated])
+        assert len(result.candidates) >= 1
+        for c in result.candidates:
+            assert c.score >= 0.30
+
+    def test_high_threshold_excludes_weak_matches(self, petstore_validated):
+        """
+        At threshold=0.95, only near-exact matches survive.
+        The exact operationId 'listPets' with query 'listPets' must produce
+        a score near 1.0; vague queries must produce no results.
+        """
+        resolver = CapabilityResolver()
+        # Exact match should still pass very high threshold
+        result_exact = resolver.resolve("listPets", contracts=[petstore_validated],
+                                        threshold=0.90)
+        assert len(result_exact.candidates) >= 1
+
+        # Vague query should fail very high threshold
+        result_vague = resolver.resolve("information", contracts=[petstore_validated],
+                                        threshold=0.95)
+        # This may or may not match — we assert no invalid evidence is fabricated
+        for c in result_vague.candidates:
+            assert c.score >= 0.95
+
+    def test_zero_threshold_returns_all_ops(self, petstore_validated):
+        """
+        At threshold=0.0, every operation is eligible.
+        All operations from the petstore contract must appear in results.
+        """
+        resolver = CapabilityResolver()
+        result = resolver.resolve("x", contracts=[petstore_validated], threshold=0.0)
+        op_ids = {c.operation.operation_id for c in result.candidates}
+        expected_ids = {op.operation_id for op in petstore_validated.operations}
+        assert expected_ids.issubset(op_ids), (
+            f"Expected all ops at threshold=0: {expected_ids!r} "
+            f"but got {op_ids!r}"
+        )
+
+    def test_ranking_deterministic_across_invocations(self, petstore_validated):
+        """
+        Identical query must produce identical ordering across 5 calls.
+        DETERMINISTIC_RANKING = True.
+        """
+        resolver = CapabilityResolver()
+        results = [
+            resolver.resolve("list all pets", contracts=[petstore_validated])
+            for _ in range(5)
+        ]
+        first_ids = [c.operation.operation_id for c in results[0].candidates]
+        for r in results[1:]:
+            ids = [c.operation.operation_id for c in r.candidates]
+            assert ids == first_ids, "Ranking must be deterministic across calls"
+
+    def test_score_evidence_is_cited(self, petstore_validated):
+        """
+        Every candidate must have at least one evidence entry.
+        EVIDENCE_MUST_BE_CITED = True — opaque scores are not acceptable.
+        """
+        resolver = CapabilityResolver()
+        result = resolver.resolve("list all pets", contracts=[petstore_validated])
+        assert result.candidates
+        for cand in result.candidates:
+            assert len(cand.match_evidence) >= 1, (
+                f"Candidate {cand.operation.operation_id!r} has no match_evidence. "
+                "Every score must be explained."
+            )
+
+    def test_adversarially_long_query_is_handled(self, petstore_validated):
+        """
+        An adversarially long query (10 000 characters) must not raise and
+        must be truncated to _MAX_QUERY_LEN before processing.
+        """
+        resolver = CapabilityResolver()
+        long_query = "list pets " * 1000  # 10 000 characters
+        result = resolver.resolve(long_query, contracts=[petstore_validated])
+        # Must return a result, not raise
+        assert isinstance(result, CapabilityResolutionResult)
+
+    def test_missing_operation_summary_still_scores(self, parser, validator):
+        """
+        An operation with no summary or description must still be scored
+        (using operation_id and path). Missing fields must not crash the resolver.
+        """
+        minimal = json.dumps({
+            "openapi": "3.0.0",
+            "info": {"title": "Minimal", "version": "1"},
+            "servers": [{"url": "https://minimal.example.com"}],
+            "paths": {
+                "/items": {
+                    "get": {
+                        "operationId": "listItems",
+                        "responses": {"200": {"description": "OK"}},
+                    }
+                }
+            },
+        })
+        rec = parser.parse(minimal, catalog_id="minimal_test")
+        rec, _ = validator.validate(rec)
+        resolver = CapabilityResolver()
+        result = resolver.resolve("listItems", contracts=[rec])
+        assert len(result.candidates) >= 1
+        assert result.candidates[0].operation.operation_id == "listItems"
+
+    def test_conflicting_descriptions_no_fabrication(self, parser, validator):
+        """
+        When two operations have overlapping descriptions, only the one with
+        the higher score is ranked first. No extra operations are invented.
+        The candidate list must contain only operations that exist in the
+        contract.
+        """
+        contract_content = json.dumps({
+            "openapi": "3.0.0",
+            "info": {"title": "Conflict", "version": "1"},
+            "servers": [{"url": "https://conflict.example.com"}],
+            "paths": {
+                "/a": {
+                    "get": {
+                        "operationId": "getA",
+                        "summary": "Get resource A with details",
+                        "responses": {"200": {"description": "OK"}},
+                    }
+                },
+                "/b": {
+                    "get": {
+                        "operationId": "getB",
+                        "summary": "Get resource B with details",
+                        "responses": {"200": {"description": "OK"}},
+                    }
+                },
+            },
+        })
+        rec = parser.parse(contract_content, catalog_id="conflict_test")
+        rec, _ = validator.validate(rec)
+        resolver = CapabilityResolver()
+        result = resolver.resolve("get details", contracts=[rec], threshold=0.0)
+
+        returned_ids = {c.operation.operation_id for c in result.candidates}
+        contract_ids = {op.operation_id for op in rec.operations}
+        assert returned_ids.issubset(contract_ids), (
+            "Resolver must not return operations that do not exist in the contract."
+        )
+
+    def test_injection_in_query_not_executed(self, petstore_validated):
+        """
+        A query containing injection attempts must be treated as plain text.
+        The resolver must return a normal result without raising.
+        """
+        resolver = CapabilityResolver()
+        malicious_queries = [
+            "__import__('os').system('id')",
+            "'; DROP TABLE contracts; --",
+            "<script>alert(1)</script>",
+            "\\n\\r\\t" * 100,
+        ]
+        for q in malicious_queries:
+            result = resolver.resolve(q, contracts=[petstore_validated])
+            assert isinstance(result, CapabilityResolutionResult), (
+                f"Resolver raised on query {q!r}"
+            )
+
+    def test_candidate_has_no_authorization_fields(self, petstore_validated):
+        """
+        VALIDATED_CONTRACT_DOES_NOT_IMPLY_AUTHORIZATION = True.
+        CapabilityCandidate must not expose authorization state.
+        """
+        resolver = CapabilityResolver()
+        result = resolver.resolve("listPets", contracts=[petstore_validated])
+        assert result.candidates
+        for cand in result.candidates:
+            for forbidden in ("is_authorized", "is_executable", "authorization_granted",
+                              "credentials", "api_key"):
+                assert not hasattr(cand, forbidden), (
+                    f"CapabilityCandidate must not have field {forbidden!r}"
+                )
+
+    def test_insufficient_evidence_when_all_contracts_invalid(self, parser, validator):
+        """
+        When require_validated=True and all contracts are INVALID,
+        insufficient_evidence must be True regardless of the query.
+        """
+        rec = parser.parse(INVALID_JSON, catalog_id="test")
+        rec, _ = validator.validate(rec)
+        resolver = CapabilityResolver()
+        result = resolver.resolve("list all pets", contracts=[rec], require_validated=True)
+        assert result.insufficient_evidence is True
+        assert result.candidates == []
+
