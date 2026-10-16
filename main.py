@@ -507,6 +507,7 @@ class ORBITRuntime:
                 presence_engine  = self.presence,
                 context_engine   = self.context_engine,
                 verbose          = debug,
+                runtime          = self,
             )
             _cm.start()
             _cm.subscribe_to_presence()
@@ -826,8 +827,24 @@ class ORBITRuntime:
         return self.engine.run(workflow, workflow_name=name)
 
     def shutdown(self) -> None:
-        """Cleanly close browser and free resources."""
+        """Cleanly close browser, stop conversation manager, and free resources."""
+        if getattr(self, "conversation_manager", None) is not None:
+            try:
+                self.conversation_manager.shutdown()
+            except Exception as _cm_shut_exc:
+                import logging
+                logging.getLogger("orbit").debug("[Runtime] conversation_manager shutdown error: %s", _cm_shut_exc)
         self.engine.shutdown()
+
+    def submit_cli_turn(self, text: str, timeout: float = 120.0) -> Optional[Any]:
+        """
+        Submit an interactive CLI turn to ConversationManager.
+
+        Submits via self.conversation_manager.submit_turn(text=text, source="text", voice=False, ...)
+        and blocks on a threading.Event until the worker finishes or timeout expires.
+        Returns the ConversationTurnResult (or None if timed out / failed).
+        """
+        return _submit_cli_turn(self, text, timeout=timeout)
 
     @property
     def history(self) -> List[Dict[str, Any]]:
@@ -846,6 +863,65 @@ class ORBITRuntime:
                       f"  intent={intent}  conf={conf:.0%}"
                       f"  params={json.dumps(s['params'])}"))
         print()
+
+
+def _submit_cli_turn(runtime: Any, text: str, timeout: float = 120.0) -> Optional[Any]:
+    """
+    Route an interactive CLI text turn through ConversationManager.
+
+    Parameters
+    ----------
+    runtime : ORBITRuntime
+        The active runtime instance.
+    text : str
+        The raw user input string.
+    timeout : float
+        Maximum wait time in seconds for the ConversationManager worker.
+
+    Returns
+    -------
+    ConversationTurnResult | None
+        The result of the conversation turn, or None on failure/timeout.
+    """
+    if not text or not text.strip():
+        return None
+
+    cm = getattr(runtime, "conversation_manager", None)
+    if cm is None:
+        return None
+
+    import threading
+    done_event = threading.Event()
+    result_holder = [None]
+
+    def _on_result(turn_result: Any) -> None:
+        result_holder[0] = turn_result
+        done_event.set()
+
+    try:
+        enqueued = cm.submit_turn(
+            text=text.strip(),
+            source="text",
+            voice=False,
+            result_callback=_on_result,
+        )
+    except Exception as exc:
+        import logging
+        logging.getLogger("orbit.cli").warning("[CLI] submit_turn() raised: %s", exc)
+        return None
+
+    if not enqueued:
+        import logging
+        logging.getLogger("orbit.cli").warning("[CLI] ConversationManager request queue full.")
+        return None
+
+    finished = done_event.wait(timeout=max(1.0, float(timeout)))
+    if not finished:
+        import logging
+        logging.getLogger("orbit.cli").warning("[CLI] Turn timed out after %.1fs", timeout)
+        return None
+
+    return result_holder[0]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4454,6 +4530,11 @@ def _run_interactive(debug: bool = False) -> None:
             print(f"\n{dim('  Shutting down NEMO…')}")
             if _voice is not None:
                 _voice.stop()
+            if getattr(runtime, "conversation_manager", None) is not None:
+                try:
+                    runtime.conversation_manager.reset_session()
+                except Exception:
+                    pass
             runtime.shutdown()
             break
 
@@ -5668,19 +5749,30 @@ def _run_interactive(debug: bool = False) -> None:
                 print(red(f"\n  ✘  Import failed: {exc}\n"))
             continue
 
-        # ALL user commands pass through AgentController.handle() first.
-        # The controller runs Intent → Decision → Provider → Planner →
-        # Execution Monitor → runtime.run() and returns an AgentResponse.
-        # Backward compatibility is preserved: _print_result() receives the
-        # same engine result dict as before.
-
+        # Phase 23A: Route interactive CLI turns through ConversationManager (single entry point)
+        # Mirrors VoiceAdapter: manages session context, intent routing, confirmation/clarification,
+        # and forwards executable intents to AgentController.handle(runtime=runtime).
         print()
 
         # Parse preview (observational — does not affect execution)
-        workflow = runtime.parser.parse(raw)
-        _print_workflow_preview(workflow)
+        try:
+            workflow = runtime.parser.parse(raw)
+            _print_workflow_preview(workflow)
+        except Exception:
+            pass
 
-        # Route through Agent Controller (single entry point)
+        if getattr(runtime, "conversation_manager", None) is not None:
+            turn_result = runtime.submit_cli_turn(raw)
+            if turn_result is not None:
+                if turn_result.response_text:
+                    print(f"NEMO: {turn_result.response_text}")
+                else:
+                    print("NEMO: [Done]")
+            else:
+                print("NEMO: [No response received]")
+            continue
+
+        # Fallback path if ConversationManager is unavailable
         from core.agent_controller import AgentRequest as _AgentRequest
         _ac_req    = _AgentRequest(
             text     = raw,

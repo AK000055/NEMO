@@ -535,6 +535,7 @@ class ConversationManager:
         verbose:          bool = False,
         response_deadline_s: float = _RESPONSE_DEADLINE_S,
         voice_engine:     Optional[Any] = None,  # VoiceEngine — Phase 21E-D Slice 2E
+        runtime:          Optional[Any] = None,  # ORBITRuntime — Phase 23A Unification
     ) -> None:
         self._session_mgr    = session_manager
         self._ctx_builder    = context_builder
@@ -553,6 +554,9 @@ class ConversationManager:
         # MUST NOT be started by CM. MUST NOT access private VoiceEngine fields.
         # Public API used: VoiceEngine.is_running, VoiceEngine.state, VoiceEngine.speak().
         self._voice_engine:  Optional[Any] = voice_engine
+
+        # Phase 23A: ORBITRuntime reference for unified AgentController execution
+        self._runtime:       Optional[Any] = runtime
 
         # Confirmation / clarification pending state (per active session)
         self._pending_confirm:  Optional[_PendingConfirmation]  = None
@@ -724,6 +728,36 @@ class ConversationManager:
 
         self._started = False
         log.debug("[CM] Shutdown complete.")
+
+    def attach_runtime(self, runtime: Any) -> None:
+        """Attach (or update) the ORBITRuntime reference for AgentController dispatch."""
+        self._runtime = runtime
+        log.debug("[CM] ORBITRuntime attached.")
+
+    def reset_session(self) -> None:
+        """
+        Reset the active conversation session and clear pending states.
+
+        Increments the generation counter so queued/in-flight items for previous
+        session are treated as stale. Clears pending confirmation and clarification.
+        Resets the underlying session manager.
+        """
+        self._increment_generation()
+        with self._pending_lock:
+            self._pending_confirm = None
+            self._pending_clarify = None
+        with self._pending_suggestion_lock:
+            self._pending_suggestion_ctx  = None
+            self._pending_suggestion_text = None
+            self._last_presented_suggestion_id = None
+        with self._session_id_lock:
+            self._last_session_id = None
+        if hasattr(self._session_mgr, "reset"):
+            try:
+                self._session_mgr.reset()
+                log.debug("[CM] ConversationSessionManager reset.")
+            except Exception as exc:
+                log.debug("[CM] Session manager reset error: %s", exc)
 
     def subscribe_to_presence(self) -> None:
         """
@@ -1229,6 +1263,7 @@ class ConversationManager:
             privacy_level_str=_privacy_str(None),
             intent_str="",
             confidence=0.0,
+            confirmed=True,
         )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1546,6 +1581,7 @@ class ConversationManager:
         privacy_level_str: str,
         intent_str:        str,
         confidence:        float,
+        confirmed:         bool = False,
     ) -> ConversationTurnResult:
         """
         Build an AgentRequest and call AgentController.handle().
@@ -1566,11 +1602,19 @@ class ConversationManager:
                 "session_id":  session.session_id,
                 "request_id":  request_id,
                 "conv_intent": intent_str[:64],
+                "from_conversation_manager": True,
+                "confirmed": confirmed,
             },
         )
 
         try:
-            agent_resp = self._agent_ctrl.handle(agent_req)
+            if self._runtime is not None:
+                try:
+                    agent_resp = self._agent_ctrl.handle(agent_req, runtime=self._runtime)
+                except TypeError:
+                    agent_resp = self._agent_ctrl.handle(agent_req)
+            else:
+                agent_resp = self._agent_ctrl.handle(agent_req)
         except Exception as exc:
             log.error("[CM] AgentController.handle() raised: %s", exc, exc_info=True)
             return self._error_result(
