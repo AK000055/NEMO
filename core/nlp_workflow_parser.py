@@ -14,8 +14,9 @@ Supported intent domains
   BROWSER : google_search, youtube_search, open_website,
             open_chatgpt, open_gmail,
             new_tab, close_tab
-  SYSTEM  : open_application, shutdown, restart, sleep
-  FILE    : create_folder, move_file, delete_file, list_directory
+  SYSTEM   : open_application, shutdown, restart, sleep
+  FILE     : create_folder, move_file, delete_file, list_directory
+  KEYBOARD : type_text
 
 Parser strategy
 ---------------
@@ -185,6 +186,10 @@ _INTENT_TABLE: List[Tuple[str, str, str, List[str]]] = [
     ("list_directory",   "file",    "list_directory",
      ["list directory", "list folder", "list files", "show files",
       "show directory", "ls", "dir"]),
+
+    # ── KEYBOARD ──────────────────────────────────────────────────────────────
+    ("type_text",        "keyboard", "type_text",
+     ["type ", "type", "keyboard type", "enter text"]),
 ]
 
 # ── App aliases — ordered longest-key first to avoid partial collisions ───────
@@ -240,11 +245,12 @@ _SITE_MAP: List[Tuple[str, str]] = [
 # ── Split only on "and" when the next word is an action verb ──────────────────
 _ACTION_VERBS = (
     "open|launch|start|run|search|find|create|delete|move"
-    "|list|shutdown|restart|sleep|go|navigate|visit|check|show|close"
+    "|list|shutdown|restart|sleep|go|navigate|visit|check|show|close|type"
 )
 _SPLIT_PATTERN = re.compile(
     r"\s*(?:"
-    r",\s*"
+    r",\s*(?:then\s+|after\s+that\s+|next\s+|also\s+|finally\s+)?(?=(?:" + _ACTION_VERBS + r")\b)"
+    r"|,\s*(?:then\b|after\s+that\b|next\b|also\b|finally\b)\s*"
     r"|\bthen\b"
     r"|\bafter\s+that\b"
     r"|\bnext\b"
@@ -293,13 +299,15 @@ class NLPWorkflowParser:
         if not command or not command.strip():
             return [self._fallback_step("", reason="Empty command.")]
 
-        norm     = self.normalize_text(command)
-        frags    = self.split_commands(norm)
+        norm      = self.normalize_text(command)
+        frags     = self.split_commands(norm)
+        raw_frags = self.split_commands(command.strip())
         workflow: Workflow = []
 
-        for frag in frags:
+        for i, frag in enumerate(frags):
             if frag.strip():
-                workflow.append(self.build_step(frag))
+                raw = raw_frags[i] if i < len(raw_frags) else frag
+                workflow.append(self.build_step(frag, raw=raw))
 
         if not workflow:
             workflow = [self._fallback_step(command, reason="No actionable steps found.")]
@@ -372,15 +380,19 @@ class NLPWorkflowParser:
                 rebuilt.append(f"{verb} {part}")
         return rebuilt
 
-    def build_step(self, fragment: str) -> Step:
+    def build_step(self, fragment: str, raw: Optional[str] = None) -> Step:
         """Classify one sub-command fragment and return a workflow step dict."""
-        best_entry, best_score = self._score_intents(fragment)
+        raw_text = raw if raw is not None else fragment
+        norm_fragment = self.normalize_text(fragment)
+        best_entry, best_score = self._score_intents(norm_fragment)
 
         if best_score == 0.0 or best_entry is None:
-            return self._fallback_step(fragment)
+            return self._fallback_step(raw_text)
 
         intent_key, module, action, _ = best_entry
-        params, label = self._extract_entities(fragment, intent_key, module, action)
+        params, label = self._extract_entities(
+            norm_fragment, intent_key, module, action, raw=raw_text
+        )
 
         # ── Redirect: open_application that resolved to a URL → browser/open_website
         if intent_key == "open_application" and "url" in params:
@@ -389,7 +401,7 @@ class NLPWorkflowParser:
             intent_key = "open_website"
 
         if self.verbose:
-            print(f"  [NLP] '{fragment}' → {intent_key} ({best_score:.0%})")
+            print(f"  [NLP] '{raw_text}' → {intent_key} ({best_score:.0%})")
 
         return {
             "module": module,
@@ -397,7 +409,7 @@ class NLPWorkflowParser:
             "params": params,
             "label":  label,
             "meta": {
-                "raw":        fragment,
+                "raw":        raw_text,
                 "intent":     intent_key,
                 "confidence": round(best_score, 2),
             },
@@ -445,7 +457,7 @@ class NLPWorkflowParser:
     # ── Entity extraction dispatcher ──────────────────────────────────────────
 
     def _extract_entities(
-        self, fragment: str, intent_key: str, module: str, action: str
+        self, fragment: str, intent_key: str, module: str, action: str, raw: Optional[str] = None
     ) -> Tuple[dict, str]:
         dispatch = {
             # Context Engine intents — no entity extraction needed
@@ -479,11 +491,32 @@ class NLPWorkflowParser:
             "vision_debug":      self._extract_vision_query,
             "vision_find":       self._extract_vision_query,
             "vision_click":      self._extract_vision_query,
+            # Keyboard intents
+            "type_text":         lambda f, i: self._extract_type_text(f, i, raw=raw),
         }
         handler = dispatch.get(intent_key)
         if handler:
             return handler(fragment, intent_key)
         return {}, f"{module}.{action}"
+
+    # ── Type text ─────────────────────────────────────────────────────────────
+
+    def _extract_type_text(
+        self, fragment: str, intent_key: str, raw: Optional[str] = None
+    ) -> Tuple[dict, str]:
+        """Extract literal text to type, preserving casing and punctuation."""
+        source = raw if (raw is not None and raw.strip()) else fragment
+        m = re.match(
+            r"^\s*(?:keyboard\s+type|enter\s+text|type)\s*(.*)$",
+            source,
+            re.IGNORECASE,
+        )
+        text = m.group(1).strip() if m else ""
+        if (text.startswith('"') and text.endswith('"') and len(text) >= 2) or \
+           (text.startswith("'") and text.endswith("'") and len(text) >= 2):
+            text = text[1:-1]
+        label = f"Type: '{text}'" if text else "Type text"
+        return {"text": text}, label
 
     # ── Search query ──────────────────────────────────────────────────────────
 

@@ -58,6 +58,7 @@ import logging
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -686,7 +687,18 @@ class _EdgeTTS_Backend(_TTSBackend):
             return
         except ImportError:
             pass
-        os.system(f'start "" /WAIT "{path}"')  # noqa: S605
+        try:
+            subprocess.run(
+                ["cmd.exe", "/c", "start", '""', "/WAIT", path],
+                shell=False,
+                check=False,
+                timeout=15,
+                capture_output=True,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            _vlog(f"[VoiceEngine] subprocess audio playback failed: {e}", "warning")
+        except Exception as e:
+            _vlog(f"[VoiceEngine] unexpected audio playback error: {e}", "warning")
 
     def stop(self) -> None:
         pass   # edge-tts plays synchronously; nothing to cancel mid-phrase

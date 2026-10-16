@@ -22,7 +22,7 @@ pyaudio>=0.2.14
 
 # Audio playback for edge-tts MP3 output
 # Note: playsound has build issues on some Windows setups.
-# The VoiceEngine falls back to: os.system('start "" /WAIT "<file>.mp3')
+# The VoiceEngine falls back to: subprocess.run(["cmd.exe", "/c", "start", '""', "/WAIT", path])
 # To enable higher-quality playback, install pygame separately:
 #   pip install pygame
 
