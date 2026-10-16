@@ -65,6 +65,7 @@ class KnowledgeSource(str, Enum):
             KnowledgeSource.CONTEXT,
             KnowledgeSource.DOCUMENT,
             KnowledgeSource.LOCAL_FILES,
+            KnowledgeSource.API,
         )
 
 

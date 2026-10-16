@@ -329,6 +329,85 @@ class ORBITRuntime:
         # ── Wire Reflection Engine (Phase 12) ──────────────────────────────────────
         self.agent_controller.attach_reflection_engine(self.reflection_engine)
 
+        # ── Phase 22 / Phase 23B: External API Services & Stage 7.6 Wiring ────────
+        self.api_catalog_registry: Optional[Any] = None
+        self.contract_registry: Optional[Any] = None
+        self.credential_manager: Optional[Any] = None
+        self.confirmation_store: Optional[Any] = None
+        self.network_security_policy: Optional[Any] = None
+        self.operation_side_effect_classifier: Optional[Any] = None
+        self.api_policy_engine: Optional[Any] = None
+        self.security_auditor: Optional[Any] = None
+        self.api_execution_engine: Optional[Any] = None
+        self.capability_resolver: Optional[Any] = None
+        self.api_capability_service: Optional[Any] = None
+        self.external_api_adapter: Optional[Any] = None
+
+        try:
+            from core.external_api.registry import ApiCatalogRegistry
+            from core.external_api.contract_registry import ContractRegistry
+            from core.external_api.credential_manager import CredentialManager
+            from core.external_api.confirmation_binding import ConfirmationStore
+            from core.external_api.network_policy import NetworkSecurityPolicy
+            from core.external_api.risk_classifier import OperationSideEffectClassifier
+            from core.external_api.policy_engine import ApiPolicyEngine
+            from core.external_api.security_auditor import SecurityAuditor
+            from core.external_api.execution_engine import ApiExecutionEngine
+            from core.external_api.capability_resolver import CapabilityResolver
+            from core.external_api.api_capability_service import ApiCapabilityService
+            from core.external_api.knowledge_adapter import ExternalApiAdapter
+
+            self.api_catalog_registry = ApiCatalogRegistry()
+            self.contract_registry = ContractRegistry()
+            self.credential_manager = CredentialManager()
+            self.confirmation_store = ConfirmationStore()
+            self.network_security_policy = NetworkSecurityPolicy()
+            self.operation_side_effect_classifier = OperationSideEffectClassifier()
+            self.api_policy_engine = ApiPolicyEngine(
+                classifier=self.operation_side_effect_classifier,
+                contract_registry=self.contract_registry,
+            )
+            self.security_auditor = SecurityAuditor()
+            self.api_execution_engine = ApiExecutionEngine(
+                catalog_registry=self.api_catalog_registry,
+                contract_registry=self.contract_registry,
+                credential_manager=self.credential_manager,
+                network_policy=self.network_security_policy,
+                policy_engine=self.api_policy_engine,
+                confirmation_store=self.confirmation_store,
+                security_auditor=self.security_auditor,
+            )
+            self.capability_resolver = CapabilityResolver()
+            self.api_capability_service = ApiCapabilityService(
+                execution_engine=self.api_execution_engine,
+                catalog_registry=self.api_catalog_registry,
+                contract_registry=self.contract_registry,
+                policy_engine=self.api_policy_engine,
+                confirmation_store=self.confirmation_store,
+                credential_manager=self.credential_manager,
+                capability_resolver=self.capability_resolver,
+            )
+
+            # Wire into AgentController primary execution path (Stage 7.6)
+            self.agent_controller.attach_api_capability_service(self.api_capability_service)
+
+            # Register ExternalApiAdapter with KnowledgeEngine (GAP-23-005)
+            if hasattr(self, "knowledge_engine") and self.knowledge_engine is not None:
+                if hasattr(self.knowledge_engine, "registry"):
+                    if "api" not in self.knowledge_engine.registry:
+                        self.external_api_adapter = ExternalApiAdapter(
+                            catalog_registry=self.api_catalog_registry,
+                            contract_registry=self.contract_registry,
+                            capability_resolver=self.capability_resolver,
+                            policy_engine=self.api_policy_engine,
+                        )
+                        self.knowledge_engine.registry.register(self.external_api_adapter)
+        except Exception as _api_exc:
+            import logging as _apilog
+            _apilog.getLogger("orbit.external_api").warning(
+                "[EXTERNAL_API] Phase 22/23B init failed (non-fatal): %s", _api_exc
+            )
+
         # ── Phase 13: User Intelligence & Personalization ────────────────────────
         # Local, deterministic, privacy-first learning engine.
         # Observes user behaviour (habits, preferences, workflows) without LLMs.

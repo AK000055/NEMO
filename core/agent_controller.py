@@ -307,6 +307,8 @@ class AgentResponse:
             "planner_used":        self.planner_used,
             "skill_name":          self.skill_name,
             "skill_used":          self.skill_used,
+            "api_used":            self.api_used,
+            "api_operation_id":    self.api_operation_id,
         }
         # Phase 12 — include reflection summary when present
         if self.reflection_report is not None:
@@ -319,6 +321,17 @@ class AgentResponse:
                 "report_id":    rr.report_id,
             }
         return d
+
+    @property
+    def api_used(self) -> bool:
+        """True when an external API capability handled this request (Phase 23B)."""
+        return bool(self.execution_summary.get("api_executed", False) or self.metadata.get("api_used", False))
+
+    @property
+    def api_operation_id(self) -> str:
+        """Operation ID of the external API capability used, or empty string."""
+        return str(self.execution_summary.get("operation_id") or self.metadata.get("operation_id", ""))
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -371,6 +384,10 @@ class AgentMetrics:
     reflection_revises:   int = 0
     reflection_escalates: int = 0
     reflection_clarifications: int = 0
+    # ── Phase 23B: External API metrics ──────────────────────────────────────
+    api_requests:        int = 0
+    api_successes:       int = 0
+    api_failures:        int = 0
 
     @property
     def avg_latency_s(self) -> float:
@@ -428,6 +445,10 @@ class AgentMetrics:
             # Skill System
             "skill_uses":          dict(self.skill_uses),
             "skill_failures":      dict(self.skill_failures),
+            # Phase 23B: External API
+            "api_requests":        self.api_requests,
+            "api_successes":       self.api_successes,
+            "api_failures":        self.api_failures,
         }
 
 
@@ -492,6 +513,7 @@ class AgentController:
         clarification_threshold:    float         = CLARIFICATION_THRESHOLD,
         require_confirmation_for:   Optional[set] = None,
         cognitive_engine:           Optional[Any] = None,  # CognitiveStrategyEngine
+        api_capability_service:     Optional[Any] = None,  # Phase 23B
     ) -> None:
         self._router    = intent_router
         self._decision  = decision_router
@@ -514,6 +536,8 @@ class AgentController:
         self._knowledge_engine: Optional[Any] = None
         # Phase 12: Reflection Engine (wired after construction via attach_reflection_engine())
         self._reflection_engine: Optional[Any] = None
+        # Phase 23B: External API Service (wired via param or attach_api_capability_service())
+        self._api_service: Optional[Any] = api_capability_service
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -627,6 +651,25 @@ class AgentController:
         _log.info(
             "[AGENT] ReflectionEngine attached (enabled=%s).",
             getattr(engine, 'is_enabled', lambda: True)()
+        )
+
+    def attach_api_capability_service(self, service: Any) -> None:
+        """
+        Wire an ApiCapabilityService to this controller (Phase 23B).
+
+        When attached, Stage 7.6 queries the ApiCapabilityService to discover
+        matching external API capabilities before invoking the Planner or runtime.run().
+        Only one ApiCapabilityService can be attached at a time.
+
+        Parameters
+        ----------
+        service:
+            An :class:`~core.external_api.api_capability_service.ApiCapabilityService` instance.
+        """
+        self._api_service = service
+        _log.info(
+            "[AGENT] ApiCapabilityService attached (enabled=%s).",
+            getattr(service, 'enabled', True),
         )
 
 
@@ -894,6 +937,8 @@ class AgentController:
         success:           bool            = False
         _skill_handled:    bool            = False
         _skill_name_used:  str             = ""
+        _api_handled:      bool            = False
+        _api_op_used:      str             = ""
 
         if self._skill_manager is not None and runtime is not None:
             # --- Phase A: selection (safe to catch-and-fallback) ----------------
@@ -976,7 +1021,188 @@ class AgentController:
                         "skill":  _skill.name,
                     }
 
-        if not _skill_handled:
+        # ── Stage 7.6: External API Capabilities (Phase 23B) ──────────────────
+        # If no Skill handled this request, check whether an external API capability
+        # matches the goal. When a match is found:
+        #   1. Policy denial → blocked, reason recorded, returns failure status.
+        #   2. Confirmation required → prepares confirmation, returns WAITING_CONFIRMATION.
+        #   3. Execution → delegates solely to ApiCapabilityService.execute_capability().
+        # When no match or insufficient evidence, fall through to Stages 8-10.
+        _api_service = self._api_service or (
+            getattr(runtime, "api_capability_service", None) if runtime is not None else None
+        )
+
+        if not _skill_handled and _api_service is not None:
+            _api_cand = None
+            _api_disc = None
+            try:
+                # Discovery: evaluates contracts without execution
+                _api_disc = _api_service.discover(context_text or request.text)
+                if (
+                    _api_disc is not None
+                    and not _api_disc.insufficient_evidence
+                    and _api_disc.top_candidate is not None
+                ):
+                    _api_cand = _api_disc.top_candidate
+            except Exception as _disc_exc:
+                _log.warning("[AGENT] External API discovery error (fallback safe): %s", _disc_exc)
+
+            if _api_cand is not None:
+                _api_op = _api_cand.operation
+                _api_op_used = _api_op.operation_id
+                _pol_res = _api_disc.policy_results.get(_api_op_used) if _api_disc else None
+                if _pol_res is None:
+                    _cat_id = (
+                        getattr(_api_cand, "contract", None)
+                        and getattr(_api_cand.contract, "catalog_id", "")
+                    ) or getattr(_api_op, "catalog_id", "")
+                    _pol_engine = getattr(_api_service, "_policy_engine", None)
+                    if _pol_engine is not None:
+                        _pol_res = _pol_engine.evaluate(
+                            operation=_api_op,
+                            contract_validated=True,
+                            capability_resolved=True,
+                            catalog_id=_cat_id,
+                            capability_candidate=_api_cand,
+                        )
+
+                # Gate 1: Policy Denial
+                if _pol_res is not None and not _pol_res.policy_allowed:
+                    _api_handled = True
+                    success = False
+                    self._set_state(AgentState.FAILED)
+                    _denial_reason = _pol_res.denial_reason or "Operation prohibited by API policy"
+                    execution_summary = {
+                        "status": "policy_denied",
+                        "error": f"Policy denied: {_denial_reason}",
+                        "operation_id": _api_op_used,
+                        "policy_side_effect": getattr(_pol_res, "side_effect", "UNKNOWN"),
+                        "api_executed": False,
+                    }
+                    engine_result = execution_summary
+                    if self._verbose:
+                        print(f"[AGENT] API Policy Denied: {_api_op_used} - {_denial_reason}")
+
+                # Gate 2: Confirmation Required
+                elif (
+                    _pol_res is not None
+                    and _pol_res.requires_confirmation
+                    and not (request.metadata.get("binding_id") or request.metadata.get("confirmed"))
+                ):
+                    _api_handled = True
+                    self._set_state(AgentState.WAITING_CONFIRMATION)
+                    _conf_req = _api_service.prepare_confirmation(
+                        candidate=_api_cand,
+                        path_params=request.metadata.get("path_params"),
+                        query_params=request.metadata.get("query_params"),
+                        body=request.metadata.get("body"),
+                        policy_result=_pol_res,
+                    )
+                    duration = time.perf_counter() - t_start
+                    resp = AgentResponse(
+                        success             = True,
+                        response            = (
+                            f"External API operation '{_api_op_used}' requires confirmation before execution "
+                            f"(binding {_conf_req.binding_id[:8]})."
+                        ),
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        confidence          = intent_result.confidence,
+                        duration            = duration,
+                        state               = AgentState.WAITING_CONFIRMATION,
+                        needs_confirmation  = True,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        metadata            = {
+                            **request.metadata,
+                            "binding_id": _conf_req.binding_id,
+                            "operation_id": _api_op_used,
+                            "api_used": True,
+                            "requires_confirmation": True,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Gate 3: Execution (authoritative path via ApiCapabilityService)
+                else:
+                    _api_handled = True
+                    self._set_state(AgentState.EXECUTING)
+                    _base_url = request.metadata.get("base_url")
+                    if not _base_url:
+                        _cat_reg = getattr(_api_service, "_catalog_registry", None)
+                        _cat_rec = _cat_reg.get(_api_op.catalog_id) if _cat_reg else None
+                        if _cat_rec and _cat_rec.base_url:
+                            _base_url = _cat_rec.base_url
+                        elif _api_cand.contract and _api_cand.contract.server_urls:
+                            _base_url = _api_cand.contract.server_urls[0]
+                        else:
+                            _base_url = ""
+
+                    _binding_id = request.metadata.get("binding_id")
+                    _path_params = request.metadata.get("path_params")
+                    _query_params = request.metadata.get("query_params")
+                    _body = request.metadata.get("body")
+                    _cred_ref = request.metadata.get("credential_ref_name")
+
+                    _t_api = time.perf_counter()
+                    try:
+                        _cap_res = _api_service.execute_capability(
+                            candidate=_api_cand,
+                            base_url=_base_url,
+                            path_params=_path_params,
+                            query_params=_query_params,
+                            body=_body,
+                            credential_ref_name=_cred_ref,
+                            binding_id=_binding_id,
+                            correlation_id=request.request_id,
+                        )
+                        _lat_api = time.perf_counter() - _t_api
+
+                        if _cap_res.executed and _cap_res.execution_result is not None:
+                            _exec_res = _cap_res.execution_result
+                            success = _exec_res.is_success
+                            engine_result = _exec_res.to_dict()
+                            execution_summary = {
+                                "status": "success" if success else "error",
+                                "http_status_code": _exec_res.http_status_code,
+                                "operation_id": _api_op_used,
+                                "outcome": (
+                                    _exec_res.outcome.value
+                                    if hasattr(_exec_res.outcome, "value")
+                                    else str(_exec_res.outcome)
+                                ),
+                                "error": _exec_res.error_message,
+                                "elapsed_s": _lat_api,
+                                "api_executed": True,
+                                "response_data": _exec_res.response_body if _exec_res.is_success else None,
+                            }
+                        else:
+                            success = False
+                            execution_summary = {
+                                "status": "blocked" if "denied" in _cap_res.outcome_summary.lower() else "error",
+                                "error": _cap_res.outcome_summary,
+                                "operation_id": _api_op_used,
+                                "api_executed": False,
+                            }
+                            engine_result = execution_summary
+                    except Exception as _exec_api_exc:
+                        _lat_api = time.perf_counter() - _t_api
+                        _log.warning(
+                            "[AGENT] API execution raised (NO fallback - side effect possible): %s",
+                            _exec_api_exc,
+                        )
+                        success = False
+                        execution_summary = {
+                            "status": "error",
+                            "error": str(_exec_api_exc),
+                            "operation_id": _api_op_used,
+                            "api_executed": True,
+                        }
+                        engine_result = execution_summary
+
+        if not _skill_handled and not _api_handled:
             # ── Stage 8: Planning decision ─────────────────────────────────
             self._set_state(AgentState.PLANNING)
 
@@ -1357,6 +1583,10 @@ class AgentController:
         if not success:
             err = execution_summary.get("error", "Unknown error")
             return f"I encountered an error: {err}"
+        if execution_summary.get("api_executed"):
+            op_id = execution_summary.get("operation_id", "external API")
+            status_code = execution_summary.get("http_status_code", 200)
+            return f"External API operation '{op_id}' completed successfully (HTTP {status_code})."
         passed  = execution_summary.get("steps_passed",  0)
         failed  = execution_summary.get("steps_failed",  0)
         skipped = execution_summary.get("steps_skipped", 0)
@@ -1448,6 +1678,13 @@ class AgentController:
                 m.skill_failures[resp.skill_name] = (
                     m.skill_failures.get(resp.skill_name, 0) + 1
                 )
+        # External API metrics
+        if getattr(resp, "api_used", False):
+            m.api_requests += 1
+            if resp.success:
+                m.api_successes += 1
+            else:
+                m.api_failures += 1
         m._latencies.append(resp.duration)
 
     # ── Status / reporting ────────────────────────────────────────────────────
