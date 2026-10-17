@@ -132,6 +132,20 @@ class ConversationContext:
     generated_at:       float
     estimated_tokens:   int
     prompt:             str
+    user_habits:        Tuple[Dict[str, Any], ...] = ()
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "user_habits":
+            return list(self.user_habits)
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serialisable summary (safe to log)."""
@@ -145,6 +159,7 @@ class ConversationContext:
             "generated_at":        self.generated_at,
             "estimated_tokens":    self.estimated_tokens,
             "prompt_len":          len(self.prompt),
+            "user_habits":         list(self.user_habits),
         }
 
 
@@ -252,11 +267,13 @@ class ConversationContextBuilder:
         privacy_policy:   Optional[PrivacyPolicy] = None,
         prompt_max_turns: int                      = PROMPT_MAX_TURNS,
         prompt_max_tokens: int                     = PROMPT_MAX_TOKENS,
+        learning_engine:  Optional[Any]           = None,
     ) -> None:
         self._policy          = privacy_policy or PrivacyPolicy()
         self._max_turns       = max(1, prompt_max_turns)
         self._max_tokens      = max(100, prompt_max_tokens)
         self._max_chars       = self._max_tokens * _CHARS_PER_TOKEN
+        self._learning_engine = learning_engine
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -267,6 +284,7 @@ class ConversationContextBuilder:
         presence_context: Optional[PresenceContext]  = None,
         task_context:     Optional[Any]              = None,   # TaskContext
         activity:         Optional[Any]              = None,   # ActivityHypothesis
+        learning_engine:  Optional[Any]              = None,
     ) -> ConversationContext:
         """
         Build and return an immutable, privacy-gated :class:`ConversationContext`.
@@ -289,6 +307,8 @@ class ConversationContextBuilder:
             Current task context snapshot.  May be None.
         activity : ActivityHypothesis, optional
             Current inferred activity hypothesis.  May be None.
+        learning_engine : LearningEngine, optional
+            Optional LearningEngine to query for confirmed user habits (GAP-23-009).
 
         Returns
         -------
@@ -303,15 +323,50 @@ class ConversationContextBuilder:
             effective_privacy, presence_state, presence_context, task_context, activity
         )
 
+        # ── Step 2b: Extract verified observations from LearningEngine ────────
+        user_habits: List[Dict[str, Any]] = []
+        le = learning_engine if learning_engine is not None else self._learning_engine
+        if le is not None:
+            try:
+                if hasattr(le, "get_habits"):
+                    habits = le.get_habits()
+                elif hasattr(le, "get_verified_observations"):
+                    habits = le.get_verified_observations()
+                else:
+                    habits = []
+
+                # Filter: only VERIFIED or STABLE state, confidence >= 0.7
+                eligible = [
+                    h for h in habits
+                    if (
+                        getattr(h, "state", None) in ("verified", "stable")
+                        or (hasattr(getattr(h, "state", None), "value") and getattr(h, "state").value in ("verified", "stable"))
+                    )
+                    and getattr(h, "confidence", 0.0) >= 0.7
+                ][:5]  # bound to 5 max
+
+                if eligible:
+                    user_habits = [
+                        {
+                            "pattern": getattr(h, "pattern", getattr(h, "action", "")),
+                            "confidence": float(getattr(h, "confidence", 0.0)),
+                        }
+                        for h in eligible
+                    ]
+            except Exception as exc:
+                log.debug("[CONTEXT] LearningEngine error (ignored): %s", exc)
+                user_habits = []
+
         # ── Step 3: Select recent turns (bounded) ─────────────────────────────
         selected_turns = self._select_turns(snapshot)
 
         # ── Step 4: Assemble prompt (bounded, role-separated) ─────────────────
         prompt = self._assemble_prompt(
-            snapshot         = snapshot,
-            turns            = selected_turns,
-            presence_summary = presence_summary,
-            effective_privacy= effective_privacy,
+            snapshot          = snapshot,
+            turns             = selected_turns,
+            presence_summary  = presence_summary,
+            effective_privacy = effective_privacy,
+            user_habits       = user_habits,
         )
 
         return ConversationContext(
@@ -324,6 +379,7 @@ class ConversationContextBuilder:
             generated_at       = time.time(),
             estimated_tokens   = _estimate_tokens(prompt),
             prompt             = prompt,
+            user_habits        = tuple(user_habits),
         )
 
     # ── Step 1: Privacy resolution ────────────────────────────────────────────
@@ -452,6 +508,7 @@ class ConversationContextBuilder:
         turns:             List[ConversationTurn],
         presence_summary:  Dict[str, Any],
         effective_privacy: PrivacyLevel,
+        user_habits:       Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """
         Assemble the structured, role-separated, bounded prompt string.
@@ -482,16 +539,16 @@ class ConversationContextBuilder:
         budget = self._max_chars
 
         # ── Build system block (Presence — may be trimmed under budget pressure)
-        system_block  = self._build_system_block(presence_summary, effective_privacy)
+        system_block  = self._build_system_block(presence_summary, effective_privacy, user_habits=user_habits)
         current_block = self._build_current_block(snapshot)
 
         # ── Reserve budget for fixed blocks
         fixed_chars = len(system_block) + len(current_block)
         turn_budget = budget - fixed_chars
 
-        # If even fixed blocks overflow, trim presence
+        # If even fixed blocks overflow, trim presence and habits
         if turn_budget < 0:
-            system_block  = self._build_system_block({}, effective_privacy)
+            system_block  = self._build_system_block({}, effective_privacy, user_habits=[])
             fixed_chars   = len(system_block) + len(current_block)
             turn_budget   = budget - fixed_chars
 
@@ -518,6 +575,7 @@ class ConversationContextBuilder:
         self,
         presence_summary: Dict[str, Any],
         privacy:          PrivacyLevel,
+        user_habits:      Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """Build the [SYSTEM CONTEXT] block."""
         lines = ["[SYSTEM CONTEXT]",
@@ -543,6 +601,14 @@ class ConversationContextBuilder:
                 lines.append("presence: excluded (privacy)")
             else:
                 lines.append("presence: not available")
+
+        # Inject confirmed user habits if privacy allows (not BLOCKED / PRIVATE)
+        if user_habits and privacy not in (PrivacyLevel.BLOCKED, PrivacyLevel.PRIVATE):
+            lines.append("user_habits:")
+            for h in user_habits:
+                pat = _truncate_to_budget(str(h.get("pattern", "")), 80)
+                conf = float(h.get("confidence", 0.0))
+                lines.append(f"  - {pat} ({conf:.2f})")
 
         return "\n".join(lines) + "\n"
 

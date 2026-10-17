@@ -251,6 +251,23 @@ class LearningEngine:
             current_weekday = weekday,
         )
 
+    def get_habits(self, min_state: Optional[PatternState] = None) -> List[Habit]:
+        """Return detected habits, optionally filtered by min_state."""
+        if not self._enabled or not self._habits_enabled:
+            return []
+        if min_state is not None:
+            return self._habits.get_active_habits(min_state)
+        return self._habits.get_active_habits(PatternState.CANDIDATE)
+
+    def get_verified_observations(self) -> List[Habit]:
+        """Return verified and stable habits with confidence >= 0.7, bounded to max 5."""
+        habits = self.get_habits(PatternState.VERIFIED)
+        return [
+            h for h in habits
+            if getattr(h, "state", None) in (PatternState.VERIFIED, PatternState.STABLE, "verified", "stable")
+            and getattr(h, "confidence", 0.0) >= 0.70
+        ][:5]
+
     def get_profile(self) -> UserProfile:
         """Return an immutable snapshot of the current user profile."""
         all_prefs = self._preferences.get_all()

@@ -1,0 +1,75 @@
+openapi: "3.0.0"
+info:
+  title: "Open-Meteo Forecast API"
+  version: "1.0.0"
+  description: "NEMO-authored contract based on official Open-Meteo documentation. Free weather forecast API. No API key required."
+servers:
+  - url: "https://api.open-meteo.com"
+paths:
+  /v1/forecast:
+    get:
+      operationId: "get_weather_forecast"
+      summary: "Get weather forecast for a location"
+      description: "Returns weather forecast data for given coordinates. No authentication required."
+      parameters:
+        - name: latitude
+          in: query
+          required: true
+          schema:
+            type: number
+            format: float
+            minimum: -90
+            maximum: 90
+          description: "Latitude of the location"
+        - name: longitude
+          in: query
+          required: true
+          schema:
+            type: number
+            format: float
+            minimum: -180
+            maximum: 180
+          description: "Longitude of the location"
+        - name: current_weather
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: "Include current weather conditions"
+        - name: hourly
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Hourly weather variables to return (comma-separated)"
+        - name: daily
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Daily weather variables to return (comma-separated)"
+        - name: timezone
+          in: query
+          required: false
+          schema:
+            type: string
+            default: "UTC"
+          description: "Timezone (e.g. America/New_York)"
+        - name: forecast_days
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 16
+            default: 7
+          description: "Number of forecast days"
+      responses:
+        "200":
+          description: "Successful weather forecast response"
+        "400":
+          description: "Invalid parameters"
+        "429":
+          description: "Rate limit exceeded"
+      security: []

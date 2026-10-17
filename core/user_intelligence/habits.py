@@ -96,6 +96,11 @@ class Habit:
         else:
             self.reason = f"Observed '{self.action}' {self.frequency} time(s)."
 
+    @property
+    def pattern(self) -> str:
+        """Alias for action to support pattern representation in context builders."""
+        return self.action
+
     def peak_hour(self) -> Optional[int]:
         """Return the most common hour (0-23) for this habit, or None."""
         if not self.hour_dist:

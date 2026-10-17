@@ -38,81 +38,63 @@ class TestVoiceEngineAudioPlayback:
                     ):
                         pytest.fail(f"Forbidden os.system call found at line {node.lineno}")
 
-    def test_subprocess_run_called_with_shell_false(self):
-        """When pygame is unavailable, _play_audio falls back to subprocess.run with shell=False."""
+    def test_no_cmd_exe_in_voice_engine_source(self):
+        """Static audit: ensure cmd.exe is never invoked in core/voice_engine.py."""
+        engine_path = Path(__file__).resolve().parent.parent / "core" / "voice_engine.py"
+        source = engine_path.read_text(encoding="utf-8")
+        assert "cmd.exe" not in source, "Found cmd.exe invocation in voice_engine.py"
+        assert "shell=True" not in source, "Found shell=True in voice_engine.py"
+
+    def test_os_startfile_called_without_shell(self):
+        """When pygame is unavailable, _play_audio invokes os.startfile directly with no shell."""
         backend = _EdgeTTS_Backend()
         test_path = r"C:\fake\audio.mp3"
 
         with patch.dict("sys.modules", {"pygame": None}):
-            with patch("subprocess.run") as mock_run:
+            with patch("os.startfile", create=True) as mock_startfile:
                 backend._play_audio(test_path)
+                mock_startfile.assert_called_once_with(test_path)
 
-                mock_run.assert_called_once()
-                args, kwargs = mock_run.call_args
-                cmd = args[0]
-
-                assert cmd == ["cmd.exe", "/c", "start", '""', "/WAIT", test_path]
-                assert kwargs.get("shell") is False
-                assert kwargs.get("timeout") == 15
-
-    def test_subprocess_run_handles_file_not_found(self):
-        """FileNotFoundError during subprocess execution does not raise an unhandled exception."""
+    def test_os_startfile_handles_file_not_found(self):
+        """FileNotFoundError during os.startfile does not raise an unhandled exception."""
         backend = _EdgeTTS_Backend()
         test_path = r"C:\fake\nonexistent.mp3"
 
         with patch.dict("sys.modules", {"pygame": None}):
             with patch(
-                "subprocess.run",
-                side_effect=FileNotFoundError("cmd.exe not found"),
+                "os.startfile",
+                create=True,
+                side_effect=FileNotFoundError("audio file not found"),
             ):
                 with patch("core.voice_engine._vlog") as mock_vlog:
-                    # Must not raise
                     backend._play_audio(test_path)
                     mock_vlog.assert_called()
                     assert any(
-                        "subprocess audio playback failed" in call.args[0]
+                        "audio playback failed" in call.args[0]
                         for call in mock_vlog.call_args_list
                     )
 
-    def test_subprocess_run_handles_timeout_expired(self):
-        """subprocess.TimeoutExpired during playback does not raise an unhandled exception."""
-        backend = _EdgeTTS_Backend()
-        test_path = r"C:\fake\hang.mp3"
-
-        with patch.dict("sys.modules", {"pygame": None}):
-            with patch(
-                "subprocess.run",
-                side_effect=subprocess.TimeoutExpired(cmd=["cmd.exe"], timeout=15),
-            ):
-                with patch("core.voice_engine._vlog") as mock_vlog:
-                    # Must not raise
-                    backend._play_audio(test_path)
-                    mock_vlog.assert_called()
-                    assert any(
-                        "subprocess audio playback failed" in call.args[0]
-                        for call in mock_vlog.call_args_list
-                    )
-
-    def test_subprocess_run_handles_generic_exception(self):
-        """Unexpected exceptions during playback do not crash _play_audio."""
+    def test_os_startfile_handles_generic_exception(self):
+        """Unexpected exceptions during os.startfile do not crash _play_audio."""
         backend = _EdgeTTS_Backend()
         test_path = r"C:\fake\audio.mp3"
 
         with patch.dict("sys.modules", {"pygame": None}):
             with patch(
-                "subprocess.run",
-                side_effect=RuntimeError("unexpected OS failure"),
+                "os.startfile",
+                create=True,
+                side_effect=OSError("Access denied"),
             ):
                 with patch("core.voice_engine._vlog") as mock_vlog:
                     backend._play_audio(test_path)
                     mock_vlog.assert_called()
                     assert any(
-                        "unexpected audio playback error" in call.args[0]
+                        "audio playback failed" in call.args[0]
                         for call in mock_vlog.call_args_list
                     )
 
-    def test_pygame_preferred_over_subprocess(self):
-        """If pygame is available and functional, subprocess.run is never invoked."""
+    def test_pygame_preferred_over_startfile(self):
+        """If pygame is available and functional, os.startfile is never invoked."""
         backend = _EdgeTTS_Backend()
         test_path = r"C:\fake\audio.mp3"
 
@@ -120,10 +102,30 @@ class TestVoiceEngineAudioPlayback:
         mock_pygame.mixer.music.get_busy.side_effect = [True, False]
 
         with patch.dict("sys.modules", {"pygame": mock_pygame}):
-            with patch("subprocess.run") as mock_run:
+            with patch("os.startfile", create=True) as mock_startfile:
                 backend._play_audio(test_path)
 
                 mock_pygame.mixer.init.assert_called_once()
                 mock_pygame.mixer.music.load.assert_called_once_with(test_path)
                 mock_pygame.mixer.music.play.assert_called_once()
-                mock_run.assert_not_called()
+                mock_startfile.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "special_path",
+        [
+            r"C:\Users\test user\music.mp3",
+            r"C:\audio & evil.mp3",
+            r"C:\audio;evil.mp3",
+            r"C:\audio | calc.exe.mp3",
+        ],
+    )
+    def test_paths_with_special_characters_safe(self, special_path):
+        """Paths with spaces, &, ;, | are passed safely without cmd.exe or shell parsing."""
+        backend = _EdgeTTS_Backend()
+
+        with patch.dict("sys.modules", {"pygame": None}):
+            with patch("os.startfile", create=True) as mock_startfile, \
+                 patch("subprocess.run") as mock_subprocess:
+                backend._play_audio(special_path)
+                mock_startfile.assert_called_once_with(special_path)
+                mock_subprocess.assert_not_called()

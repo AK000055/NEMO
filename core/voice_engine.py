@@ -688,15 +688,12 @@ class _EdgeTTS_Backend(_TTSBackend):
         except ImportError:
             pass
         try:
-            subprocess.run(
-                ["cmd.exe", "/c", "start", '""', "/WAIT", path],
-                shell=False,
-                check=False,
-                timeout=15,
-                capture_output=True,
-            )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-            _vlog(f"[VoiceEngine] subprocess audio playback failed: {e}", "warning")
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+            else:
+                subprocess.run(["xdg-open", path], shell=False, check=False, timeout=15)
+        except (FileNotFoundError, OSError) as e:
+            _vlog(f"[VoiceEngine] audio playback failed: {e}", "warning")
         except Exception as e:
             _vlog(f"[VoiceEngine] unexpected audio playback error: {e}", "warning")
 

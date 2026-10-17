@@ -1,0 +1,106 @@
+openapi: "3.0.0"
+info:
+  title: "GitHub REST API (Public Read-Only Subset)"
+  version: "2022-11-28"
+  description: "NEMO-authored contract based on official GitHub documentation. Public read-only operations from the GitHub REST API. No authentication required for public data."
+servers:
+  - url: "https://api.github.com"
+paths:
+  /repos/{owner}/{repo}:
+    get:
+      operationId: "get_repository"
+      summary: "Get a repository"
+      description: "Get repository details"
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "Repository details"
+        "404":
+          description: "Repository not found"
+      security: []
+  /repos/{owner}/{repo}/issues:
+    get:
+      operationId: "list_repository_issues"
+      summary: "List repository issues"
+      description: "List issues in a repository"
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, closed, all]
+            default: open
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+      responses:
+        "200":
+          description: "List of issues"
+        "404":
+          description: "Repository not found"
+      security: []
+  /repos/{owner}/{repo}/pulls:
+    get:
+      operationId: "list_repository_pulls"
+      summary: "List repository pull requests"
+      description: "List pull requests in a repository"
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "List of pull requests"
+        "404":
+          description: "Repository not found"
+      security: []
+  /users/{username}:
+    get:
+      operationId: "get_user"
+      summary: "Get a public user"
+      description: "Get user details"
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "User details"
+        "404":
+          description: "User not found"
+      security: []

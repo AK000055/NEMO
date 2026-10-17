@@ -578,7 +578,9 @@ class ORBITRuntime:
 
             _cm = ConversationManager(
                 session_manager  = ConversationSessionManager(),
-                context_builder  = ConversationContextBuilder(),
+                context_builder  = ConversationContextBuilder(
+                    learning_engine=getattr(self, "learning_engine", None)
+                ),
                 intent_router    = self.router,
                 agent_controller = self.agent_controller,
                 llm              = self.llm,
