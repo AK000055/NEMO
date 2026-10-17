@@ -887,7 +887,7 @@ class AgentController:
             )
 
         # ── Stage 6: Confirmation gate (destructive intents) ────────────────
-        if self._needs_confirmation(intent_result):
+        if self._needs_confirmation(intent_result) and not request.metadata.get("confirmed"):
             self._set_state(AgentState.WAITING_CONFIRMATION)
             duration = time.perf_counter() - t_start
             resp = AgentResponse(

@@ -11,7 +11,7 @@ New in Phase 19:
 """
 
 from core.computer_use.controller import ComputerController
-from core.computer_use.input import InputController, InputResult
+from core.computer_use.input import InputController, InputResult, InputManager
 from core.computer_use.observation import ScreenObservation, ScreenObserver
 from core.computer_use.recovery import RecoveryEngine, RecoveryResult, RecoveryStrategy
 from core.computer_use.screen import ScreenCapture, ScreenResult
@@ -24,7 +24,7 @@ from core.computer_use.browser import BrowserController, BrowserResult, PageStat
 __all__ = [
     "ComputerController",
     "ScreenCapture", "ScreenResult",
-    "InputController", "InputResult",
+    "InputController", "InputResult", "InputManager",
     "WindowManager", "WindowResult", "WindowInfo",
     "ScreenObserver", "ScreenObservation",
     "VisionController", "VisionResult", "UIElement",

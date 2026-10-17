@@ -267,3 +267,8 @@ class InputController:
 
     def undo(self) -> InputResult:
         return self.hotkey("ctrl", "z")
+
+
+# Alias for computer_use input manager
+InputManager = InputController
+

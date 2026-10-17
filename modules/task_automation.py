@@ -103,15 +103,17 @@ class TaskAutomationEngine:
         self._file_instance    = None   # FileManager
         self._vision_instance  = None   # VisionSystem
         self._context_engine   = None   # OrbitContextEngine (injected after init)
+        self._input_instance   = None   # InputManager
         # system_control is a flat module (functions, not class) — imported on demand
 
         # Module dispatcher table: maps module name -> callable resolver
         self._resolvers: Dict[str, Callable[[str, dict], Any]] = {
-            "browser": self._call_browser,
-            "file":    self._call_file,
-            "system":  self._call_system,
-            "vision":  self._call_vision,
-            "context": self._call_context,
+            "browser":  self._call_browser,
+            "file":     self._call_file,
+            "system":   self._call_system,
+            "vision":   self._call_vision,
+            "context":  self._call_context,
+            "keyboard": self._call_keyboard,
         }
 
     # ── Module dispatchers ────────────────────────────────────────────────────
@@ -283,6 +285,37 @@ class TaskAutomationEngine:
 
         # Should never reach here due to _VALID_ACTIONS guard above
         raise AttributeError(f"Unhandled context action: {action!r}")
+
+    def _call_keyboard(self, action_or_step: Any, params_or_context: Any = None) -> Dict[str, Any]:
+        """Route to InputManager for keyboard automation (e.g. type_text)."""
+        if isinstance(action_or_step, dict):
+            step = action_or_step
+            action = step.get("action", "type_text")
+            params = step.get("params", {}) or {}
+            if "text" not in params and "text" in step:
+                params = {"text": step["text"]}
+        else:
+            action = str(action_or_step or "")
+            params = params_or_context if isinstance(params_or_context, dict) else {}
+
+        if "text" not in params or params["text"] is None:
+            return {"status": "error", "message": "Missing 'text' parameter for keyboard action"}
+
+        text = str(params["text"])
+        try:
+            from core.computer_use.input import InputManager
+            mgr = self._input_instance or InputManager()
+            res = mgr.type_text(text)
+            if hasattr(res, "success") and not res.success:
+                return {"status": "error", "message": res.message, "text": text}
+            return {
+                "status": "success",
+                "message": getattr(res, "message", f"Typed {len(text)} characters"),
+                "text": text,
+            }
+        except Exception as exc:
+            return {"status": "error", "message": str(exc), "text": text}
+
 
 
     # ── Core execution ────────────────────────────────────────────────────────

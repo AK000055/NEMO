@@ -12,24 +12,24 @@ Groups
   E  AgentMetrics — all fields, record via _record_metrics, derived props
   F  AgentController init — all subsystems wired, state=IDLE
   G  handle() — simple request, returns AgentResponse, fields populated
-  H  Clarification gate — low conf + short input → needs_clarification=True
-  I  Clarification gate — high conf → no clarification
-  J  Confirmation gate — destructive intents → needs_confirmation=True
-  K  Confirmation gate — non-destructive → no confirmation
+  H  Clarification gate — low conf + short input -> needs_clarification=True
+  I  Clarification gate — high conf -> no clarification
+  J  Confirmation gate — destructive intents -> needs_confirmation=True
+  K  Confirmation gate — non-destructive -> no confirmation
   L  Memory consultation — memory keywords trigger consult
-  M  Memory consultation — no keywords → not consulted
+  M  Memory consultation — no keywords -> not consulted
   N  Context consultation — context reference resolved
   O  Provider selection — select_provider called, provider in response
   P  Planning decision — planner intents trigger planner_used=True
   Q  Planning decision — simple intents skip planning
   R  Vision flag — vision intents set vision_used=True
   S  Metrics accumulation — multiple requests update all counters
-  T  State transitions — IDLE→THINKING→PLANNING→EXECUTING→COMPLETED
+  T  State transitions — IDLE->THINKING->PLANNING->EXECUTING->COMPLETED
   U  get_status() — all expected keys present, values accurate
   V  get_metrics_report() — all expected keys, provider_usage breakdown
   W  History — history deque populated, capped at REQUEST_HISTORY_SIZE
   X  _composite_confidence — formula correct to ±0.01
-  Y  _intent_to_task — known intents mapped, unknown → 'general'
+  Y  _intent_to_task — known intents mapped, unknown -> 'general'
   Z  Runtime integration — ORBITRuntime has .agent_controller attribute
   AA Regression — all previous pipeline components unaffected
   AB Performance — simple request handled < 40ms
@@ -72,28 +72,16 @@ from core.agent_controller import (
 )
 
 # ── Counters ──────────────────────────────────────────────────────────────────
-_PASS = 0
-_FAIL = 0
-
 
 def _check(name: str, condition: bool, detail: str = "") -> None:
-    global _PASS, _FAIL
-    if condition:
-        print(f"[PASS] {name}")
-        _PASS += 1
-    else:
-        msg = f"[FAIL] {name}"
-        if detail:
-            msg += f"  <- {detail}"
-        print(msg)
-        _FAIL += 1
+    msg = f"[FAIL] {name}"
+    if detail:
+        msg += f" (detail: {detail})"
+    assert condition, msg
 
 
 def _section(title: str) -> None:
-    print(f"\n  [{title}]")
-    print("  " + "-" * 70)
-
-
+    pass
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 def _mock_intent(intent: str = "desktop.open", confidence: float = 0.90,
@@ -171,7 +159,8 @@ def _build_request(text: str = "open chrome", **kwargs) -> AgentRequest:
 
 
 
-if __name__ == "__main__":
+
+def test_group_a_no_crash_guarantee():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP A — No-crash guarantee
     # ══════════════════════════════════════════════════════════════════════════════
@@ -242,6 +231,9 @@ if __name__ == "__main__":
         _check("A08: get_metrics_report() no crash", False, str(e))
     
     
+
+
+def test_group_b_agent_state():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP B — AgentState
     # ══════════════════════════════════════════════════════════════════════════════
@@ -271,6 +263,9 @@ if __name__ == "__main__":
     _check("B07: AgentState.value is str",  isinstance(AgentState.THINKING.value, str))
     
     
+
+
+def test_group_c_agent_request():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP C — AgentRequest
     # ══════════════════════════════════════════════════════════════════════════════
@@ -311,6 +306,9 @@ if __name__ == "__main__":
     _check("C15: unique request IDs", r1.request_id != r2.request_id)
     
     
+
+
+def test_group_d_agent_response():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP D — AgentResponse
     # ══════════════════════════════════════════════════════════════════════════════
@@ -361,6 +359,9 @@ if __name__ == "__main__":
         _check(f"D17: to_dict() has '{key}'", key in d_d)
     
     
+
+
+def test_group_e_agent_metrics():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP E — AgentMetrics
     # ══════════════════════════════════════════════════════════════════════════════
@@ -393,6 +394,9 @@ if __name__ == "__main__":
         _check(f"E10: metrics to_dict() has '{key}'", key in d_e)
     
     
+
+
+def test_group_f_agent_controller_init():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP F — AgentController init
     # ══════════════════════════════════════════════════════════════════════════════
@@ -425,6 +429,9 @@ if __name__ == "__main__":
     _check("F12: METRICS_HISTORY_SIZE==200",        METRICS_HISTORY_SIZE == 200)
     
     
+
+
+def test_group_g_handle_basic_success():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP G — handle() basic success path
     # ══════════════════════════════════════════════════════════════════════════════
@@ -457,6 +464,9 @@ if __name__ == "__main__":
     _check("G13: metrics.total_requests==1", ac_g.metrics.total_requests == 1)
     
     
+
+
+def test_group_h_clarification_gate_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP H — Clarification gate (triggers)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -464,7 +474,7 @@ if __name__ == "__main__":
     
     ac_h = _build_controller(clarification_threshold=0.50)
     
-    # Low confidence + very short input (≤2 words)
+    # Low confidence + very short input (<=2 words)
     ac_h._router.classify.return_value = _mock_intent("unknown", 0.10)
     resp_h = ac_h.handle(_build_request("open it"), runtime=None)  # 2 words
     
@@ -477,7 +487,7 @@ if __name__ == "__main__":
     # decision_router.decide should NOT be called when clarification triggers
     _check("H06: decision_router NOT called", not ac_h._decision.decide.called)
     
-    # Various vague phrases (all ≤2 words) produce a clarification question
+    # Various vague phrases (all <=2 words) produce a clarification question
     vague_phrases = [("it", 0.05), ("that", 0.10), ("fix", 0.15)]
     for phrase, conf in vague_phrases:
         ac_h2 = _build_controller(clarification_threshold=0.50)
@@ -486,6 +496,9 @@ if __name__ == "__main__":
         _check(f"H07: clr for '{phrase}'", resp_h2.needs_clarification)
     
     
+
+
+def test_group_i_clarification_gate_not_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP I — Clarification gate (not triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -495,14 +508,14 @@ if __name__ == "__main__":
     ac_i = _build_controller(clarification_threshold=0.50)
     ac_i._router.classify.return_value = _mock_intent("desktop.open", 0.95)
     resp_i = ac_i.handle(_build_request("open it"), runtime=None)
-    _check("I01: high conf → no clarification", not resp_i.needs_clarification)
+    _check("I01: high conf -> no clarification", not resp_i.needs_clarification)
     
-    # Low confidence + exactly 3 words — NOT clarified (≤2 word threshold)
+    # Low confidence + exactly 3 words — NOT clarified (<=2 word threshold)
     ac_i3 = _build_controller(clarification_threshold=0.50)
     ac_i3._router.classify.return_value = _mock_intent("ambiguous", 0.10)
     ac_i3._decision.decide.return_value = _mock_decision()
     resp_i3 = ac_i3.handle(_build_request("describe my screen"), runtime=None)
-    _check("I02b: 3-word low conf → no clarification (≤2 threshold)",
+    _check("I02b: 3-word low conf -> no clarification (<=2 threshold)",
            not resp_i3.needs_clarification)
     
     # Long input with low confidence — no clarification (>2 words)
@@ -510,9 +523,12 @@ if __name__ == "__main__":
     ac_i2._router.classify.return_value = _mock_intent("unknown", 0.10)
     ac_i2._decision.decide.return_value = _mock_decision()
     resp_i2 = ac_i2.handle(_build_request("open the chrome browser please now"), runtime=None)
-    _check("I02: long input low conf → no clarification", not resp_i2.needs_clarification)
+    _check("I02: long input low conf -> no clarification", not resp_i2.needs_clarification)
     
     
+
+
+def test_group_j_confirmation_gate_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP J — Confirmation gate (triggers)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -523,14 +539,17 @@ if __name__ == "__main__":
         ac_j._router.classify.return_value   = _mock_intent(destructive_intent, 0.95)
         ac_j._decision.decide.return_value   = _mock_decision()
         resp_j = ac_j.handle(_build_request("delete all files"), runtime=None)
-        _check(f"J01: {destructive_intent} → needs_confirmation",
+        _check(f"J01: {destructive_intent} -> needs_confirmation",
                resp_j.needs_confirmation)
-        _check(f"J02: {destructive_intent} → state=WAITING_CONFIRMATION",
+        _check(f"J02: {destructive_intent} -> state=WAITING_CONFIRMATION",
                resp_j.state == AgentState.WAITING_CONFIRMATION)
-        _check(f"J03: {destructive_intent} → response has 'Confirm'",
+        _check(f"J03: {destructive_intent} -> response has 'Confirm'",
                "onfirm" in resp_j.response or "?" in resp_j.response)
     
     
+
+
+def test_group_k_confirmation_gate_not_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP K — Confirmation gate (not triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -542,9 +561,12 @@ if __name__ == "__main__":
         ac_k._router.classify.return_value = _mock_intent(safe, 0.90)
         ac_k._decision.decide.return_value = _mock_decision()
         resp_k = ac_k.handle(_build_request("open chrome"), runtime=None)
-        _check(f"K01: {safe} → no confirmation needed", not resp_k.needs_confirmation)
+        _check(f"K01: {safe} -> no confirmation needed", not resp_k.needs_confirmation)
     
     
+
+
+def test_group_l_memory_consultation_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP L — Memory consultation (triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -561,12 +583,15 @@ if __name__ == "__main__":
         ac_l._router.classify.return_value  = _mock_intent("desktop.open", 0.85)
         ac_l._decision.decide.return_value  = _mock_decision()
         resp_l = ac_l.handle(_build_request(phrase), runtime=None)
-        _check(f"L01: '{phrase[:30]}' → memory_consulted",
+        _check(f"L01: '{phrase[:30]}' -> memory_consulted",
                resp_l.memory_consulted, f"memory_consulted={resp_l.memory_consulted}")
         _check(f"L02: memory.resolve_alias was called",
                ac_l._memory.resolve_alias.called)
     
     
+
+
+def test_group_m_memory_consultation_not_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP M — Memory consultation (not triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -578,10 +603,13 @@ if __name__ == "__main__":
         ac_m._router.classify.return_value  = _mock_intent("desktop.open", 0.90)
         ac_m._decision.decide.return_value  = _mock_decision()
         resp_m = ac_m.handle(_build_request(phrase), runtime=None)
-        _check(f"M01: '{phrase}' → NOT memory_consulted",
+        _check(f"M01: '{phrase}' -> NOT memory_consulted",
                not resp_m.memory_consulted)
     
     
+
+
+def test_group_n_context_consultation():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP N — Context consultation
     # ══════════════════════════════════════════════════════════════════════════════
@@ -609,11 +637,14 @@ if __name__ == "__main__":
     ac_n2._decision.decide.return_value = _mock_decision()
     try:
         resp_n2 = ac_n2.handle(_build_request("open chrome"), runtime=None)
-        _check("N02: context exception → graceful", isinstance(resp_n2, AgentResponse))
+        _check("N02: context exception -> graceful", isinstance(resp_n2, AgentResponse))
     except Exception as e:
-        _check("N02: context exception → graceful", False, str(e))
+        _check("N02: context exception -> graceful", False, str(e))
     
     
+
+
+def test_group_o_provider_selection():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP O — Provider selection
     # ══════════════════════════════════════════════════════════════════════════════
@@ -635,20 +666,23 @@ if __name__ == "__main__":
     ac_o2._decision.decide.return_value   = _mock_decision()
     try:
         resp_o2 = ac_o2.handle(_build_request("open notepad"), runtime=None)
-        _check("O03: pm exception → graceful", isinstance(resp_o2, AgentResponse))
+        _check("O03: pm exception -> graceful", isinstance(resp_o2, AgentResponse))
     except Exception as e:
-        _check("O03: pm exception → no crash", False, str(e))
+        _check("O03: pm exception -> no crash", False, str(e))
     
     # _intent_to_task mapping
-    _check("O04: coding → coding task",        AgentController._intent_to_task("coding") == "coding")
-    _check("O05: vision.describe → vision",    AgentController._intent_to_task("vision.describe") == "vision")
-    _check("O06: planning → planning",         AgentController._intent_to_task("planning") == "planning")
-    _check("O07: unknown → general",           AgentController._intent_to_task("xyz.unknown") == "general")
-    _check("O08: context.summarize → summar",  AgentController._intent_to_task("context.summarize") == "summarization")
-    _check("O09: coding.debug → coding",       AgentController._intent_to_task("coding.debug") == "coding")
-    _check("O10: reasoning → reasoning",       AgentController._intent_to_task("reasoning") == "reasoning")
+    _check("O04: coding -> coding task",        AgentController._intent_to_task("coding") == "coding")
+    _check("O05: vision.describe -> vision",    AgentController._intent_to_task("vision.describe") == "vision")
+    _check("O06: planning -> planning",         AgentController._intent_to_task("planning") == "planning")
+    _check("O07: unknown -> general",           AgentController._intent_to_task("xyz.unknown") == "general")
+    _check("O08: context.summarize -> summar",  AgentController._intent_to_task("context.summarize") == "summarization")
+    _check("O09: coding.debug -> coding",       AgentController._intent_to_task("coding.debug") == "coding")
+    _check("O10: reasoning -> reasoning",       AgentController._intent_to_task("reasoning") == "reasoning")
     
     
+
+
+def test_group_p_planning_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP P — Planning decision (triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -660,7 +694,7 @@ if __name__ == "__main__":
         ac_p._decision.decide.return_value   = _mock_decision(planner_required=True)
         ac_p._planner.plan.return_value      = _mock_plan(steps=3)
         resp_p = ac_p.handle(_build_request("prepare dev environment"), runtime=None)
-        _check(f"P01: {planning_intent} → planner called",
+        _check(f"P01: {planning_intent} -> planner called",
                ac_p._planner.plan.called)
     
     # planner_required=True from decision also triggers
@@ -668,9 +702,12 @@ if __name__ == "__main__":
     ac_p2._router.classify.return_value    = _mock_intent("desktop.open", 0.90)
     ac_p2._decision.decide.return_value   = _mock_decision(planner_required=True)
     resp_p2 = ac_p2.handle(_build_request("setup my dev environment"), runtime=None)
-    _check("P02: planner_required=True → planner called", ac_p2._planner.plan.called)
+    _check("P02: planner_required=True -> planner called", ac_p2._planner.plan.called)
     
     
+
+
+def test_group_q_planning_not_triggered():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP Q — Planning decision (not triggered)
     # ══════════════════════════════════════════════════════════════════════════════
@@ -682,10 +719,13 @@ if __name__ == "__main__":
         ac_q._router.classify.return_value  = _mock_intent(intent, 0.90)
         ac_q._decision.decide.return_value  = _mock_decision(planner_required=False)
         resp_q = ac_q.handle(_build_request("open chrome"), runtime=None)
-        _check(f"Q01: {intent} planner_required=False → planner NOT called",
+        _check(f"Q01: {intent} planner_required=False -> planner NOT called",
                not ac_q._planner.plan.called)
     
     
+
+
+def test_group_r_vision_flag():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP R — Vision flag
     # ══════════════════════════════════════════════════════════════════════════════
@@ -696,16 +736,19 @@ if __name__ == "__main__":
         ac_r._router.classify.return_value   = _mock_intent(vision_intent, 0.90)
         ac_r._decision.decide.return_value   = _mock_decision()
         resp_r = ac_r.handle(_build_request("describe my screen"), runtime=None)
-        _check(f"R01: {vision_intent} → vision_used=True", resp_r.vision_used)
+        _check(f"R01: {vision_intent} -> vision_used=True", resp_r.vision_used)
     
     # Non-vision intent — vision NOT used
     ac_r2 = _build_controller()
     ac_r2._router.classify.return_value   = _mock_intent("desktop.open", 0.90)
     ac_r2._decision.decide.return_value   = _mock_decision()
     resp_r2 = ac_r2.handle(_build_request("open chrome"), runtime=None)
-    _check("R02: desktop.open → vision_used=False", not resp_r2.vision_used)
+    _check("R02: desktop.open -> vision_used=False", not resp_r2.vision_used)
     
     
+
+
+def test_group_s_metrics_accumulation():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP S — Metrics accumulation
     # ══════════════════════════════════════════════════════════════════════════════
@@ -743,6 +786,9 @@ if __name__ == "__main__":
            ac_s3.metrics.planner_uses == 2)
     
     
+
+
+def test_group_t_state_transitions():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP T — State transitions
     # ══════════════════════════════════════════════════════════════════════════════
@@ -768,7 +814,7 @@ if __name__ == "__main__":
     _check("T02: EXECUTING entered",   AgentState.EXECUTING in visited_states)
     _check("T03: IDLE reached at end", ac_t.state == AgentState.IDLE)
     
-    # Error path ends in IDLE (via _finalize → _set_state(IDLE))
+    # Error path ends in IDLE (via _finalize -> _set_state(IDLE))
     ac_t2 = _build_controller()
     ac_t2._router.classify.side_effect = Exception("boom")
     ac_t2.handle(_build_request("test"), runtime=None)
@@ -781,6 +827,9 @@ if __name__ == "__main__":
     _check("T05: clarification path ends in IDLE", ac_t3.state == AgentState.IDLE)
     
     
+
+
+def test_group_u_get_status():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP U — get_status()
     # ══════════════════════════════════════════════════════════════════════════════
@@ -812,6 +861,9 @@ if __name__ == "__main__":
     _check("U09: fresh total_requests=0",    st_fresh["total_requests"] == 0)
     
     
+
+
+def test_group_v_get_metrics_report():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP V — get_metrics_report()
     # ══════════════════════════════════════════════════════════════════════════════
@@ -850,6 +902,9 @@ if __name__ == "__main__":
     _check("V05: vision_uses=1 in report", r_v2["vision_uses"] == 1)
     
     
+
+
+def test_group_w_history_deque():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP W — History deque
     # ══════════════════════════════════════════════════════════════════════════════
@@ -876,6 +931,9 @@ if __name__ == "__main__":
            all(isinstance(r, AgentResponse) for r in ac_w.history))
     
     
+
+
+def test_group_x_composite_confidence():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP X — _composite_confidence
     # ══════════════════════════════════════════════════════════════════════════════
@@ -899,6 +957,9 @@ if __name__ == "__main__":
            abs(conf_x2 - expected_x2) < 0.001, f"got={conf_x2}")
     
     
+
+
+def test_group_y_intent_to_task_mapping():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP Y — _intent_to_task
     # ══════════════════════════════════════════════════════════════════════════════
@@ -930,6 +991,9 @@ if __name__ == "__main__":
                f"got={result}")
     
     
+
+
+def test_group_z_runtime_integration():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP Z — Runtime integration
     # ══════════════════════════════════════════════════════════════════════════════
@@ -978,6 +1042,9 @@ if __name__ == "__main__":
         _check("Z13: response has intent", False)
     
     
+
+
+def test_group_aa_regression():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP AA — Regression
     # ══════════════════════════════════════════════════════════════════════════════
@@ -1020,6 +1087,11 @@ if __name__ == "__main__":
                ir_r.intent == ir_r2.intent)
     
     
+
+
+def test_group_ab_performance():
+    _ac_warm = _build_controller()
+    _ac_warm.handle(_build_request("open chrome"), runtime=None)
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP AB — Performance
     # ══════════════════════════════════════════════════════════════════════════════
@@ -1046,6 +1118,9 @@ if __name__ == "__main__":
     _check(f"AB03: avg < 20ms per request ({avg_ms:.2f}ms)",  avg_ms < 20.0)
     
     
+
+
+def test_group_ac_error_path():
     # ══════════════════════════════════════════════════════════════════════════════
     # GROUP AC — Error path
     # ══════════════════════════════════════════════════════════════════════════════
@@ -1064,18 +1139,8 @@ if __name__ == "__main__":
     _check("AC07: error entry success=False",     not ac_ac.history[0].success)
     
     
-    # ══════════════════════════════════════════════════════════════════════════════
-    # Summary
-    # ══════════════════════════════════════════════════════════════════════════════
-    print()
-    print("=" * 74)
-    total = _PASS + _FAIL
-    if _FAIL == 0:
-        print(f"  ALL {total} TESTS PASSED")
-    else:
-        print(f"  {_FAIL} TEST(S) FAILED out of {total}")
-        print(f"  {_PASS} passed, {_FAIL} failed")
-    print("=" * 74)
-    
-    if _FAIL > 0:
-        sys.exit(1)
+
+
+if __name__ == "__main__":
+    import pytest
+    sys.exit(pytest.main([__file__, "-v", "--tb=short"]))
