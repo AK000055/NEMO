@@ -1,5 +1,5 @@
 """
-ORBIT — core/agent_controller.py
+ORBIT - core/agent_controller.py
 ===================================
 Agent Controller: Phase 6 of the ORBIT Brain.
 
@@ -27,10 +27,10 @@ Design contracts
 ----------------
 * **Does not replace** any existing component.
 * **Does not duplicate** logic already implemented elsewhere.
-* **Never executes prompts** — delegates to LLMEngine via ProviderManager.
-* **Backward compatible** — ORBITRuntime.run() still works unchanged.
-* **Zero circular imports** — uses TYPE_CHECKING + string annotations.
-* **Fully optional** — the existing pipeline still works when AgentController
+* **Never executes prompts** - delegates to LLMEngine via ProviderManager.
+* **Backward compatible** - ORBITRuntime.run() still works unchanged.
+* **Zero circular imports** - uses TYPE_CHECKING + string annotations.
+* **Fully optional** - the existing pipeline still works when AgentController
   is not present.
 
 Clarification policy
@@ -180,7 +180,7 @@ class AgentRequest:
     timestamp : float
         Unix timestamp when the request was received (auto-set).
     source : str
-        Origin channel — ``"cli"``, ``"api"``, ``"voice"``, etc.
+        Origin channel - ``"cli"``, ``"api"``, ``"voice"``, etc.
     metadata : dict
         Arbitrary caller-supplied metadata passed through unchanged.
     """
@@ -274,17 +274,17 @@ class AgentResponse:
     context_consulted:   bool             = False
     vision_used:         bool             = False
     planner_used:        bool             = False
-    # Skill System — set when a Skill handled Stage 7.5 execution
+    # Skill System - set when a Skill handled Stage 7.5 execution
     skill_name:          str              = ""     # name of skill used, or ""
     skill_used:          bool             = False  # True when a Skill ran Stage 7.5
-    # Phase 9 — Cognitive Strategy Engine decision
+    # Phase 9 - Cognitive Strategy Engine decision
     cognitive_decision:  Optional[Any]    = None   # CognitiveDecision or None
-    # Phase 10A — Knowledge Engine output
+    # Phase 10A - Knowledge Engine output
     knowledge_package:   Optional[Any]    = None   # KnowledgePackage or None
     cognitive_feedback:  Optional[Any]    = None   # CognitiveFeedback or None
-    # Phase 12 — Reflection Engine report
+    # Phase 12 - Reflection Engine report
     reflection_report:   Optional[Any]    = None   # ReflectionReport or None
-    # Full raw engine result dict — stored for CLI display via _print_result()
+    # Full raw engine result dict - stored for CLI display via _print_result()
     _full_engine_result: Dict[str, Any]   = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -310,7 +310,7 @@ class AgentResponse:
             "api_used":            self.api_used,
             "api_operation_id":    self.api_operation_id,
         }
-        # Phase 12 — include reflection summary when present
+        # Phase 12 - include reflection summary when present
         if self.reflection_report is not None:
             rr = self.reflection_report
             d["reflection"] = {
@@ -354,7 +354,7 @@ class AgentMetrics:
     memory_uses:         int   = 0
     context_uses:        int   = 0
     vision_uses:         int   = 0
-    # Provider usage counters — keyed by provider name
+    # Provider usage counters - keyed by provider name
     provider_usage:      Dict[str, int] = field(default_factory=dict)
     # Rolling latencies for avg_latency computation
     _latencies:          Deque[float]   = field(
@@ -458,7 +458,7 @@ class AgentMetrics:
 
 class AgentController:
     """
-    Phase 6 of the ORBIT Brain — central orchestration layer.
+    Phase 6 of the ORBIT Brain - central orchestration layer.
 
     The AgentController coordinates all ORBIT intelligent subsystems to
     process every user request through a consistent, observable pipeline.
@@ -530,7 +530,7 @@ class AgentController:
             if require_confirmation_for is not None
             else set(_DESTRUCTIVE_INTENTS)
         )
-        # Phase 9: Cognitive Strategy Engine (optional — None = backward compat)
+        # Phase 9: Cognitive Strategy Engine (optional - None = backward compat)
         self._cse: Optional[Any] = cognitive_engine
         # Phase 10A: Knowledge Engine (wired after construction via attach_knowledge_engine())
         self._knowledge_engine: Optional[Any] = None
@@ -543,9 +543,9 @@ class AgentController:
         self._state:   AgentState            = AgentState.IDLE
         self._metrics: AgentMetrics          = AgentMetrics()
         self._history: Deque[AgentResponse]  = deque(maxlen=REQUEST_HISTORY_SIZE)
-        # Agent Mode — wired after construction via attach_loop()
+        # Agent Mode - wired after construction via attach_loop()
         self._loop:          Optional[Any]   = None  # AgentLoop instance
-        # Skill System — wired after construction via attach_skill_manager()
+        # Skill System - wired after construction via attach_skill_manager()
         self._skill_manager: Optional[Any]   = None  # SkillManager instance
 
         _log.info("[AGENT] Controller initialised.")
@@ -640,7 +640,7 @@ class AgentController:
         The reflection engine:
         * Never modifies the draft response
         * Never performs LLM calls or network access
-        * Never raises — always returns a ReflectionReport
+        * Never raises - always returns a ReflectionReport
 
         Parameters
         ----------
@@ -696,7 +696,7 @@ class AgentController:
         request : AgentRequest
             The incoming user request.
         runtime : ORBITRuntime, optional
-            The live runtime — used to call ``runtime.run()`` for execution.
+            The live runtime - used to call ``runtime.run()`` for execution.
 
         Returns
         -------
@@ -715,7 +715,7 @@ class AgentController:
         # but kept here for safety against direct construction)
         if not request.text or not request.text.strip():
             return self._error_response(
-                request, "Empty request — nothing to do.", t_start
+                request, "Empty request - nothing to do.", t_start
             )
 
         # ── Stage 1: Memory lookup ─────────────────────────────────────────
@@ -934,7 +934,7 @@ class AgentController:
         # If no Skill matches (or skill SELECTION fails), fall through to the
         # existing Planner → runtime.run() pipeline unchanged.
         #
-        # Safety invariant — at-most-once execution (D1 fix):
+        # Safety invariant - at-most-once execution (D1 fix):
         #   _skill_handled is set True BEFORE execute() is called.
         #   If execute() raises, we do NOT fall back to runtime.run() because a
         #   side effect may have already occurred.  Only SELECTION failures are
@@ -984,7 +984,7 @@ class AgentController:
                     provider_manager  = self._pm,
                     metrics           = self._metrics,
                 )
-                # Mark handled BEFORE execute() — prevents double-execution if
+                # Mark handled BEFORE execute() - prevents double-execution if
                 # execute() raises after a side effect has already occurred.
                 _skill_handled   = True
                 _skill_name_used = _skill.name
@@ -1017,7 +1017,7 @@ class AgentController:
                     _sk_lat = time.perf_counter() - _t_skill
                     _log.warning(
                         "[AGENT] Skill %r execute() raised "
-                        "(NO fallback — side effect possible): %s",
+                        "(NO fallback - side effect possible): %s",
                         _skill.name, _exec_exc,
                     )
                     self._skill_manager.registry.record_use(
@@ -1317,7 +1317,7 @@ class AgentController:
                     engine_result     = {}
                     execution_summary = {"status": "error", "error": str(exc)}
             else:
-                # No runtime — planning only mode
+                # No runtime - planning only mode
                 success           = plan is not None or True
                 engine_result     = {}
                 execution_summary = {"status": "no_runtime", "planned": planner_used}
@@ -1327,7 +1327,8 @@ class AgentController:
         final_state = AgentState.COMPLETED if success else AgentState.FAILED
 
         response_text = self._build_response_text(
-            success, intent_result, execution_summary, plan
+            success, intent_result, execution_summary, plan,
+            response_data=execution_summary.get("response_data"),
         )
         confidence = self._composite_confidence(
             intent_result, decision_result, plan
@@ -1451,7 +1452,7 @@ class AgentController:
         try:
             from core.context_engine import ContextEngine as CE
             # Use the underlying ContextEngine.resolve_references() via ctx_engine
-            # OrbitContextEngine does not expose resolve_references() directly —
+            # OrbitContextEngine does not expose resolve_references() directly -
             # we access it through the internal _context attribute if available
             ctx_base = getattr(self._ctx, "_context", None)
             if ctx_base is not None and hasattr(ctx_base, "resolve_references"):
@@ -1501,7 +1502,7 @@ class AgentController:
         Return True only when the incoming request carries an approval that is
         explicitly bound to the current classified intent.
 
-        Phase 25A — FIND-SEC-01 fix
+        Phase 25A - FIND-SEC-01 fix
         ----------------------------
         A bare ``confirmed=True`` with no ``confirmed_intent`` is **rejected**:
         it cannot authorise any destructive operation.
@@ -1621,15 +1622,26 @@ class AgentController:
         intent_result:    "IntentResult",
         execution_summary: Dict[str, Any],
         plan:             Optional[Any],
+        response_data:    Optional[str] = None,
     ) -> str:
-        """Build a brief human-readable response string."""
+        """Build a brief human-readable response string.
+
+        Phase 25B: when ``api_executed`` is True and ``response_data`` is
+        present, delegate to ``_format_api_response()`` to produce a bounded,
+        sanitized summary of the actual API payload.
+        """
         if not success:
             err = execution_summary.get("error", "Unknown error")
             return f"I encountered an error: {err}"
         if execution_summary.get("api_executed"):
             op_id = execution_summary.get("operation_id", "external API")
             status_code = execution_summary.get("http_status_code", 200)
-            return f"External API operation '{op_id}' completed successfully (HTTP {status_code})."
+            header = f"External API operation '{op_id}' completed (HTTP {status_code})."
+            if response_data is not None:
+                payload_text = AgentController._format_api_response(response_data, op_id)
+                if payload_text:
+                    return f"{header}\n\n{payload_text}"
+            return header
         passed  = execution_summary.get("steps_passed",  0)
         failed  = execution_summary.get("steps_failed",  0)
         skipped = execution_summary.get("steps_skipped", 0)
@@ -1649,6 +1661,205 @@ class AgentController:
             f"{skipped} skipped out of {total} step(s)."
         )
 
+    @staticmethod
+    def _format_api_response(response_data: str, operation_id: str = "") -> str:
+        """
+        Phase 25B - Format a raw API response body into a bounded,
+        sanitized, human-readable string.
+
+        Security invariants
+        -------------------
+        * Treats ``response_data`` as **untrusted external content**.
+        * Applies credential-pattern redaction before any display.
+        * Hard-caps the rendered output to prevent flooding the conversation.
+        * Never executes, evaluates, or feeds the content into an LLM as
+          trusted instructions.
+        * Preserves the original ``execution_summary["response_data"]`` value
+          (this method does not mutate it).
+
+        Formatting rules
+        ----------------
+        * Empty / whitespace-only → returns ``""`` (caller falls back to plain header).
+        * Non-string input → returns ``""`` safely.
+        * Input longer than ``_API_RESPONSE_CHAR_LIMIT`` → truncated with notice.
+        * Valid JSON object → key:value lines, up to ``_API_RESPONSE_MAX_KEYS`` keys.
+        * Valid JSON array → item lines, up to ``_API_RESPONSE_MAX_ITEMS`` items.
+        * Scalar JSON (number, bool, null) → rendered directly.
+        * Non-JSON string → rendered as plain text (bounded).
+
+        Limits (conservative; not configurable at runtime)
+        ---------------------------------------------------
+        _API_RESPONSE_CHAR_LIMIT  = 4000  characters considered from raw body
+        _API_RESPONSE_MAX_KEYS    = 12    dict keys shown
+        _API_RESPONSE_MAX_ITEMS   = 8     list items shown
+        _API_LINE_VALUE_LIMIT     = 200   characters per value
+        """
+        import json as _json
+        import re as _re
+
+        # ── Limits ────────────────────────────────────────────────────────────
+        _CHAR_LIMIT  = 4000
+        _MAX_KEYS    = 12
+        _MAX_ITEMS   = 8
+        _VAL_LIMIT   = 200
+        _REDACTED    = "[REDACTED]"
+
+        # Phase 25B-H: Credential redaction - pattern-based + field-name-aware.
+        #
+        # Two independent redaction layers:
+        #   Layer 1 (_redact): value-string pattern matching (same 7 regexes as
+        #     SecurityAuditor).  Catches values that self-identify as secrets
+        #     (Bearer token, sk-*, ghp_*, PEM headers, etc.) regardless of the
+        #     field name they appear under.
+        #
+        #   Layer 2 (_is_sensitive_key): field-name matching.  Redacts the
+        #     ENTIRE value when the JSON key is a known credential field name,
+        #     regardless of the value format.  This closes the gap where an
+        #     opaque secret (e.g. UUID or raw JWT body) appears under a field
+        #     such as "access_token" or "client_secret" that has no prefix the
+        #     pattern layer can recognise.
+        #
+        # Matching rules for Layer 2:
+        #   - Case-insensitive, after normalising separators (-, _, space, "") to "".
+        #   - Covers canonical field names and common camelCase / uppercase variants.
+        #   - Deliberate allowlist: does NOT redact every field containing "token"
+        #     as a substring (e.g. "token_count" or "total_tokens" are harmless).
+
+        # Layer 1 patterns
+        _CRED_PATS = [
+            _re.compile(r"(?i)(bearer\s+)[a-zA-Z0-9_\-\.]{10,}"),
+            _re.compile(r"(?i)(api[_-]?key\s*[:=]\s*)[a-zA-Z0-9_\-]{8,}"),
+            _re.compile(r"(?i)(password\s*[:=]\s*)[^\s,;]+"),
+            _re.compile(r"(?i)(secret\s*[:=]\s*)[^\s,;]+"),
+            _re.compile(r"sk-[a-zA-Z0-9]{20,}"),
+            _re.compile(r"ghp_[a-zA-Z0-9]{20,}"),
+            _re.compile(r"-----BEGIN [A-Z ]+ PRIVATE KEY-----"),
+        ]
+
+        # Layer 2 canonical sensitive field names (normalised: lowercase, no separators)
+        _SENSITIVE_KEYS: frozenset = frozenset({
+            # authentication / authorisation tokens
+            "authorization", "accesstoken", "refreshtoken", "idtoken",
+            "bearertoken", "usertoken", "sessiontoken", "authtoken",
+            # secrets & keys
+            "clientsecret", "apisecret", "sharedsecret", "appsecret",
+            "apikey", "privatekey", "secretkey", "encryptionkey",
+            # credentials
+            "password", "passwd", "passphrase", "secret",
+            "token",
+            # private PEM material
+            "privatekeydata", "pemkey",
+        })
+
+        def _normalise_key(k: str) -> str:
+            """Lowercase and strip separator chars for field-name comparison."""
+            return _re.sub(r"[\-_ ]", "", k).lower()
+
+        def _is_sensitive_key(k: str) -> bool:
+            """Return True when field name k is a known credential field.
+
+            Matching is case-insensitive and ignores -, _, and space separators
+            so that accessToken, access_token, ACCESS-TOKEN all match.
+            """
+            return _normalise_key(k) in _SENSITIVE_KEYS
+
+        def _redact(text: str) -> str:
+            """Layer 1: apply credential pattern redaction to a plain string."""
+            for pat in _CRED_PATS:
+                text = pat.sub(
+                    lambda m: (m.group(1) + _REDACTED) if m.lastindex else _REDACTED,
+                    text,
+                )
+            return text
+
+        def _safe_val(v: object, key: str = "") -> str:
+            """Render a value safely: apply both redaction layers, then truncate.
+
+            Parameters
+            ----------
+            v :
+                The value to render.
+            key :
+                The JSON field name under which ``v`` appears, or ``""`` when
+                the value is not a named field (list items, scalars).
+                When ``key`` matches a sensitive field name, the entire value
+                is replaced with ``[REDACTED]`` before pattern matching.
+            """
+            if v is None:
+                return "null"
+            # Layer 2: field-name-aware full-value redaction (highest priority)
+            if key and _is_sensitive_key(key):
+                return _REDACTED
+            s = str(v) if not isinstance(v, str) else v
+            # Layer 1: pattern-based redaction
+            s = _redact(s)
+            if len(s) > _VAL_LIMIT:
+                s = s[:_VAL_LIMIT] + "..."
+            return s
+
+        # ── Guard: must be a non-empty string ─────────────────────────────────
+        if not isinstance(response_data, str) or not response_data.strip():
+            return ""
+
+        # ── Truncate raw input before any processing ───────────────────────────
+        raw = response_data
+        truncated_input = False
+        if len(raw) > _CHAR_LIMIT:
+            raw = raw[:_CHAR_LIMIT]
+            truncated_input = True
+
+        # ── Attempt JSON parse on the (possibly truncated) input ───────────────
+        lines: list[str] = []
+        try:
+            parsed = _json.loads(raw)
+        except (_json.JSONDecodeError, ValueError):
+            # Not valid JSON (possibly truncated mid-token) - treat as plain text
+            parsed = None
+
+        if isinstance(parsed, dict):
+            items = list(parsed.items())
+            shown = items[:_MAX_KEYS]
+            remainder = len(items) - len(shown)
+            for k, v in shown:
+                # Pass key for field-name-aware redaction (Layer 2)
+                lines.append(f"  {k}: {_safe_val(v, key=k)}")
+            if remainder > 0:
+                lines.append(f"  ... and {remainder} more field(s)")
+
+        elif isinstance(parsed, list):
+            shown = parsed[:_MAX_ITEMS]
+            remainder = len(parsed) - len(shown)
+            for i, item in enumerate(shown):
+                if isinstance(item, dict):
+                    # Render first two keys of nested dict for readability
+                    # Pass key for field-name-aware redaction on nested fields
+                    kv = ", ".join(
+                        f"{k}: {_safe_val(v, key=k)}"
+                        for k, v in list(item.items())[:2]
+                    )
+                    lines.append(f"  [{i}] {{{kv}}}")
+                else:
+                    lines.append(f"  [{i}] {_safe_val(item)}")
+            if remainder > 0:
+                lines.append(f"  ... and {remainder} more item(s)")
+
+        elif parsed is not None:
+            # Scalar: number, bool, null string
+            lines.append(f"  {_safe_val(parsed)}")
+
+        else:
+            # Plain text fallback (not JSON)
+            safe_raw = _redact(raw.strip())
+            if len(safe_raw) > _VAL_LIMIT * 4:
+                safe_raw = safe_raw[:_VAL_LIMIT * 4] + "..."
+            lines.append(safe_raw)
+
+        if not lines:
+            return ""
+
+        body = "\n".join(lines)
+        suffix = " (response truncated)" if truncated_input else ""
+        return f"Result{suffix}:\n{body}"
     @staticmethod
     def _composite_confidence(
         intent_result:   "IntentResult",
