@@ -72,12 +72,20 @@ def _build_test_controller() -> AgentController:
 
 def test_b1_confirmed_flag_bypasses_stage6_reprompt():
     """
-    When request.metadata["confirmed"] = True AND _needs_confirmation() returns True,
-    handle() must NOT re-prompt (must NOT return WAITING_CONFIRMATION / needs_confirmation=True).
+    Phase 25A update (FIND-SEC-01 fix):
+    Stage 6 now requires confirmed=True AND confirmed_intent == classified intent.
+
+    Verifies three cases:
+    1. Unconfirmed request → WAITING_CONFIRMATION (unchanged).
+    2. Bare confirmed=True (no confirmed_intent) → WAITING_CONFIRMATION
+       (FIND-SEC-01: bare boolean is no longer sufficient to bypass gate).
+    3. confirmed=True + confirmed_intent matching classified intent → proceeds.
     """
     controller = _build_test_controller()
+    # The fixture classifies intent as "system.shutdown"
+    classified_intent = "system.shutdown"
 
-    # 1. First verify that without confirmed=True, it DOES prompt for confirmation
+    # 1. Unconfirmed — must prompt for confirmation
     unconfirmed_req = AgentRequest(
         text="shutdown computer",
         metadata={"confirmed": False},
@@ -87,16 +95,26 @@ def test_b1_confirmed_flag_bypasses_stage6_reprompt():
         assert resp_unconfirmed.state == AgentState.WAITING_CONFIRMATION
         assert resp_unconfirmed.needs_confirmation is True
 
-    # 2. Now verify that with confirmed=True, Stage 6 does NOT prompt for confirmation
-    confirmed_req = AgentRequest(
+    # 2. Bare confirmed=True without confirmed_intent — must still prompt
+    #    (FIND-SEC-01 fix: generic boolean is no longer an intent-bound approval)
+    bare_req = AgentRequest(
         text="shutdown computer",
         metadata={"confirmed": True},
     )
     with mock.patch.object(controller, "_needs_confirmation", return_value=True):
-        # Mock downstream execution if runtime is provided, or let it fall through with runtime=None
-        resp_confirmed = controller.handle(confirmed_req, runtime=None)
+        resp_bare = controller.handle(bare_req, runtime=None)
+        assert resp_bare.state == AgentState.WAITING_CONFIRMATION, (
+            "Phase 25A: bare confirmed=True must NOT bypass Stage 6 (FIND-SEC-01)"
+        )
+        assert resp_bare.needs_confirmation is True
 
-        # Must NOT be in WAITING_CONFIRMATION state and needs_confirmation must NOT be True
+    # 3. Intent-bound approval — must bypass Stage 6 and complete
+    confirmed_req = AgentRequest(
+        text="shutdown computer",
+        metadata={"confirmed": True, "confirmed_intent": classified_intent},
+    )
+    with mock.patch.object(controller, "_needs_confirmation", return_value=True):
+        resp_confirmed = controller.handle(confirmed_req, runtime=None)
         assert resp_confirmed.state != AgentState.WAITING_CONFIRMATION
         assert resp_confirmed.needs_confirmation is False
         assert resp_confirmed.state == AgentState.COMPLETED

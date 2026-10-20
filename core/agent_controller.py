@@ -887,9 +887,19 @@ class AgentController:
             )
 
         # ── Stage 6: Confirmation gate (destructive intents) ────────────────
-        if self._needs_confirmation(intent_result) and not request.metadata.get("confirmed"):
+        # Phase 25A (FIND-SEC-01): approval is only valid when the caller
+        # supplies confirmed_intent matching the currently classified intent.
+        # A bare confirmed=True with no intent binding is rejected so that
+        # approving one destructive operation cannot authorise a different one.
+        if self._needs_confirmation(intent_result) and not self._is_confirmation_valid(
+            request, intent_result
+        ):
             self._set_state(AgentState.WAITING_CONFIRMATION)
             duration = time.perf_counter() - t_start
+            # Embed pending_intent so ConversationManager can echo it back
+            # on the resume turn as confirmed_intent (FIND-SEC-01 fix).
+            stage6_meta = dict(request.metadata)
+            stage6_meta["pending_intent"] = intent_result.intent
             resp = AgentResponse(
                 success            = True,
                 response           = self._build_confirmation_request(intent_result),
@@ -902,7 +912,7 @@ class AgentController:
                 request_id         = request.request_id,
                 memory_consulted   = memory_consulted,
                 context_consulted  = context_consulted,
-                metadata           = dict(request.metadata),
+                metadata           = stage6_meta,
             )
             self._finalize(resp)
             return resp
@@ -1482,11 +1492,44 @@ class AgentController:
         """
         return intent_result.intent in self._confirm_intents
 
+    def _is_confirmation_valid(
+        self,
+        request: "AgentRequest",
+        intent_result: "IntentResult",
+    ) -> bool:
+        """
+        Return True only when the incoming request carries an approval that is
+        explicitly bound to the current classified intent.
+
+        Phase 25A — FIND-SEC-01 fix
+        ----------------------------
+        A bare ``confirmed=True`` with no ``confirmed_intent`` is **rejected**:
+        it cannot authorise any destructive operation.
+
+        Approval is accepted only when **all** of the following hold:
+
+        1. ``request.metadata["confirmed"]`` is truthy.
+        2. ``request.metadata["confirmed_intent"]`` equals
+           ``intent_result.intent`` (exact string match, case-sensitive).
+
+        This prevents an approval issued for ``"system.control"`` from being
+        reused to authorise ``"filesystem.delete"``, or any other intent.
+
+        The caller (ConversationManager) is responsible for populating
+        ``confirmed_intent`` from the ``pending_intent`` stored in the
+        confirmation response at the time the gate was first triggered.
+        """
+        if not request.metadata.get("confirmed"):
+            return False
+        confirmed_intent = request.metadata.get("confirmed_intent", "")
+        return confirmed_intent == intent_result.intent
+
     def _should_plan(
         self,
         intent_result:   "IntentResult",
         decision_result: "DecisionResult",
     ) -> bool:
+
         """
         Decide whether AutonomousPlanner should be invoked.
 
