@@ -342,6 +342,9 @@ class ORBITRuntime:
         self.capability_resolver: Optional[Any] = None
         self.api_capability_service: Optional[Any] = None
         self.external_api_adapter: Optional[Any] = None
+        self.capability_planner: Optional[Any] = None
+        self.orchestration_engine: Optional[Any] = None
+        self.plan_store: Optional[Any] = None
 
         try:
             from core.external_api.registry import ApiCatalogRegistry
@@ -407,6 +410,64 @@ class ORBITRuntime:
             _apilog.getLogger("orbit.external_api").warning(
                 "[EXTERNAL_API] Phase 22/23B init failed (non-fatal): %s", _api_exc
             )
+
+        # ── Phase 25C-1: Multi-Step Planning & Orchestration Engine Wiring ────────
+        try:
+            from core.external_api.capability_planner import CapabilityPlanner
+            from core.external_api.orchestration_engine import OrchestrationEngine
+
+            _oauth_mgr = getattr(self, "oauth_manager", None)
+            _health_trk = getattr(self, "health_tracker", None)
+
+            if (
+                self.api_capability_service is not None
+                and self.api_policy_engine is not None
+                and self.credential_manager is not None
+            ):
+                self.capability_planner = CapabilityPlanner(
+                    capability_service=self.api_capability_service,
+                    policy_engine=self.api_policy_engine,
+                    credential_manager=self.credential_manager,
+                    oauth_manager=_oauth_mgr,
+                )
+
+            if (
+                self.api_execution_engine is not None
+                and self.api_policy_engine is not None
+                and self.confirmation_store is not None
+                and self.credential_manager is not None
+                and self.security_auditor is not None
+            ):
+                self.orchestration_engine = OrchestrationEngine(
+                    execution_engine=self.api_execution_engine,
+                    policy_engine=self.api_policy_engine,
+                    confirmation_store=self.confirmation_store,
+                    credential_manager=self.credential_manager,
+                    security_auditor=self.security_auditor,
+                    health_tracker=_health_trk,
+                    oauth_manager=_oauth_mgr,
+                    contract_registry=self.contract_registry,
+                )
+
+            if hasattr(self, "agent_controller") and self.agent_controller is not None:
+                if self.capability_planner is not None and hasattr(self.agent_controller, "attach_capability_planner"):
+                    self.agent_controller.attach_capability_planner(self.capability_planner)
+                if self.orchestration_engine is not None and hasattr(self.agent_controller, "attach_orchestration_engine"):
+                    self.agent_controller.attach_orchestration_engine(self.orchestration_engine)
+
+            from core.plan_execution_store import PlanExecutionStore
+            self.plan_store = PlanExecutionStore()
+            if hasattr(self, "agent_controller") and self.agent_controller is not None:
+                if hasattr(self.agent_controller, "attach_plan_store"):
+                    self.agent_controller.attach_plan_store(self.plan_store)
+        except Exception as _plan_exc:
+            import logging as _planlog
+            _planlog.getLogger("orbit.external_api").warning(
+                "[EXTERNAL_API] Phase 25C CapabilityPlanner/OrchestrationEngine init failed (non-fatal): %s", _plan_exc
+            )
+            self.capability_planner = None
+            self.orchestration_engine = None
+            self.plan_store = None
 
         # ── Phase 13: User Intelligence & Personalization ────────────────────────
         # Local, deterministic, privacy-first learning engine.

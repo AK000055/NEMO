@@ -58,7 +58,8 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Deque, Dict, List, Optional, TYPE_CHECKING
+import threading
+from typing import Any, Deque, Dict, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.intent_router     import IntentRouter, IntentResult
@@ -456,6 +457,53 @@ class AgentMetrics:
 # AgentController
 # ══════════════════════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 25C-2: Multi-Step Hints Validation
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _validate_multi_step_hints(hints: list, max_hints: int) -> tuple[bool, str]:
+    """
+    Validate structure and security invariants of multi_step_hints (Phase 25C-2).
+
+    Parameters
+    ----------
+    hints : list
+        List of candidate hint dictionaries from request metadata.
+    max_hints : int
+        Maximum number of hints allowed.
+
+    Returns
+    -------
+    tuple[bool, str]
+        (True, "") on valid input, (False, error_message) on violation.
+    """
+    if not isinstance(hints, list):
+        return False, "multi_step_hints must be a list of dictionaries."
+    if len(hints) == 0:
+        return False, "multi_step_hints must not be empty."
+    if len(hints) > max_hints:
+        return False, f"multi_step_hints exceeds maximum allowed size of {max_hints}."
+
+    _prohibited_keys = {
+        "credential_value",
+        "authorization_override",
+        "api_key",
+        "secret",
+        "password",
+    }
+    for idx, hint in enumerate(hints):
+        if not isinstance(hint, dict):
+            return False, f"Hint at index {idx} must be a dictionary."
+        desc = hint.get("description")
+        if not isinstance(desc, str) or not desc.strip():
+            return False, f"Hint at index {idx} missing non-empty 'description' string."
+        for k in hint.keys():
+            if str(k).lower() in _prohibited_keys:
+                return False, f"Hint at index {idx} contains prohibited key '{k}'."
+
+    return True, ""
+
+
 class AgentController:
     """
     Phase 6 of the ORBIT Brain - central orchestration layer.
@@ -538,6 +586,14 @@ class AgentController:
         self._reflection_engine: Optional[Any] = None
         # Phase 23B: External API Service (wired via param or attach_api_capability_service())
         self._api_service: Optional[Any] = api_capability_service
+        # Phase 25C: Multi-Step Planning & Orchestration (wired via attach methods)
+        self._capability_planner: Optional[Any] = None
+        self._orchestration_engine: Optional[Any] = None
+        self._plan_store: Optional[Any] = None
+        # Phase 25C-4: Security Hardening (plan locking & replay protection)
+        self._active_plan_locks: Dict[str, threading.Lock] = {}
+        self._active_plan_locks_mutex: threading.Lock = threading.Lock()
+        self._consumed_bindings: Set[str] = set()
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -671,6 +727,25 @@ class AgentController:
             "[AGENT] ApiCapabilityService attached (enabled=%s).",
             getattr(service, 'enabled', True),
         )
+
+    def attach_capability_planner(self, planner: Any) -> None:
+        """Attach a CapabilityPlanner instance for multi-step plan construction (Phase 25C)."""
+        self._capability_planner = planner
+
+    def attach_orchestration_engine(self, engine: Any) -> None:
+        """Attach an OrchestrationEngine instance for multi-step execution (Phase 25C)."""
+        self._orchestration_engine = engine
+
+    def attach_plan_store(self, store: Any) -> None:
+        """Attach a PlanExecutionStore for durable plan state (Phase 25C-3)."""
+        self._plan_store = store
+
+    def _get_plan_lock(self, plan_id: str) -> threading.Lock:
+        """Return or create a thread lock for the given plan_id (Phase 25C-4)."""
+        with self._active_plan_locks_mutex:
+            if plan_id not in self._active_plan_locks:
+                self._active_plan_locks[plan_id] = threading.Lock()
+            return self._active_plan_locks[plan_id]
 
 
     # ── Main entry point ──────────────────────────────────────────────────────
@@ -949,6 +1024,7 @@ class AgentController:
         _skill_name_used:  str             = ""
         _api_handled:      bool            = False
         _api_op_used:      str             = ""
+        _orch_handled:     bool            = False
 
         if self._skill_manager is not None and runtime is not None:
             # --- Phase A: selection (safe to catch-and-fallback) ----------------
@@ -1212,7 +1288,801 @@ class AgentController:
                         }
                         engine_result = execution_summary
 
-        if not _skill_handled and not _api_handled:
+        # ── Stage 7.7a: Multi-Step Resume Path (Phase 25C-3) ──────────────────
+        # Handles requests that carry a pending_plan_id from a prior PARTIALLY_AUTHORIZED result.
+        # The plan is loaded from durable store, not reconstructed from request metadata.
+        _pending_plan_id = request.metadata.get("pending_plan_id") if request.metadata else None
+        _plan_version = request.metadata.get("plan_version") if request.metadata else None
+
+        if (
+            not _skill_handled
+            and not _api_handled
+            and self._plan_store is not None
+            and self._capability_planner is not None
+            and self._orchestration_engine is not None
+            and _pending_plan_id is not None
+        ):
+            from core.external_api.orchestration_models import (
+                PlanState,
+                SideEffectClassification,
+            )
+
+            _orch_handled = True
+            t_orch_start = time.perf_counter()
+
+            # Concurrent duplicate resume protection (Phase 25C-4)
+            plan_lock = self._get_plan_lock(_pending_plan_id)
+            if not plan_lock.acquire(blocking=False):
+                self._set_state(AgentState.FAILED)
+                _err_msg = f"Plan {_pending_plan_id} is already being resumed by another concurrent operation."
+                resp = AgentResponse(
+                    success             = False,
+                    response            = _err_msg,
+                    intent              = intent_result.intent,
+                    decision            = decision_result.engine,
+                    provider            = selected_provider,
+                    execution_summary   = {
+                        "status": "concurrent_resume_rejected",
+                        "error": _err_msg,
+                        "plan_id": _pending_plan_id,
+                        "orchestration_executed": False,
+                    },
+                    confidence          = intent_result.confidence,
+                    duration            = time.perf_counter() - t_orch_start,
+                    state               = AgentState.FAILED,
+                    request_id          = request.request_id,
+                    memory_consulted    = memory_consulted,
+                    context_consulted   = context_consulted,
+                    cognitive_decision  = _cognitive_decision,
+                    metadata            = {
+                        **request.metadata,
+                        "orchestration_rejected": True,
+                        "reason": _err_msg,
+                    },
+                )
+                self._finalize(resp)
+                return resp
+
+            _orch_result = None
+            try:
+                try:
+                    _resumed_plan, _stored_version = self._plan_store.load(_pending_plan_id)
+                except (ValueError, FileNotFoundError) as _load_exc:
+                    # Bad plan ID or plan not found
+                    self._set_state(AgentState.FAILED)
+                    _err_msg = f"Plan resume failed: {_load_exc}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "resume_load_failed",
+                            "error": str(_load_exc),
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": str(_load_exc),
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Validate resumable state (PARTIALLY_AUTHORIZED only)
+                _non_resumable = {
+                    PlanState.COMPLETED,
+                    PlanState.FAILED,
+                    PlanState.CANCELLED,
+                    PlanState.DEADLINE_EXHAUSTED,
+                }
+                if _resumed_plan.state in _non_resumable:
+                    self._set_state(AgentState.FAILED)
+                    _err_msg = f"Plan {_pending_plan_id} is not resumable (state: {_resumed_plan.state.value if hasattr(_resumed_plan.state, 'value') else str(_resumed_plan.state)})."
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "plan_not_resumable",
+                            "plan_state": (
+                                _resumed_plan.state.value
+                                if hasattr(_resumed_plan.state, "value")
+                                else str(_resumed_plan.state)
+                            ),
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _err_msg,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Replay, expiration, and cancellation checks for confirmation bindings (Phase 25C-4)
+                _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
+                _req_binding_id = request.metadata.get("binding_id") if request.metadata else None
+                if _conf_store is not None:
+                    _bindings_to_check = []
+                    if _req_binding_id and _req_binding_id not in _bindings_to_check:
+                        _bindings_to_check.append(_req_binding_id)
+                    for s in _resumed_plan.steps:
+                        b_id = getattr(s, "confirmation_binding_id", None)
+                        if b_id and b_id not in _bindings_to_check:
+                            _bindings_to_check.append(b_id)
+
+                    for b_id in _bindings_to_check:
+                        if b_id in self._consumed_bindings:
+                            self._set_state(AgentState.FAILED)
+                            _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                            resp = AgentResponse(
+                                success             = False,
+                                response            = _err_msg,
+                                intent              = intent_result.intent,
+                                decision            = decision_result.engine,
+                                provider            = selected_provider,
+                                execution_summary   = {
+                                    "status": "confirmation_replayed",
+                                    "error": _err_msg,
+                                    "binding_id": b_id,
+                                    "orchestration_executed": False,
+                                },
+                                confidence          = intent_result.confidence,
+                                duration            = time.perf_counter() - t_orch_start,
+                                state               = AgentState.FAILED,
+                                request_id          = request.request_id,
+                                memory_consulted    = memory_consulted,
+                                context_consulted   = context_consulted,
+                                cognitive_decision  = _cognitive_decision,
+                                metadata            = {
+                                    **request.metadata,
+                                    "orchestration_rejected": True,
+                                    "reason": _err_msg,
+                                },
+                            )
+                            self._finalize(resp)
+                            return resp
+                        cb = _conf_store.get(b_id)
+                        if cb is not None:
+                            if cb.is_expired():
+                                self._set_state(AgentState.FAILED)
+                                _err_msg = f"Confirmation binding '{b_id}' has expired."
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "confirmation_expired",
+                                        "error": _err_msg,
+                                        "binding_id": b_id,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+                            if cb.cancelled:
+                                self._set_state(AgentState.FAILED)
+                                _err_msg = f"Confirmation binding '{b_id}' was cancelled."
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "confirmation_cancelled",
+                                        "error": _err_msg,
+                                        "binding_id": b_id,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+
+                # Validate DataBindings before dispatch on resumed plan (Phase 25C-4)
+                from core.orchestration_binding_validator import DataBindingValidator, BindingValidationError
+                from core.external_api.contract_registry import ContractRegistry
+                _binding_validator = DataBindingValidator()
+                _cr = getattr(self._orchestration_engine, "contract_registry", None)
+                _contract_registry = _cr if isinstance(_cr, ContractRegistry) else None
+                _binding_errors = _binding_validator.validate_all_bindings(_resumed_plan, _contract_registry)
+                if _binding_errors:
+                    self._set_state(AgentState.FAILED)
+                    _err_msgs = [str(e) for e in _binding_errors]
+                    _reason_msg = f"DataBinding validation failed on resumed plan: {'; '.join(_err_msgs)}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _reason_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "binding_validation_failed",
+                            "errors": _err_msgs,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _reason_msg,
+                            "binding_errors": _err_msgs,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Re-enforce READ_ONLY gate on resumed plans
+                _non_readonly_resumed = [
+                    s for s in _resumed_plan.steps
+                    if s.side_effect != SideEffectClassification.READ_ONLY
+                ]
+                if _non_readonly_resumed:
+                    _non_ro_ops = [s.operation_id for s in _non_readonly_resumed]
+                    _rejected_effects = list(set(
+                        s.side_effect.value if hasattr(s.side_effect, "value") else str(s.side_effect)
+                        for s in _non_readonly_resumed
+                    ))
+                    _log.info(
+                        "[AGENT] Resumed plan rejected due to non-read-only steps: ops=%s, side_effects=%s",
+                        _non_ro_ops, _rejected_effects,
+                    )
+                    self._set_state(AgentState.FAILED)
+                    _reason_msg = (
+                        f"Multi-step orchestration in Phase 25C is restricted to READ_ONLY steps. "
+                        f"Steps with non-read-only side effects were detected in resumed plan: {', '.join(_non_ro_ops)} "
+                        f"({', '.join(_rejected_effects)})."
+                    )
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _reason_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "rejected_non_readonly",
+                            "non_readonly_steps": _non_ro_ops,
+                            "rejected_side_effects": _rejected_effects,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": "Non-read-only steps not allowed in Phase 25C",
+                            "non_readonly_steps": _non_ro_ops,
+                            "rejected_side_effects": _rejected_effects,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Execute (resume)
+                self._set_state(AgentState.EXECUTING)
+                _orch_result = None
+                try:
+                    _orch_result = self._orchestration_engine.execute_plan(_resumed_plan)
+                except Exception as _orch_exc:
+                    _log.warning("[AGENT] OrchestrationEngine execute_plan on resume raised: %s", _orch_exc)
+                    self._set_state(AgentState.FAILED)
+                    _err_msg = f"Orchestration execution encountered an error: {_orch_exc}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "orchestration_error",
+                            "error": str(_orch_exc),
+                            "orchestration_executed": True,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_executed": True,
+                            "error": str(_orch_exc),
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Persist or clean up based on result
+                if _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED:
+                    try:
+                        new_version = self._plan_store.update(_resumed_plan, expected_version=_stored_version)
+                        _result_metadata = {"pending_plan_id": _pending_plan_id, "plan_version": new_version}
+                    except Exception:
+                        _result_metadata = {"pending_plan_id": _pending_plan_id}
+                else:
+                    # Plan complete, failed, or cancelled — clean up and consume bindings
+                    for s in _resumed_plan.steps:
+                        if getattr(s, "confirmation_binding_id", None):
+                            self._consumed_bindings.add(s.confirmation_binding_id)
+                    if _req_binding_id:
+                        self._consumed_bindings.add(_req_binding_id)
+                    try:
+                        self._plan_store.delete(_pending_plan_id)
+                    except Exception:
+                        pass
+                    _result_metadata = {}
+
+                success = (_orch_result.final_state == PlanState.COMPLETED)
+                final_state = AgentState.COMPLETED if success else AgentState.FAILED
+                self._set_state(final_state)
+                _orch_text = self._format_orchestration_result(_orch_result)
+                resp = AgentResponse(
+                    success             = success,
+                    response            = _orch_text,
+                    intent              = intent_result.intent,
+                    decision            = decision_result.engine,
+                    provider            = selected_provider,
+                    plan                = None,
+                    execution_summary   = {
+                        "status": "success" if success else "failed",
+                        "final_state": (
+                            _orch_result.final_state.value
+                            if hasattr(_orch_result.final_state, "value")
+                            else str(_orch_result.final_state)
+                        ),
+                        "steps_total": _orch_result.steps_total,
+                        "steps_completed": _orch_result.steps_completed,
+                        "steps_failed": _orch_result.steps_failed,
+                        "elapsed_ms": _orch_result.elapsed_ms,
+                        "error_summary": _orch_result.error_summary,
+                        "orchestration_executed": True,
+                    },
+                    confidence          = intent_result.confidence,
+                    duration            = time.perf_counter() - t_orch_start,
+                    state               = final_state,
+                    request_id          = request.request_id,
+                    memory_consulted    = memory_consulted,
+                    context_consulted   = context_consulted,
+                    cognitive_decision  = _cognitive_decision,
+                    metadata            = {
+                        **request.metadata,
+                        "orchestration_executed": True,
+                        "plan_id": _orch_result.plan_id,
+                        "final_state": (
+                            _orch_result.final_state.value
+                            if hasattr(_orch_result.final_state, "value")
+                            else str(_orch_result.final_state)
+                        ),
+                        **_result_metadata,
+                    },
+                    _full_engine_result = (
+                        _orch_result.to_dict()
+                        if hasattr(_orch_result, "to_dict")
+                        else {}
+                    ),
+                )
+                self._finalize(resp)
+                return resp
+            finally:
+                plan_lock.release()
+                is_partially_auth = (
+                    _orch_result is not None
+                    and getattr(_orch_result, "final_state", None) == PlanState.PARTIALLY_AUTHORIZED
+                )
+                if not is_partially_auth:
+                    with self._active_plan_locks_mutex:
+                        self._active_plan_locks.pop(_pending_plan_id, None)
+
+        # ── Stage 7.7: Multi-Step Orchestration (Phase 25C-2) ──────────────────
+        # Opt-in only: requires explicit multi_step_hints in request metadata.
+        # Phase 25C-2 restriction: READ_ONLY steps only. WRITE/DESTRUCTIVE deferred to 25C-3+.
+        # Stage 7.6 is unchanged; this stage is additive.
+
+        _multi_hints = request.metadata.get("multi_step_hints") if request.metadata else None
+
+        if (
+            not _skill_handled
+            and not _api_handled
+            and self._capability_planner is not None
+            and self._orchestration_engine is not None
+            and isinstance(_multi_hints, list)
+            and len(_multi_hints) > 0
+        ):
+            from core.external_api.capability_planner import CapabilityPlanRequest
+            from core.external_api.orchestration_models import (
+                PlanState,
+                SideEffectClassification,
+            )
+
+            _orch_handled = True  # mark handled so Stage 8-10 are skipped
+            t_orch_start = time.perf_counter()
+
+            # --- 7.7.1: Structural validation of hints ---
+            MAX_HINTS = 10
+            _hints_valid, _hints_err = _validate_multi_step_hints(_multi_hints, MAX_HINTS)
+            if not _hints_valid:
+                # return a clear failure result — do not proceed to planning
+                self._set_state(AgentState.FAILED)
+                _err_msg = f"Multi-step orchestration hints validation failed: {_hints_err}"
+                resp = AgentResponse(
+                    success             = False,
+                    response            = _err_msg,
+                    intent              = intent_result.intent,
+                    decision            = decision_result.engine,
+                    provider            = selected_provider,
+                    execution_summary   = {
+                        "status": "validation_failed",
+                        "error": _hints_err,
+                        "orchestration_executed": False,
+                    },
+                    confidence          = intent_result.confidence,
+                    duration            = time.perf_counter() - t_orch_start,
+                    state               = AgentState.FAILED,
+                    request_id          = request.request_id,
+                    memory_consulted    = memory_consulted,
+                    context_consulted   = context_consulted,
+                    cognitive_decision  = _cognitive_decision,
+                    metadata            = {
+                        **request.metadata,
+                        "orchestration_rejected": True,
+                        "reason": _hints_err,
+                    },
+                )
+                self._finalize(resp)
+                return resp
+
+            else:
+                # --- 7.7.2: Construct CapabilityPlanRequest ---
+                _plan_request = CapabilityPlanRequest(
+                    goal=request.text or context_text or "",
+                    operation_hints=_multi_hints,
+                    data_flow_hints=request.metadata.get("data_flow_hints", []),
+                    max_steps=min(int(request.metadata.get("max_steps", 10)), MAX_HINTS),
+                    deadline_seconds=min(float(request.metadata.get("deadline_seconds", 60.0)), 120.0),
+                )
+
+                # --- 7.7.3: Plan ---
+                _plan_result = None
+                try:
+                    _plan_result = self._capability_planner.plan(_plan_request)
+                except Exception as _plan_exc:
+                    _log.warning("[AGENT] CapabilityPlanner failed with exception: %s", _plan_exc)
+                    self._set_state(AgentState.FAILED)
+                    _err_msg = f"Capability planner encountered an error: {_plan_exc}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "plan_error",
+                            "error": str(_plan_exc),
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": str(_plan_exc),
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # --- 7.7.4: Reject bad plans ---
+                if not _plan_result.success or _plan_result.plan is None:
+                    self._set_state(AgentState.FAILED)
+                    _reasons = []
+                    if _plan_result.errors:
+                        _reasons.extend(_plan_result.errors)
+                    if _plan_result.unresolved_steps:
+                        _reasons.append(f"Unresolved steps: {_plan_result.unresolved_steps}")
+                    _reason_str = "; ".join(_reasons) or "Planner failed to generate a valid plan."
+                    _resp_msg = f"Multi-step orchestration plan could not be generated: {_reason_str}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _resp_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "plan_rejected",
+                            "errors": _plan_result.errors,
+                            "unresolved_steps": _plan_result.unresolved_steps,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _reason_str,
+                            "unresolved_steps": _plan_result.unresolved_steps,
+                            "errors": _plan_result.errors,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # --- 7.7.4b: Validate DataBindings before dispatch (Phase 25C-4) ---
+                from core.orchestration_binding_validator import DataBindingValidator, BindingValidationError
+                from core.external_api.contract_registry import ContractRegistry
+                _binding_validator = DataBindingValidator()
+                _cr = getattr(self._orchestration_engine, "contract_registry", None)
+                _contract_registry = _cr if isinstance(_cr, ContractRegistry) else None
+                _binding_errors = _binding_validator.validate_all_bindings(_plan_result.plan, _contract_registry)
+                if _binding_errors:
+                    self._set_state(AgentState.FAILED)
+                    _err_msgs = [str(e) for e in _binding_errors]
+                    _reason_msg = f"DataBinding validation failed: {'; '.join(_err_msgs)}"
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _reason_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "binding_validation_failed",
+                            "errors": _err_msgs,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _reason_msg,
+                            "binding_errors": _err_msgs,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # --- 7.7.5: READ_ONLY gate (Phase 25C-2 restriction) ---
+                # Inspect every step's side_effect.
+                # If ANY step is not SideEffectClassification.READ_ONLY → reject without dispatch
+                _non_readonly = [
+                    s for s in _plan_result.plan.steps
+                    if s.side_effect != SideEffectClassification.READ_ONLY
+                ]
+                if _non_readonly:
+                    _non_ro_ops = [s.operation_id for s in _non_readonly]
+                    _rejected_effects = list(set(
+                        s.side_effect.value if hasattr(s.side_effect, "value") else str(s.side_effect)
+                        for s in _non_readonly
+                    ))
+                    _log.info(
+                        "[AGENT] Orchestration plan rejected due to non-read-only steps: ops=%s, side_effects=%s",
+                        _non_ro_ops, _rejected_effects,
+                    )
+                    self._set_state(AgentState.FAILED)
+                    _reason_msg = (
+                        f"Multi-step orchestration in Phase 25C-2 is restricted to READ_ONLY steps. "
+                        f"Steps with non-read-only side effects were detected: {', '.join(_non_ro_ops)} "
+                        f"({', '.join(_rejected_effects)})."
+                    )
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _reason_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "rejected_non_readonly",
+                            "non_readonly_steps": _non_ro_ops,
+                            "rejected_side_effects": _rejected_effects,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": "Non-read-only steps not allowed in Phase 25C-2",
+                            "non_readonly_steps": _non_ro_ops,
+                            "rejected_side_effects": _rejected_effects,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # --- 7.7.6: Dispatch to OrchestrationEngine ---
+                else:
+                    self._set_state(AgentState.EXECUTING)
+                    _orch_result = None
+                    try:
+                        _orch_result = self._orchestration_engine.execute_plan(_plan_result.plan)
+                    except Exception as _orch_exc:
+                        _log.warning("[AGENT] OrchestrationEngine execute_plan raised: %s", _orch_exc)
+                        self._set_state(AgentState.FAILED)
+                        _err_msg = f"Orchestration execution encountered an error: {_orch_exc}"
+                        resp = AgentResponse(
+                            success             = False,
+                            response            = _err_msg,
+                            intent              = intent_result.intent,
+                            decision            = decision_result.engine,
+                            provider            = selected_provider,
+                            execution_summary   = {
+                                "status": "orchestration_error",
+                                "error": str(_orch_exc),
+                                "orchestration_executed": True,
+                            },
+                            confidence          = intent_result.confidence,
+                            duration            = time.perf_counter() - t_orch_start,
+                            state               = AgentState.FAILED,
+                            request_id          = request.request_id,
+                            memory_consulted    = memory_consulted,
+                            context_consulted   = context_consulted,
+                            cognitive_decision  = _cognitive_decision,
+                            metadata            = {
+                                **request.metadata,
+                                "orchestration_executed": True,
+                                "error": str(_orch_exc),
+                            },
+                        )
+                        self._finalize(resp)
+                        return resp
+
+                    # --- 7.7.7: Build response ---
+                    # Persist plan if awaiting confirmation
+                    _orch_persist_meta = {}
+                    if (
+                        _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED
+                        and self._plan_store is not None
+                    ):
+                        try:
+                            _stored_version = self._plan_store.save(
+                                _plan_result.plan, version_counter=0
+                            )
+                            _orch_persist_meta = {
+                                "pending_plan_id": _plan_result.plan.plan_id,
+                                "plan_version": _stored_version,
+                            }
+                        except Exception as _save_exc:
+                            _log.warning(
+                                "[AGENT] Failed to persist partially authorized plan: %s",
+                                _save_exc,
+                            )
+
+                    if _orch_result.final_state != PlanState.PARTIALLY_AUTHORIZED:
+                        for s in _plan_result.plan.steps:
+                            if getattr(s, "confirmation_binding_id", None):
+                                self._consumed_bindings.add(s.confirmation_binding_id)
+
+                    success = (_orch_result.final_state == PlanState.COMPLETED)
+                    final_state = AgentState.COMPLETED if success else AgentState.FAILED
+                    self._set_state(final_state)
+                    _orch_text = self._format_orchestration_result(_orch_result)
+                    resp = AgentResponse(
+                        success             = success,
+                        response            = _orch_text,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        plan                = None,
+                        execution_summary   = {
+                            "status": "success" if success else "failed",
+                            "final_state": (
+                                _orch_result.final_state.value
+                                if hasattr(_orch_result.final_state, "value")
+                                else str(_orch_result.final_state)
+                            ),
+                            "steps_total": _orch_result.steps_total,
+                            "steps_completed": _orch_result.steps_completed,
+                            "steps_failed": _orch_result.steps_failed,
+                            "elapsed_ms": _orch_result.elapsed_ms,
+                            "error_summary": _orch_result.error_summary,
+                            "orchestration_executed": True,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = final_state,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_executed": True,
+                            "plan_id": _orch_result.plan_id,
+                            "final_state": (
+                                _orch_result.final_state.value
+                                if hasattr(_orch_result.final_state, "value")
+                                else str(_orch_result.final_state)
+                            ),
+                            **_orch_persist_meta,
+                        },
+                        _full_engine_result = (
+                            _orch_result.to_dict()
+                            if hasattr(_orch_result, "to_dict")
+                            else {}
+                        ),
+                    )
+                    self._finalize(resp)
+                    return resp
+
+        if not _skill_handled and not _api_handled and not _orch_handled:
             # ── Stage 8: Planning decision ─────────────────────────────────
             self._set_state(AgentState.PLANNING)
 
@@ -1860,6 +2730,87 @@ class AgentController:
         body = "\n".join(lines)
         suffix = " (response truncated)" if truncated_input else ""
         return f"Result{suffix}:\n{body}"
+    def _format_orchestration_result(self, result: Any) -> str:
+        """
+        Phase 25C-2 - Format an OrchestrationResult into a bounded,
+        sanitized, human-readable string.
+
+        Security invariants
+        -------------------
+        - Hard-caps the rendered output (max ~800 chars).
+        - Displays step summaries only (operation_id, state, http_status_code).
+        - NEVER includes response bodies, credentials, auth headers, or raw API output.
+        - Sanitizes error summary to redact any detected secret patterns.
+        - Explains confirmation is required for PARTIALLY_AUTHORIZED state.
+        """
+        if result is None:
+            return ""
+
+        lines: List[str] = []
+        state_val = getattr(result.final_state, "value", str(result.final_state))
+        goal_val = (getattr(result, "goal", "") or "").strip()
+        if len(goal_val) > 100:
+            goal_val = goal_val[:97] + "..."
+
+        steps_total = getattr(result, "steps_total", 0)
+        steps_completed = getattr(result, "steps_completed", 0)
+        elapsed_ms = getattr(result, "elapsed_ms", 0.0)
+
+        lines.append(
+            f"Multi-step orchestration {state_val}: {steps_completed}/{steps_total} "
+            f"steps completed in {elapsed_ms:.1f}ms."
+        )
+        if goal_val:
+            lines.append(f"Goal: {goal_val}")
+
+        if state_val == "partially_authorized":
+            lines.append("Confirmation is required for one or more steps before execution can proceed.")
+
+        step_results = getattr(result, "step_results", [])
+        if step_results:
+            lines.append("Steps:")
+            for s in step_results[:10]:
+                op_id = s.get("operation_id", "unknown")
+                st = s.get("state", "unknown")
+                code = s.get("http_status_code")
+                if code is not None:
+                    lines.append(f"  - {op_id}: {st} (HTTP {code})")
+                else:
+                    lines.append(f"  - {op_id}: {st}")
+
+        error_summary = getattr(result, "error_summary", "")
+        if error_summary:
+            clean_err = self._sanitize_orchestration_text(error_summary)
+            if clean_err:
+                lines.append(f"Error: {clean_err}")
+
+        text = "\n".join(lines)
+        if len(text) > 800:
+            text = text[:797] + "..."
+        return text
+
+    @staticmethod
+    def _sanitize_orchestration_text(text: str) -> str:
+        """Sanitize text by removing credentials, secret patterns, and truncating."""
+        if not text or not isinstance(text, str):
+            return ""
+        import re
+        patterns = [
+            re.compile(r"(?i)\bbearer(\s+[a-zA-Z0-9_\-\.]+)?"),
+            re.compile(r"(?i)\bapi[_-]?key(\s*[:=]?\s*[a-zA-Z0-9_\-]+)?"),
+            re.compile(r"(?i)\bpassword(\s*[:=]?\s*[^\s,;]+)?"),
+            re.compile(r"(?i)\bsecret(\s*[:=]?\s*[^\s,;]+)?"),
+            re.compile(r"sk-[a-zA-Z0-9]{10,}"),
+            re.compile(r"ghp_[a-zA-Z0-9]{10,}"),
+            re.compile(r"-----BEGIN [A-Z ]+ PRIVATE KEY-----"),
+        ]
+        sanitized = text
+        for pat in patterns:
+            sanitized = pat.sub("[REDACTED]", sanitized)
+        if len(sanitized) > 250:
+            sanitized = sanitized[:247] + "..."
+        return sanitized
+
     @staticmethod
     def _composite_confidence(
         intent_result:   "IntentResult",
