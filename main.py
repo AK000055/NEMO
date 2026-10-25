@@ -346,6 +346,7 @@ class ORBITRuntime:
         self.orchestration_engine: Optional[Any] = None
         self.plan_store: Optional[Any] = None
         self.durable_confirmation_store: Optional[Any] = None
+        self.step_confirmation_presenter: Optional[Any] = None
 
         try:
             from core.external_api.registry import ApiCatalogRegistry
@@ -467,6 +468,13 @@ class ORBITRuntime:
             if hasattr(self, "agent_controller") and self.agent_controller is not None:
                 if hasattr(self.agent_controller, "attach_durable_confirmation_store"):
                     self.agent_controller.attach_durable_confirmation_store(self.durable_confirmation_store)
+
+            from core.step_confirmation_presenter import StepConfirmationPresenter
+            _auditor = getattr(self, "security_auditor", None)
+            self.step_confirmation_presenter = StepConfirmationPresenter(security_auditor=_auditor)
+            if hasattr(self, "agent_controller") and self.agent_controller is not None:
+                if hasattr(self.agent_controller, "attach_step_confirmation_presenter"):
+                    self.agent_controller.attach_step_confirmation_presenter(self.step_confirmation_presenter)
         except Exception as _plan_exc:
             import logging as _planlog
             _planlog.getLogger("orbit.external_api").warning(
@@ -476,6 +484,7 @@ class ORBITRuntime:
             self.orchestration_engine = None
             self.plan_store = None
             self.durable_confirmation_store = None
+            self.step_confirmation_presenter = None
 
         # ── Phase 13: User Intelligence & Personalization ────────────────────────
         # Local, deterministic, privacy-first learning engine.

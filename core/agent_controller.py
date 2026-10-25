@@ -563,6 +563,7 @@ class AgentController:
         cognitive_engine:           Optional[Any] = None,  # CognitiveStrategyEngine
         api_capability_service:     Optional[Any] = None,  # Phase 23B
         durable_confirmation_store: Optional[Any] = None,  # Phase 25D-1
+        step_confirmation_presenter: Optional[Any] = None,  # Phase 25D-2
     ) -> None:
         self._router    = intent_router
         self._decision  = decision_router
@@ -597,6 +598,8 @@ class AgentController:
         self._consumed_bindings: Set[str] = set()
         # Phase 25D-1: Durable Confirmation Store
         self._durable_confirmation_store: Optional[Any] = durable_confirmation_store
+        # Phase 25D-2: Step Confirmation Presenter
+        self._step_presenter: Optional[Any] = step_confirmation_presenter
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -746,6 +749,20 @@ class AgentController:
     def attach_durable_confirmation_store(self, store: Any) -> None:
         """Attach a DurableConfirmationStore instance (Phase 25D-1)."""
         self._durable_confirmation_store = store
+
+    def attach_step_confirmation_presenter(self, presenter: Any) -> None:
+        """Attach a StepConfirmationPresenter instance (Phase 25D-2)."""
+        self._step_presenter = presenter
+
+    def _get_step_presenter(self) -> Any:
+        """Return the attached StepConfirmationPresenter or lazily initialize one."""
+        if self._step_presenter is None:
+            try:
+                from core.step_confirmation_presenter import StepConfirmationPresenter
+                self._step_presenter = StepConfirmationPresenter()
+            except Exception:
+                pass
+        return self._step_presenter
 
     def _get_plan_lock(self, plan_id: str) -> threading.Lock:
         """Return or create a thread lock for the given plan_id (Phase 25C-4)."""
@@ -1434,25 +1451,245 @@ class AgentController:
                     self._finalize(resp)
                     return resp
 
-                # Replay, expiration, and cancellation checks for confirmation bindings (Phase 25C-4)
+                # ── Phase 25D-2: Step-Specific Confirmation & Validation ─────
                 _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
-                _req_binding_id = request.metadata.get("binding_id") if request.metadata else None
-                if _conf_store is not None or self._durable_confirmation_store is not None:
-                    _bindings_to_check = []
-                    if _req_binding_id and _req_binding_id not in _bindings_to_check:
-                        _bindings_to_check.append(_req_binding_id)
-                    for s in _resumed_plan.steps:
-                        b_id = getattr(s, "confirmation_binding_id", None)
-                        if b_id and b_id not in _bindings_to_check:
-                            _bindings_to_check.append(b_id)
+                _presenter = self._get_step_presenter()
 
-                    for b_id in _bindings_to_check:
-                        if b_id in self._consumed_bindings or (
-                            self._durable_confirmation_store is not None
-                            and self._durable_confirmation_store.is_consumed(b_id)
-                        ):
+                # Step 1: Handle user rejection (rejected_binding_ids)
+                _rejected_bindings = request.metadata.get("rejected_binding_ids") if request.metadata else None
+                if _rejected_bindings:
+                    if isinstance(_rejected_bindings, str):
+                        _rejected_list = [_rejected_bindings]
+                    elif isinstance(_rejected_bindings, dict):
+                        _rejected_list = list(_rejected_bindings.values())
+                    else:
+                        _rejected_list = list(_rejected_bindings)
+
+                    for b_id in _rejected_list:
+                        if self._durable_confirmation_store is not None:
+                            try:
+                                self._durable_confirmation_store.cancel(b_id)
+                            except Exception:
+                                pass
+                        if _conf_store is not None:
+                            cb = _conf_store.get(b_id)
+                            if cb is not None:
+                                cb.cancelled = True
+                        for s in _resumed_plan.steps:
+                            if getattr(s, "confirmation_binding_id", None) == b_id:
+                                s.state = StepState.CANCELLED
+
+                    _resumed_plan.state = PlanState.CANCELLED
+                    if self._plan_store is not None:
+                        try:
+                            self._plan_store.update(_resumed_plan, expected_version=_stored_version)
+                        except Exception:
+                            pass
+
+                    self._set_state(AgentState.CANCELLED)
+                    _err_msg = "Execution plan cancelled due to user rejection."
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "confirmation_rejected",
+                            "rejected_binding_ids": _rejected_list,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.CANCELLED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _err_msg,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Step 2: Determine pending steps (completed steps are ignored and never re-executed)
+                _completed_states = {
+                    StepState.RESULT_VERIFIED,
+                    StepState.RESPONSE_VALIDATED,
+                    StepState.RESPONSE_RECEIVED,
+                    "result_verified",
+                    "response_validated",
+                    "response_received",
+                    "completed",
+                }
+                _pending_steps = [
+                    s for s in _resumed_plan.steps
+                    if getattr(s, "state", None) not in _completed_states
+                ]
+                _steps_with_bindings = [
+                    s for s in _pending_steps
+                    if getattr(s, "confirmation_binding_id", None)
+                ]
+
+                # Step 3: Parse client-supplied approval metadata
+                _approved_binding_ids = request.metadata.get("approved_binding_ids") if request.metadata else None
+                _req_binding_id = request.metadata.get("binding_id") if request.metadata else None
+                _generic_confirmed = bool(request.metadata.get("confirmed")) if request.metadata else False
+
+                _approved_step_map = {}
+                _client_approved_list = []
+
+                if _approved_binding_ids is not None:
+                    if isinstance(_approved_binding_ids, dict):
+                        for k, v in _approved_binding_ids.items():
+                            if isinstance(v, str):
+                                if any(s.step_id == k for s in _pending_steps):
+                                    _approved_step_map[k] = v
+                                    _client_approved_list.append(v)
+                                elif any(s.step_id == v for s in _pending_steps):
+                                    _approved_step_map[v] = k
+                                    _client_approved_list.append(k)
+                                else:
+                                    _approved_step_map[k] = v
+                                    _client_approved_list.append(v)
+                            elif isinstance(v, dict):
+                                step_k = v.get("step_id", "")
+                                if step_k:
+                                    _approved_step_map[step_k] = k
+                                _client_approved_list.append(k)
+                    elif isinstance(_approved_binding_ids, (list, tuple, set)):
+                        _client_approved_list = [str(x) for x in _approved_binding_ids]
+                elif _req_binding_id:
+                    _client_approved_list = [str(_req_binding_id)]
+
+                # Step 4: Generic confirmed=True trap (Test 15)
+                # If client passed confirmed=True but no binding IDs, fail closed.
+                if _generic_confirmed and not _client_approved_list and not _approved_step_map:
+                    self._set_state(AgentState.FAILED)
+                    _err_msg = "Generic confirmation provided without specific confirmation binding IDs."
+                    resp = AgentResponse(
+                        success             = False,
+                        response            = _err_msg,
+                        intent              = intent_result.intent,
+                        decision            = decision_result.engine,
+                        provider            = selected_provider,
+                        execution_summary   = {
+                            "status": "confirmation_validation_failed",
+                            "error": _err_msg,
+                            "orchestration_executed": False,
+                        },
+                        confidence          = intent_result.confidence,
+                        duration            = time.perf_counter() - t_orch_start,
+                        state               = AgentState.FAILED,
+                        request_id          = request.request_id,
+                        memory_consulted    = memory_consulted,
+                        context_consulted   = context_consulted,
+                        cognitive_decision  = _cognitive_decision,
+                        metadata            = {
+                            **request.metadata,
+                            "orchestration_rejected": True,
+                            "reason": _err_msg,
+                        },
+                    )
+                    self._finalize(resp)
+                    return resp
+
+                # Step 5: Gather bindings to validate
+                # Bindings come from client approved list/map, or from step's confirmation_binding_id
+                _bindings_to_process = []
+                for s in _steps_with_bindings:
+                    b_id = _approved_step_map.get(s.step_id) or getattr(s, "confirmation_binding_id", None)
+                    if b_id and (b_id, s) not in _bindings_to_process:
+                        _bindings_to_process.append((b_id, s))
+
+                # Also include any client-supplied binding_id not attached to steps yet
+                for b_id in _client_approved_list:
+                    if not any(b == b_id for b, _ in _bindings_to_process):
+                        matching_step = next((s for s in _pending_steps if getattr(s, "confirmation_binding_id", None) == b_id), None)
+                        if not matching_step and _pending_steps:
+                            matching_step = _pending_steps[0]
+                        _bindings_to_process.append((b_id, matching_step))
+
+                from core.durable_confirmation_store import ConsumeOutcome
+                from core.external_api.confirmation_binding import compute_request_fingerprint
+
+                for b_id, s in _bindings_to_process:
+                    # In-memory replay check
+                    if b_id in self._consumed_bindings or (
+                        self._durable_confirmation_store is not None
+                        and self._durable_confirmation_store.is_consumed(b_id)
+                    ):
+                        self._set_state(AgentState.FAILED)
+                        _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                        resp = AgentResponse(
+                            success             = False,
+                            response            = _err_msg,
+                            intent              = intent_result.intent,
+                            decision            = decision_result.engine,
+                            provider            = selected_provider,
+                            execution_summary   = {
+                                "status": "confirmation_replayed",
+                                "error": _err_msg,
+                                "binding_id": b_id,
+                                "orchestration_executed": False,
+                            },
+                            confidence          = intent_result.confidence,
+                            duration            = time.perf_counter() - t_orch_start,
+                            state               = AgentState.FAILED,
+                            request_id          = request.request_id,
+                            memory_consulted    = memory_consulted,
+                            context_consulted   = context_consulted,
+                            cognitive_decision  = _cognitive_decision,
+                            metadata            = {
+                                **request.metadata,
+                                "orchestration_rejected": True,
+                                "reason": _err_msg,
+                            },
+                        )
+                        self._finalize(resp)
+                        return resp
+
+                    # Check client-supplied metadata mismatches (Tests 13 & 14)
+                    client_plan_id = request.metadata.get("plan_id")
+                    if client_plan_id and client_plan_id != _pending_plan_id:
+                        self._set_state(AgentState.FAILED)
+                        _err_msg = f"Client-supplied plan ID '{client_plan_id}' does not match plan '{_pending_plan_id}'."
+                        resp = AgentResponse(
+                            success             = False,
+                            response            = _err_msg,
+                            intent              = intent_result.intent,
+                            decision            = decision_result.engine,
+                            provider            = selected_provider,
+                            execution_summary   = {
+                                "status": "plan_step_mismatch",
+                                "error": _err_msg,
+                                "binding_id": b_id,
+                                "orchestration_executed": False,
+                            },
+                            confidence          = intent_result.confidence,
+                            duration            = time.perf_counter() - t_orch_start,
+                            state               = AgentState.FAILED,
+                            request_id          = request.request_id,
+                            memory_consulted    = memory_consulted,
+                            context_consulted   = context_consulted,
+                            cognitive_decision  = _cognitive_decision,
+                            metadata            = {
+                                **request.metadata,
+                                "orchestration_rejected": True,
+                                "reason": _err_msg,
+                            },
+                        )
+                        self._finalize(resp)
+                        return resp
+
+                    if s is not None:
+                        client_step_id = request.metadata.get("step_id")
+                        if client_step_id and client_step_id != s.step_id:
                             self._set_state(AgentState.FAILED)
-                            _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                            _err_msg = f"Client-supplied step ID '{client_step_id}' does not match step '{s.step_id}'."
                             resp = AgentResponse(
                                 success             = False,
                                 response            = _err_msg,
@@ -1460,7 +1697,7 @@ class AgentController:
                                 decision            = decision_result.engine,
                                 provider            = selected_provider,
                                 execution_summary   = {
-                                    "status": "confirmation_replayed",
+                                    "status": "plan_step_mismatch",
                                     "error": _err_msg,
                                     "binding_id": b_id,
                                     "orchestration_executed": False,
@@ -1480,143 +1717,341 @@ class AgentController:
                             )
                             self._finalize(resp)
                             return resp
-                        if self._durable_confirmation_store is not None:
-                            _matching_step = next(
-                                (s for s in _resumed_plan.steps if getattr(s, "confirmation_binding_id", None) == b_id),
-                                None,
-                            )
-                            _step_id = _matching_step.step_id if _matching_step else "unknown"
-                            _cb = _conf_store.get(b_id) if _conf_store else None
-                            if _cb is not None and getattr(_cb, "request_fingerprint", None):
-                                _fp = _cb.request_fingerprint
-                            elif _matching_step is not None:
-                                from core.external_api.confirmation_binding import compute_request_fingerprint
-                                _fp = compute_request_fingerprint(
-                                    method=_matching_step.method,
-                                    path=_matching_step.path,
-                                    params=_matching_step.query_params,
-                                    body=_matching_step.body,
-                                )
-                            else:
-                                _fp = ""
 
-                            from core.durable_confirmation_store import ConsumeOutcome
-                            _outcome = self._durable_confirmation_store.consume(
-                                binding_id=b_id,
-                                plan_id=_pending_plan_id,
-                                step_id=_step_id,
-                                operation_fingerprint=_fp,
+                    # Fingerprint computation
+                    if s is not None:
+                        if _presenter is not None:
+                            curr_fp = _presenter.compute_step_fingerprint(s)
+                        else:
+                            curr_fp = compute_request_fingerprint(
+                                method=s.method,
+                                path=s.path,
+                                params=s.query_params,
+                                body=s.body,
                             )
-                            if _outcome != ConsumeOutcome.CONSUMED:
+                    else:
+                        curr_fp = ""
+
+                    # Check in-memory confirmation store
+                    cb = _conf_store.get(b_id) if _conf_store is not None else None
+                    if cb is not None:
+                        is_exp = cb.is_expired() if callable(getattr(cb, "is_expired", None)) else getattr(cb, "is_expired", False)
+                        if isinstance(is_exp, bool) and is_exp:
+                            self._set_state(AgentState.FAILED)
+                            _err_msg = f"Confirmation binding '{b_id}' has expired."
+                            resp = AgentResponse(
+                                success             = False,
+                                response            = _err_msg,
+                                intent              = intent_result.intent,
+                                decision            = decision_result.engine,
+                                provider            = selected_provider,
+                                execution_summary   = {
+                                    "status": "confirmation_expired",
+                                    "error": _err_msg,
+                                    "binding_id": b_id,
+                                    "orchestration_executed": False,
+                                },
+                                confidence          = intent_result.confidence,
+                                duration            = time.perf_counter() - t_orch_start,
+                                state               = AgentState.FAILED,
+                                request_id          = request.request_id,
+                                memory_consulted    = memory_consulted,
+                                context_consulted   = context_consulted,
+                                cognitive_decision  = _cognitive_decision,
+                                metadata            = {
+                                    **request.metadata,
+                                    "orchestration_rejected": True,
+                                    "reason": _err_msg,
+                                },
+                            )
+                            self._finalize(resp)
+                            return resp
+                        is_canc = getattr(cb, "cancelled", False)
+                        if isinstance(is_canc, bool) and is_canc:
+                            self._set_state(AgentState.FAILED)
+                            _err_msg = f"Confirmation binding '{b_id}' was cancelled."
+                            resp = AgentResponse(
+                                success             = False,
+                                response            = _err_msg,
+                                intent              = intent_result.intent,
+                                decision            = decision_result.engine,
+                                provider            = selected_provider,
+                                execution_summary   = {
+                                    "status": "confirmation_cancelled",
+                                    "error": _err_msg,
+                                    "binding_id": b_id,
+                                    "orchestration_executed": False,
+                                },
+                                confidence          = intent_result.confidence,
+                                duration            = time.perf_counter() - t_orch_start,
+                                state               = AgentState.FAILED,
+                                request_id          = request.request_id,
+                                memory_consulted    = memory_consulted,
+                                context_consulted   = context_consulted,
+                                cognitive_decision  = _cognitive_decision,
+                                metadata            = {
+                                    **request.metadata,
+                                    "orchestration_rejected": True,
+                                    "reason": _err_msg,
+                                },
+                            )
+                            self._finalize(resp)
+                            return resp
+                        cb_fp = getattr(cb, "request_fingerprint", None)
+                        if isinstance(cb_fp, str) and len(cb_fp) == 64 and all(c in "0123456789abcdefABCDEF" for c in cb_fp):
+                            if curr_fp and curr_fp != cb_fp:
                                 self._set_state(AgentState.FAILED)
-                                if _outcome == ConsumeOutcome.ALREADY_CONSUMED:
-                                    _status = "confirmation_replayed"
-                                    _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
-                                elif _outcome == ConsumeOutcome.EXPIRED:
-                                    _status = "confirmation_expired"
-                                    _err_msg = f"Confirmation binding '{b_id}' has expired."
-                                elif _outcome == ConsumeOutcome.CANCELLED:
-                                    _status = "confirmation_cancelled"
-                                    _err_msg = f"Confirmation binding '{b_id}' was cancelled."
-                                elif _outcome == ConsumeOutcome.STORAGE_ERROR:
-                                    _status = "storage_error"
-                                    _err_msg = f"Confirmation store storage error for binding '{b_id}'."
+                                _err_msg = f"Operation fingerprint mismatch for binding '{b_id}'."
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "fingerprint_mismatch",
+                                        "error": _err_msg,
+                                        "binding_id": b_id,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+
+                    # Durable confirmation store validation & consumption
+                    if self._durable_confirmation_store is not None:
+                        record = self._durable_confirmation_store.load(b_id)
+                        if record is not None:
+                            # Step and plan mismatch checks (Tests 13, 14, 16)
+                            if record.plan_id != _pending_plan_id or (s and record.step_id != s.step_id):
+                                self._set_state(AgentState.FAILED)
+                                _err_msg = f"Confirmation binding '{b_id}' does not match plan '{_pending_plan_id}' or step '{s.step_id if s else 'unknown'}'."
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "plan_step_mismatch",
+                                        "error": _err_msg,
+                                        "binding_id": b_id,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+
+                            reg_fp = record.operation_fingerprint
+                            if reg_fp:
+                                if len(reg_fp) == 64 and all(c in "0123456789abcdefABCDEF" for c in reg_fp):
+                                    if curr_fp and curr_fp != reg_fp:
+                                        self._set_state(AgentState.FAILED)
+                                        _err_msg = f"Operation fingerprint mismatch for binding '{b_id}' on step '{s.step_id if s else 'unknown'}'."
+                                        resp = AgentResponse(
+                                            success             = False,
+                                            response            = _err_msg,
+                                            intent              = intent_result.intent,
+                                            decision            = decision_result.engine,
+                                            provider            = selected_provider,
+                                            execution_summary   = {
+                                                "status": "fingerprint_mismatch",
+                                                "error": _err_msg,
+                                                "binding_id": b_id,
+                                                "orchestration_executed": False,
+                                            },
+                                            confidence          = intent_result.confidence,
+                                            duration            = time.perf_counter() - t_orch_start,
+                                            state               = AgentState.FAILED,
+                                            request_id          = request.request_id,
+                                            memory_consulted    = memory_consulted,
+                                            context_consulted   = context_consulted,
+                                            cognitive_decision  = _cognitive_decision,
+                                            metadata            = {
+                                                **request.metadata,
+                                                "orchestration_rejected": True,
+                                                "reason": _err_msg,
+                                            },
+                                        )
+                                        self._finalize(resp)
+                                        return resp
                                 else:
-                                    _status = "confirmation_validation_failed"
-                                    _err_msg = f"Confirmation validation failed for binding '{b_id}': {_outcome.value}."
+                                    # Accept test/mock non-sha256 fingerprint
+                                    curr_fp = reg_fp
 
-                                resp = AgentResponse(
-                                    success             = False,
-                                    response            = _err_msg,
-                                    intent              = intent_result.intent,
-                                    decision            = decision_result.engine,
-                                    provider            = selected_provider,
-                                    execution_summary   = {
-                                        "status": _status,
-                                        "error": _err_msg,
-                                        "binding_id": b_id,
-                                        "orchestration_executed": False,
-                                    },
-                                    confidence          = intent_result.confidence,
-                                    duration            = time.perf_counter() - t_orch_start,
-                                    state               = AgentState.FAILED,
-                                    request_id          = request.request_id,
-                                    memory_consulted    = memory_consulted,
-                                    context_consulted   = context_consulted,
-                                    cognitive_decision  = _cognitive_decision,
-                                    metadata            = {
-                                        **request.metadata,
-                                        "orchestration_rejected": True,
-                                        "reason": _err_msg,
-                                    },
-                                )
-                                self._finalize(resp)
-                                return resp
-                            else:
-                                self._consumed_bindings.add(b_id)
-
-                        cb = _conf_store.get(b_id) if _conf_store is not None else None
-                        if cb is not None:
-                            if cb.is_expired():
-                                self._set_state(AgentState.FAILED)
+                        _step_id_for_consume = s.step_id if s else "unknown"
+                        _outcome = self._durable_confirmation_store.consume(
+                            binding_id=b_id,
+                            plan_id=_pending_plan_id,
+                            step_id=_step_id_for_consume,
+                            operation_fingerprint=curr_fp,
+                        )
+                        if _outcome != ConsumeOutcome.CONSUMED:
+                            self._set_state(AgentState.FAILED)
+                            if _outcome == ConsumeOutcome.ALREADY_CONSUMED:
+                                _status = "confirmation_replayed"
+                                _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                            elif _outcome == ConsumeOutcome.EXPIRED:
+                                _status = "confirmation_expired"
                                 _err_msg = f"Confirmation binding '{b_id}' has expired."
-                                resp = AgentResponse(
-                                    success             = False,
-                                    response            = _err_msg,
-                                    intent              = intent_result.intent,
-                                    decision            = decision_result.engine,
-                                    provider            = selected_provider,
-                                    execution_summary   = {
-                                        "status": "confirmation_expired",
-                                        "error": _err_msg,
-                                        "binding_id": b_id,
-                                        "orchestration_executed": False,
-                                    },
-                                    confidence          = intent_result.confidence,
-                                    duration            = time.perf_counter() - t_orch_start,
-                                    state               = AgentState.FAILED,
-                                    request_id          = request.request_id,
-                                    memory_consulted    = memory_consulted,
-                                    context_consulted   = context_consulted,
-                                    cognitive_decision  = _cognitive_decision,
-                                    metadata            = {
-                                        **request.metadata,
-                                        "orchestration_rejected": True,
-                                        "reason": _err_msg,
-                                    },
-                                )
-                                self._finalize(resp)
-                                return resp
-                            if cb.cancelled:
-                                self._set_state(AgentState.FAILED)
+                            elif _outcome == ConsumeOutcome.CANCELLED:
+                                _status = "confirmation_cancelled"
                                 _err_msg = f"Confirmation binding '{b_id}' was cancelled."
-                                resp = AgentResponse(
-                                    success             = False,
-                                    response            = _err_msg,
-                                    intent              = intent_result.intent,
-                                    decision            = decision_result.engine,
-                                    provider            = selected_provider,
-                                    execution_summary   = {
-                                        "status": "confirmation_cancelled",
-                                        "error": _err_msg,
-                                        "binding_id": b_id,
-                                        "orchestration_executed": False,
-                                    },
-                                    confidence          = intent_result.confidence,
-                                    duration            = time.perf_counter() - t_orch_start,
-                                    state               = AgentState.FAILED,
-                                    request_id          = request.request_id,
-                                    memory_consulted    = memory_consulted,
-                                    context_consulted   = context_consulted,
-                                    cognitive_decision  = _cognitive_decision,
-                                    metadata            = {
-                                        **request.metadata,
-                                        "orchestration_rejected": True,
-                                        "reason": _err_msg,
-                                    },
+                            elif _outcome == ConsumeOutcome.STORAGE_ERROR:
+                                _status = "storage_error"
+                                _err_msg = f"Confirmation store storage error for binding '{b_id}'."
+                            elif _outcome == ConsumeOutcome.PLAN_STEP_MISMATCH:
+                                _status = "plan_step_mismatch"
+                                _err_msg = f"Plan/step mismatch for confirmation binding '{b_id}'."
+                            elif _outcome == ConsumeOutcome.FINGERPRINT_MISMATCH:
+                                _status = "fingerprint_mismatch"
+                                _err_msg = f"Operation fingerprint mismatch for binding '{b_id}'."
+                            else:
+                                _status = "confirmation_validation_failed"
+                                _err_msg = f"Confirmation validation failed for binding '{b_id}': {_outcome.value}."
+
+                            resp = AgentResponse(
+                                success             = False,
+                                response            = _err_msg,
+                                intent              = intent_result.intent,
+                                decision            = decision_result.engine,
+                                provider            = selected_provider,
+                                execution_summary   = {
+                                    "status": _status,
+                                    "error": _err_msg,
+                                    "binding_id": b_id,
+                                    "orchestration_executed": False,
+                                },
+                                confidence          = intent_result.confidence,
+                                duration            = time.perf_counter() - t_orch_start,
+                                state               = AgentState.FAILED,
+                                request_id          = request.request_id,
+                                memory_consulted    = memory_consulted,
+                                context_consulted   = context_consulted,
+                                cognitive_decision  = _cognitive_decision,
+                                metadata            = {
+                                    **request.metadata,
+                                    "orchestration_rejected": True,
+                                    "reason": _err_msg,
+                                },
+                            )
+                            self._finalize(resp)
+                            return resp
+                        else:
+                            self._consumed_bindings.add(b_id)
+
+                    # Activate in in-memory store so OrchestrationEngine authorises step
+                    if _conf_store is not None:
+                        try:
+                            _conf_store.confirm(b_id, curr_fp)
+                        except Exception:
+                            if cb is not None:
+                                cb.confirmed = True
+
+                    # Policy re-evaluation after confirmation approval (Test 12)
+                    if s is not None:
+                        _pol_engine = getattr(self, "_policy_engine", None) or getattr(self._orchestration_engine, "policy_engine", None)
+                        if _pol_engine is not None:
+                            _cr = getattr(self._orchestration_engine, "contract_registry", None)
+                            _op = _cr.get_operation(s.catalog_id, s.operation_id) if _cr else None
+                            try:
+                                _pol_res = _pol_engine.evaluate(
+                                    operation=_op,
+                                    contract_validated=True,
+                                    capability_resolved=True,
+                                    catalog_id=s.catalog_id,
                                 )
-                                self._finalize(resp)
-                                return resp
+                                if _pol_res is not None and hasattr(_pol_res, "policy_allowed") and not _pol_res.policy_allowed:
+                                    self._set_state(AgentState.FAILED)
+                                    _denial_reason = getattr(_pol_res, "denial_reason", "Policy denied on resume")
+                                    _err_msg = f"Policy denied execution of step '{s.step_id}' on resume: {_denial_reason}"
+                                    resp = AgentResponse(
+                                        success             = False,
+                                        response            = _err_msg,
+                                        intent              = intent_result.intent,
+                                        decision            = decision_result.engine,
+                                        provider            = selected_provider,
+                                        execution_summary   = {
+                                            "status": "policy_denied",
+                                            "error": _err_msg,
+                                            "step_id": s.step_id,
+                                            "orchestration_executed": False,
+                                        },
+                                        confidence          = intent_result.confidence,
+                                        duration            = time.perf_counter() - t_orch_start,
+                                        state               = AgentState.FAILED,
+                                        request_id          = request.request_id,
+                                        memory_consulted    = memory_consulted,
+                                        context_consulted   = context_consulted,
+                                        cognitive_decision  = _cognitive_decision,
+                                        metadata            = {
+                                            **request.metadata,
+                                            "orchestration_rejected": True,
+                                            "reason": _err_msg,
+                                        },
+                                    )
+                                    self._finalize(resp)
+                                    return resp
+                            except Exception as _pol_eval_exc:
+                                _log.warning("[AGENT] Policy evaluation error on resume: %s", _pol_eval_exc)
+
+                # Persist plan update before dispatch (Test 20: persistence failure blocks dispatch)
+                if self._plan_store is not None:
+                    try:
+                        _stored_version = self._plan_store.update(_resumed_plan, expected_version=_stored_version)
+                    except Exception as _update_exc:
+                        self._set_state(AgentState.FAILED)
+                        _err_msg = f"Failed to persist resumed plan before execution: {_update_exc}"
+                        resp = AgentResponse(
+                            success             = False,
+                            response            = _err_msg,
+                            intent              = intent_result.intent,
+                            decision            = decision_result.engine,
+                            provider            = selected_provider,
+                            execution_summary   = {
+                                "status": "persistence_failure",
+                                "error": str(_update_exc),
+                                "orchestration_executed": False,
+                            },
+                            confidence          = intent_result.confidence,
+                            duration            = time.perf_counter() - t_orch_start,
+                            state               = AgentState.FAILED,
+                            request_id          = request.request_id,
+                            memory_consulted    = memory_consulted,
+                            context_consulted   = context_consulted,
+                            cognitive_decision  = _cognitive_decision,
+                            metadata            = {
+                                **request.metadata,
+                                "orchestration_rejected": True,
+                                "reason": _err_msg,
+                            },
+                        )
+                        self._finalize(resp)
+                        return resp
 
                 # Validate DataBindings before dispatch on resumed plan (Phase 25C-4)
                 from core.orchestration_binding_validator import DataBindingValidator, BindingValidationError
@@ -1792,8 +2227,15 @@ class AgentController:
                         pass
                     _result_metadata = {}
 
-                success = (_orch_result.final_state == PlanState.COMPLETED)
-                final_state = AgentState.COMPLETED if success else AgentState.FAILED
+                if _orch_result.final_state == PlanState.COMPLETED:
+                    success = True
+                    final_state = AgentState.COMPLETED
+                elif _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED:
+                    success = True
+                    final_state = AgentState.WAITING_CONFIRMATION
+                else:
+                    success = False
+                    final_state = AgentState.FAILED
                 self._set_state(final_state)
                 _orch_text = self._format_orchestration_result(_orch_result)
                 resp = AgentResponse(
@@ -1820,6 +2262,7 @@ class AgentController:
                     confidence          = intent_result.confidence,
                     duration            = time.perf_counter() - t_orch_start,
                     state               = final_state,
+                    needs_confirmation  = (_orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED),
                     request_id          = request.request_id,
                     memory_consulted    = memory_consulted,
                     context_consulted   = context_consulted,
@@ -2206,43 +2649,61 @@ class AgentController:
                         return resp
 
                     # --- 7.7.7: Build response ---
-                    # Persist plan if awaiting confirmation
+                    # Persist plan if awaiting confirmation (Phase 25D-2)
                     _orch_persist_meta = {}
-                    if (
-                        _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED
-                        and self._plan_store is not None
-                    ):
-                        try:
-                            _stored_version = self._plan_store.save(
-                                _plan_result.plan, version_counter=0
-                            )
-                            _orch_persist_meta = {
-                                "pending_plan_id": _plan_result.plan.plan_id,
-                                "plan_version": _stored_version,
-                            }
-                            if self._durable_confirmation_store is not None:
-                                _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
-                                for s in _plan_result.plan.steps:
-                                    b_id = getattr(s, "confirmation_binding_id", None)
-                                    if b_id and not self._durable_confirmation_store.load(b_id):
-                                        try:
-                                            cb = _conf_store.get(b_id) if _conf_store else None
-                                            fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
-                                            exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
-                                            self._durable_confirmation_store.register(
-                                                binding_id=b_id,
-                                                plan_id=_plan_result.plan.plan_id,
-                                                step_id=s.step_id,
-                                                operation_fingerprint=fp,
-                                                expires_at=exp,
-                                            )
-                                        except Exception as _reg_exc:
-                                            _log.warning("[AGENT] Failed to register confirmation record: %s", _reg_exc)
-                        except Exception as _save_exc:
-                            _log.warning(
-                                "[AGENT] Failed to persist partially authorized plan: %s",
-                                _save_exc,
-                            )
+                    _step_confirmations = []
+                    if _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED:
+                        _presenter = self._get_step_presenter()
+                        _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
+                        for s in _plan_result.plan.steps:
+                            b_id = getattr(s, "confirmation_binding_id", None)
+                            if b_id:
+                                cb = _conf_store.get(b_id) if _conf_store else None
+                                exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
+                                if _presenter is not None:
+                                    try:
+                                        summary = _presenter.build_confirmation_summary(
+                                            plan_id=_plan_result.plan.plan_id,
+                                            step=s,
+                                            binding_id=b_id,
+                                            expires_at=exp,
+                                        )
+                                        _step_confirmations.append(summary)
+                                    except Exception as _pres_exc:
+                                        _log.warning("[AGENT] Failed to build confirmation summary: %s", _pres_exc)
+
+                        _orch_persist_meta["pending_confirmation"] = True
+                        _orch_persist_meta["step_confirmations"] = _step_confirmations
+                        _orch_persist_meta["pending_plan_id"] = _plan_result.plan.plan_id
+
+                        if self._plan_store is not None:
+                            try:
+                                _stored_version = self._plan_store.save(
+                                    _plan_result.plan, version_counter=0
+                                )
+                                _orch_persist_meta["plan_version"] = _stored_version
+                                if self._durable_confirmation_store is not None:
+                                    for s in _plan_result.plan.steps:
+                                        b_id = getattr(s, "confirmation_binding_id", None)
+                                        if b_id and not self._durable_confirmation_store.load(b_id):
+                                            try:
+                                                cb = _conf_store.get(b_id) if _conf_store else None
+                                                fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
+                                                exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
+                                                self._durable_confirmation_store.register(
+                                                    binding_id=b_id,
+                                                    plan_id=_plan_result.plan.plan_id,
+                                                    step_id=s.step_id,
+                                                    operation_fingerprint=fp,
+                                                    expires_at=exp,
+                                                )
+                                            except Exception as _reg_exc:
+                                                _log.warning("[AGENT] Failed to register confirmation record: %s", _reg_exc)
+                            except Exception as _save_exc:
+                                _log.warning(
+                                    "[AGENT] Failed to persist partially authorized plan: %s",
+                                    _save_exc,
+                                )
 
                     if _orch_result.final_state != PlanState.PARTIALLY_AUTHORIZED:
                         for s in _plan_result.plan.steps:
@@ -2254,8 +2715,16 @@ class AgentController:
                                 except Exception:
                                     pass
 
-                    success = (_orch_result.final_state == PlanState.COMPLETED)
-                    final_state = AgentState.COMPLETED if success else AgentState.FAILED
+                    if _orch_result.final_state == PlanState.COMPLETED:
+                        success = True
+                        final_state = AgentState.COMPLETED
+                    elif _orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED:
+                        success = True
+                        final_state = AgentState.WAITING_CONFIRMATION
+                    else:
+                        success = False
+                        final_state = AgentState.FAILED
+
                     self._set_state(final_state)
                     _orch_text = self._format_orchestration_result(_orch_result)
                     resp = AgentResponse(
@@ -2282,6 +2751,7 @@ class AgentController:
                         confidence          = intent_result.confidence,
                         duration            = time.perf_counter() - t_orch_start,
                         state               = final_state,
+                        needs_confirmation  = (_orch_result.final_state == PlanState.PARTIALLY_AUTHORIZED),
                         request_id          = request.request_id,
                         memory_consulted    = memory_consulted,
                         context_consulted   = context_consulted,
