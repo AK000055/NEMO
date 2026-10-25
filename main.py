@@ -345,6 +345,7 @@ class ORBITRuntime:
         self.capability_planner: Optional[Any] = None
         self.orchestration_engine: Optional[Any] = None
         self.plan_store: Optional[Any] = None
+        self.durable_confirmation_store: Optional[Any] = None
 
         try:
             from core.external_api.registry import ApiCatalogRegistry
@@ -460,6 +461,12 @@ class ORBITRuntime:
             if hasattr(self, "agent_controller") and self.agent_controller is not None:
                 if hasattr(self.agent_controller, "attach_plan_store"):
                     self.agent_controller.attach_plan_store(self.plan_store)
+
+            from core.durable_confirmation_store import DurableConfirmationStore
+            self.durable_confirmation_store = DurableConfirmationStore()
+            if hasattr(self, "agent_controller") and self.agent_controller is not None:
+                if hasattr(self.agent_controller, "attach_durable_confirmation_store"):
+                    self.agent_controller.attach_durable_confirmation_store(self.durable_confirmation_store)
         except Exception as _plan_exc:
             import logging as _planlog
             _planlog.getLogger("orbit.external_api").warning(
@@ -468,6 +475,7 @@ class ORBITRuntime:
             self.capability_planner = None
             self.orchestration_engine = None
             self.plan_store = None
+            self.durable_confirmation_store = None
 
         # ── Phase 13: User Intelligence & Personalization ────────────────────────
         # Local, deterministic, privacy-first learning engine.

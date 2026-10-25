@@ -562,6 +562,7 @@ class AgentController:
         require_confirmation_for:   Optional[set] = None,
         cognitive_engine:           Optional[Any] = None,  # CognitiveStrategyEngine
         api_capability_service:     Optional[Any] = None,  # Phase 23B
+        durable_confirmation_store: Optional[Any] = None,  # Phase 25D-1
     ) -> None:
         self._router    = intent_router
         self._decision  = decision_router
@@ -594,6 +595,8 @@ class AgentController:
         self._active_plan_locks: Dict[str, threading.Lock] = {}
         self._active_plan_locks_mutex: threading.Lock = threading.Lock()
         self._consumed_bindings: Set[str] = set()
+        # Phase 25D-1: Durable Confirmation Store
+        self._durable_confirmation_store: Optional[Any] = durable_confirmation_store
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -739,6 +742,10 @@ class AgentController:
     def attach_plan_store(self, store: Any) -> None:
         """Attach a PlanExecutionStore for durable plan state (Phase 25C-3)."""
         self._plan_store = store
+
+    def attach_durable_confirmation_store(self, store: Any) -> None:
+        """Attach a DurableConfirmationStore instance (Phase 25D-1)."""
+        self._durable_confirmation_store = store
 
     def _get_plan_lock(self, plan_id: str) -> threading.Lock:
         """Return or create a thread lock for the given plan_id (Phase 25C-4)."""
@@ -1305,6 +1312,7 @@ class AgentController:
             from core.external_api.orchestration_models import (
                 PlanState,
                 SideEffectClassification,
+                StepState,
             )
 
             _orch_handled = True
@@ -1384,8 +1392,15 @@ class AgentController:
                     PlanState.FAILED,
                     PlanState.CANCELLED,
                     PlanState.DEADLINE_EXHAUSTED,
+                    StepState.AMBIGUOUS,
+                    "ambiguous",
                 }
-                if _resumed_plan.state in _non_resumable:
+                from core.external_api.orchestration_models import StepState
+                if (
+                    _resumed_plan.state in _non_resumable
+                    or _resumed_plan.state != PlanState.PARTIALLY_AUTHORIZED
+                    or any(getattr(s, "state", None) == StepState.AMBIGUOUS for s in getattr(_resumed_plan, "steps", []))
+                ):
                     self._set_state(AgentState.FAILED)
                     _err_msg = f"Plan {_pending_plan_id} is not resumable (state: {_resumed_plan.state.value if hasattr(_resumed_plan.state, 'value') else str(_resumed_plan.state)})."
                     resp = AgentResponse(
@@ -1422,7 +1437,7 @@ class AgentController:
                 # Replay, expiration, and cancellation checks for confirmation bindings (Phase 25C-4)
                 _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
                 _req_binding_id = request.metadata.get("binding_id") if request.metadata else None
-                if _conf_store is not None:
+                if _conf_store is not None or self._durable_confirmation_store is not None:
                     _bindings_to_check = []
                     if _req_binding_id and _req_binding_id not in _bindings_to_check:
                         _bindings_to_check.append(_req_binding_id)
@@ -1432,7 +1447,10 @@ class AgentController:
                             _bindings_to_check.append(b_id)
 
                     for b_id in _bindings_to_check:
-                        if b_id in self._consumed_bindings:
+                        if b_id in self._consumed_bindings or (
+                            self._durable_confirmation_store is not None
+                            and self._durable_confirmation_store.is_consumed(b_id)
+                        ):
                             self._set_state(AgentState.FAILED)
                             _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
                             resp = AgentResponse(
@@ -1462,7 +1480,82 @@ class AgentController:
                             )
                             self._finalize(resp)
                             return resp
-                        cb = _conf_store.get(b_id)
+                        if self._durable_confirmation_store is not None:
+                            _matching_step = next(
+                                (s for s in _resumed_plan.steps if getattr(s, "confirmation_binding_id", None) == b_id),
+                                None,
+                            )
+                            _step_id = _matching_step.step_id if _matching_step else "unknown"
+                            _cb = _conf_store.get(b_id) if _conf_store else None
+                            if _cb is not None and getattr(_cb, "request_fingerprint", None):
+                                _fp = _cb.request_fingerprint
+                            elif _matching_step is not None:
+                                from core.external_api.confirmation_binding import compute_request_fingerprint
+                                _fp = compute_request_fingerprint(
+                                    method=_matching_step.method,
+                                    path=_matching_step.path,
+                                    params=_matching_step.query_params,
+                                    body=_matching_step.body,
+                                )
+                            else:
+                                _fp = ""
+
+                            from core.durable_confirmation_store import ConsumeOutcome
+                            _outcome = self._durable_confirmation_store.consume(
+                                binding_id=b_id,
+                                plan_id=_pending_plan_id,
+                                step_id=_step_id,
+                                operation_fingerprint=_fp,
+                            )
+                            if _outcome != ConsumeOutcome.CONSUMED:
+                                self._set_state(AgentState.FAILED)
+                                if _outcome == ConsumeOutcome.ALREADY_CONSUMED:
+                                    _status = "confirmation_replayed"
+                                    _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                                elif _outcome == ConsumeOutcome.EXPIRED:
+                                    _status = "confirmation_expired"
+                                    _err_msg = f"Confirmation binding '{b_id}' has expired."
+                                elif _outcome == ConsumeOutcome.CANCELLED:
+                                    _status = "confirmation_cancelled"
+                                    _err_msg = f"Confirmation binding '{b_id}' was cancelled."
+                                elif _outcome == ConsumeOutcome.STORAGE_ERROR:
+                                    _status = "storage_error"
+                                    _err_msg = f"Confirmation store storage error for binding '{b_id}'."
+                                else:
+                                    _status = "confirmation_validation_failed"
+                                    _err_msg = f"Confirmation validation failed for binding '{b_id}': {_outcome.value}."
+
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": _status,
+                                        "error": _err_msg,
+                                        "binding_id": b_id,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+                            else:
+                                self._consumed_bindings.add(b_id)
+
+                        cb = _conf_store.get(b_id) if _conf_store is not None else None
                         if cb is not None:
                             if cb.is_expired():
                                 self._set_state(AgentState.FAILED)
@@ -1656,6 +1749,24 @@ class AgentController:
                     try:
                         new_version = self._plan_store.update(_resumed_plan, expected_version=_stored_version)
                         _result_metadata = {"pending_plan_id": _pending_plan_id, "plan_version": new_version}
+                        if self._durable_confirmation_store is not None:
+                            _cs = getattr(self._orchestration_engine, "confirmation_store", None)
+                            for s in _resumed_plan.steps:
+                                b_id = getattr(s, "confirmation_binding_id", None)
+                                if b_id and not self._durable_confirmation_store.load(b_id):
+                                    try:
+                                        cb = _cs.get(b_id) if _cs else None
+                                        fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
+                                        exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
+                                        self._durable_confirmation_store.register(
+                                            binding_id=b_id,
+                                            plan_id=_pending_plan_id,
+                                            step_id=s.step_id,
+                                            operation_fingerprint=fp,
+                                            expires_at=exp,
+                                        )
+                                    except Exception:
+                                        pass
                     except Exception:
                         _result_metadata = {"pending_plan_id": _pending_plan_id}
                 else:
@@ -1663,8 +1774,18 @@ class AgentController:
                     for s in _resumed_plan.steps:
                         if getattr(s, "confirmation_binding_id", None):
                             self._consumed_bindings.add(s.confirmation_binding_id)
+                            if self._durable_confirmation_store is not None:
+                                try:
+                                    self._durable_confirmation_store.delete(s.confirmation_binding_id)
+                                except Exception:
+                                    pass
                     if _req_binding_id:
                         self._consumed_bindings.add(_req_binding_id)
+                        if self._durable_confirmation_store is not None:
+                            try:
+                                self._durable_confirmation_store.delete(_req_binding_id)
+                            except Exception:
+                                pass
                     try:
                         self._plan_store.delete(_pending_plan_id)
                     except Exception:
@@ -1969,6 +2090,86 @@ class AgentController:
 
                 # --- 7.7.6: Dispatch to OrchestrationEngine ---
                 else:
+                    if self._durable_confirmation_store is not None:
+                        from core.durable_confirmation_store import ConsumeOutcome
+                        for s in _plan_result.plan.steps:
+                            b_id = getattr(s, "confirmation_binding_id", None)
+                            if b_id:
+                                if b_id in self._consumed_bindings or self._durable_confirmation_store.is_consumed(b_id):
+                                    self._set_state(AgentState.FAILED)
+                                    _err_msg = f"Confirmation binding '{b_id}' has already been consumed."
+                                    resp = AgentResponse(
+                                        success             = False,
+                                        response            = _err_msg,
+                                        intent              = intent_result.intent,
+                                        decision            = decision_result.engine,
+                                        provider            = selected_provider,
+                                        execution_summary   = {
+                                            "status": "confirmation_replayed",
+                                            "error": _err_msg,
+                                            "binding_id": b_id,
+                                            "orchestration_executed": False,
+                                        },
+                                        confidence          = intent_result.confidence,
+                                        duration            = time.perf_counter() - t_orch_start,
+                                        state               = AgentState.FAILED,
+                                        request_id          = request.request_id,
+                                        memory_consulted    = memory_consulted,
+                                        context_consulted   = context_consulted,
+                                        cognitive_decision  = _cognitive_decision,
+                                        metadata            = {
+                                            **request.metadata,
+                                            "orchestration_rejected": True,
+                                            "reason": _err_msg,
+                                        },
+                                    )
+                                    self._finalize(resp)
+                                    return resp
+
+                                _cs = getattr(self._orchestration_engine, "confirmation_store", None)
+                                cb_obj = _cs.get(b_id) if _cs else None
+                                _fp = cb_obj.request_fingerprint if (cb_obj and getattr(cb_obj, "request_fingerprint", None)) else ""
+                                if not _fp:
+                                    from core.external_api.confirmation_binding import compute_request_fingerprint
+                                    _fp = compute_request_fingerprint(method=s.method, path=s.path, params=s.query_params, body=s.body)
+                                _outcome = self._durable_confirmation_store.consume(
+                                    binding_id=b_id,
+                                    plan_id=_plan_result.plan.plan_id,
+                                    step_id=s.step_id,
+                                    operation_fingerprint=_fp,
+                                )
+                                if _outcome != ConsumeOutcome.CONSUMED:
+                                    self._set_state(AgentState.FAILED)
+                                    _err_msg = f"Confirmation validation failed for binding '{b_id}': {_outcome.value}"
+                                    resp = AgentResponse(
+                                        success             = False,
+                                        response            = _err_msg,
+                                        intent              = intent_result.intent,
+                                        decision            = decision_result.engine,
+                                        provider            = selected_provider,
+                                        execution_summary   = {
+                                            "status": "confirmation_validation_failed",
+                                            "error": _err_msg,
+                                            "binding_id": b_id,
+                                            "orchestration_executed": False,
+                                        },
+                                        confidence          = intent_result.confidence,
+                                        duration            = time.perf_counter() - t_orch_start,
+                                        state               = AgentState.FAILED,
+                                        request_id          = request.request_id,
+                                        memory_consulted    = memory_consulted,
+                                        context_consulted   = context_consulted,
+                                        cognitive_decision  = _cognitive_decision,
+                                        metadata            = {
+                                            **request.metadata,
+                                            "orchestration_rejected": True,
+                                            "reason": _err_msg,
+                                        },
+                                    )
+                                    self._finalize(resp)
+                                    return resp
+                                self._consumed_bindings.add(b_id)
+
                     self._set_state(AgentState.EXECUTING)
                     _orch_result = None
                     try:
@@ -2019,6 +2220,24 @@ class AgentController:
                                 "pending_plan_id": _plan_result.plan.plan_id,
                                 "plan_version": _stored_version,
                             }
+                            if self._durable_confirmation_store is not None:
+                                _conf_store = getattr(self._orchestration_engine, "confirmation_store", None)
+                                for s in _plan_result.plan.steps:
+                                    b_id = getattr(s, "confirmation_binding_id", None)
+                                    if b_id and not self._durable_confirmation_store.load(b_id):
+                                        try:
+                                            cb = _conf_store.get(b_id) if _conf_store else None
+                                            fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
+                                            exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
+                                            self._durable_confirmation_store.register(
+                                                binding_id=b_id,
+                                                plan_id=_plan_result.plan.plan_id,
+                                                step_id=s.step_id,
+                                                operation_fingerprint=fp,
+                                                expires_at=exp,
+                                            )
+                                        except Exception as _reg_exc:
+                                            _log.warning("[AGENT] Failed to register confirmation record: %s", _reg_exc)
                         except Exception as _save_exc:
                             _log.warning(
                                 "[AGENT] Failed to persist partially authorized plan: %s",
@@ -2029,6 +2248,11 @@ class AgentController:
                         for s in _plan_result.plan.steps:
                             if getattr(s, "confirmation_binding_id", None):
                                 self._consumed_bindings.add(s.confirmation_binding_id)
+                            if self._durable_confirmation_store is not None:
+                                try:
+                                    self._durable_confirmation_store.delete(s.confirmation_binding_id)
+                                except Exception:
+                                    pass
 
                     success = (_orch_result.final_state == PlanState.COMPLETED)
                     final_state = AgentState.COMPLETED if success else AgentState.FAILED
