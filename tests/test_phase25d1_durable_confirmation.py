@@ -500,7 +500,8 @@ def test_atomic_file_write_durability(tmp_path: Path):
     store.register("atomic-b1", "p-1", "s-1", "fp-1")
     store.consume("atomic-b1", "p-1", "s-1", "fp-1")
 
-    files = list(tmp_path.iterdir())
+    # Exclude persistent .lock files retained under Phase 25D-3 concurrency hardening
+    files = [f for f in tmp_path.iterdir() if not f.name.endswith(".lock")]
     assert len(files) == 1
     assert files[0].name == "atomic-b1.json"
 

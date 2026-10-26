@@ -1,38 +1,66 @@
 """
 core/durable_confirmation_store.py
 ===================================
-NEMO Phase 25D-1 — Durable Confirmation Replay Protection
+NEMO Phase 25D-3 — Durable Confirmation Concurrency Hardening
 
 Persists confirmation records to disk as individual versioned JSON files
-so that a confirmation cannot be reused after a process restart or
-orchestration resume.
+with cross-process advisory file locking and tombstone retirement markers
+so that confirmation single-use guarantees cannot be breached by concurrent
+processes or across process restarts.
 
 CONCURRENCY & PROCESS MODEL:
-  1. Durable confirmation consumption is designed for the current single-process,
-     multi-threaded NEMO runtime.
-  2. A threading.Lock serializes operations sharing the same store instance.
-  3. Atomic file replacement (os.replace) protects against partially written
-     records, but does NOT make cross-process read-modify-write atomic.
-  4. Multiple independent store instances or processes sharing the same data
-     directory are not supported for concurrent consumption.
-  5. OS-level locking or another cross-process atomicity mechanism is required
-     before multi-process deployment.
+  1. Durable confirmation consumption supports multi-process and multi-threaded
+     NEMO runtime configurations.
+  2. In-process concurrency is serialized by a threading.Lock instance.
+  3. Cross-process concurrency is enforced via per-binding exclusive file locking:
+     - On Windows: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1) on byte range [0, 1).
+     - On POSIX: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB).
+  4. Lock files are placed in data/confirmation_records/<binding_id>.lock.
+     Lock acquisition includes a deadline timeout (default 5.0 seconds).
+     Lock files are intentionally retained as stable 0-byte files (not deleted
+     during active operations) to prevent POSIX inode-recycling race conditions.
+     Each binding creates one .lock file on first use. Call prune_lock_files()
+     during idle maintenance to reclaim disk space (one 0-byte file per
+     historical binding). Unclosed lock handles are automatically reclaimed
+     by the OS kernel on process exit or abnormal termination.
+  5. Supported filesystems: Local NTFS (Windows), ext4/ext3, XFS, btrfs (Linux),
+     APFS (macOS).
+     Unsupported filesystems: Remote network filesystems (NFS, SMB/CIFS, WebDAV)
+     or distributed storage without POSIX/NTFS byte-range lock semantics.
 
-SECURITY PURPOSE & INVARIANTS:
-  - In-memory replay protection (_consumed_bindings) is insufficient across
-    process restarts.
-  - Durable confirmation records guarantee single-use consumption semantics
-    across crashes or restarts within the supported single-process runtime model.
-  - CONFIRMATION_NEVER_IN_LLM_CONTEXT: Confirmation tokens and sensitive
-    lifecycle states are never injected into LLM context prompts.
-  - CONFIRMATION_TOKENS_NEVER_IN_LOGS: Confirmation tokens and auth material
-    are sanitized and never written to logs or audit traces.
+RETIREMENT RECORDS & REPLAY PROTECTION:
+  - When a confirmation binding is deleted or cancelled (terminal states), a minimal
+    tombstone marker (<binding_id>.retired) is written.
+  - Re-registration of a retired binding_id is strictly blocked within the tombstone
+    retention window (default 7 days / 604,800 seconds).
+  - After prune_retired() removes a tombstone, the same binding ID may be registered
+    again if a new plan generates the same UUID (extremely unlikely given UUIDv4
+    entropy, but technically possible).
+  - This protection is bounded, not permanent.
+  - Any re-registration requires full new user confirmation, fresh fingerprint,
+    and policy re-evaluation — it does not inherit prior authorization.
+  - Retirement markers contain strictly non-secret lifecycle metadata and never
+    contain credentials, tokens, or operation parameter fingerprints.
+  - Bounded retention is supported via prune_retired(max_age_seconds).
+
+SECURITY INVARIANTS:
+  - CONFIRMATION_NEVER_IN_LLM_CONTEXT: Confirmation tokens and sensitive lifecycle
+    states are never injected into LLM context prompts.
+  - CONFIRMATION_TOKENS_NEVER_IN_LOGS: Confirmation tokens and auth material are
+    sanitized and never written to logs or audit traces.
   - PERSISTED_RECORD_IS_NOT_PERMANENT_AUTHORIZATION: Persisted records are
     cryptographic-style bindings and single-use consume gates; they do NOT
     grant perpetual authority. Expiry, cancellation, and fingerprint matching
     are always re-evaluated at consume time.
   - CREDENTIAL_MATERIAL_NEVER_PERSISTED: Credentials, auth headers, access
     tokens, and API response bodies are NEVER written to confirmation files.
+  - RETIREMENT_PREVENTS_ID_REUSE_WITHIN_RETENTION_WINDOW: Deleting or cancelling
+    a confirmation creates a durable tombstone preventing binding ID recycling
+    within the tombstone retention window (default 7 days / 604,800s). Re-registration
+    after tombstone pruning requires full new user confirmation, fresh fingerprint,
+    and policy re-evaluation.
+  - RETIREMENT_RECORDS_NEVER_CONTAIN_SECRETS: Retirement records store only
+    lifecycle timestamps and state enums.
 """
 
 from __future__ import annotations
@@ -41,13 +69,15 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # =============================================================================
 # Security Invariants & Module Constants
@@ -56,7 +86,12 @@ from typing import Any, Dict, List, Optional, Tuple
 CONFIRMATION_NEVER_IN_LLM_CONTEXT: bool = True
 CONFIRMATION_TOKENS_NEVER_IN_LOGS: bool = True
 SCHEMA_VERSION: str = "25d1"
+RETIREMENT_SCHEMA_VERSION: str = "25d3"
 DEFAULT_CONFIRMATION_TTL_SECONDS: float = 300.0
+DEFAULT_LOCK_TIMEOUT_SECONDS: float = 5.0
+RETIREMENT_PREVENTS_ID_REUSE_WITHIN_RETENTION_WINDOW: bool = True
+RETIREMENT_PREVENTS_ID_REUSE: bool = RETIREMENT_PREVENTS_ID_REUSE_WITHIN_RETENTION_WINDOW  # Backward-compatibility alias
+RETIREMENT_RECORDS_NEVER_CONTAIN_SECRETS: bool = True
 
 _log = logging.getLogger("orbit.durable_confirmation_store")
 
@@ -182,10 +217,16 @@ class DurableConfirmationStore:
     Filesystem-backed durable store for confirmation lifecycle tracking and replay prevention.
 
     Storage directory: data/confirmation_records/
-    File naming: <binding_id>.json
-    Concurrency: threading.Lock() serializes access within a single process.
-        Atomic os.replace prevents partial writes but does not provide cross-process
-        concurrency control.
+    Record naming: <binding_id>.json
+    Lock naming: <binding_id>.lock
+    Retirement naming: <binding_id>.retired
+
+    Concurrency:
+        - threading.Lock() serializes access within a single store instance / thread.
+        - Per-binding file lock (_acquire_binding_lock) serializes cross-process access
+          using msvcrt.locking on Windows and fcntl.flock on POSIX.
+        - Atomic os.replace prevents partial writes.
+        - Tombstone .retired records prevent ID recycling after deletion.
     """
 
     VERSION = SCHEMA_VERSION
@@ -195,6 +236,7 @@ class DurableConfirmationStore:
         self,
         data_dir: Optional[Path | str] = None,
         default_ttl: float = DEFAULT_CONFIRMATION_TTL_SECONDS,
+        lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     ) -> None:
         if data_dir is not None:
             self.data_dir = Path(data_dir).resolve()
@@ -204,6 +246,7 @@ class DurableConfirmationStore:
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.default_ttl = default_ttl
+        self.lock_timeout = lock_timeout
         self._lock = threading.Lock()
 
     def _validate_binding_id(self, binding_id: str) -> None:
@@ -217,9 +260,101 @@ class DurableConfirmationStore:
             raise ValueError(f"Invalid binding_id format: {binding_id!r}")
 
     def _binding_path(self, binding_id: str) -> Path:
-        """Return canonical path for a binding_id."""
+        """Return canonical path for a binding_id record."""
         self._validate_binding_id(binding_id)
         return self.data_dir / f"{binding_id}.json"
+
+    def _binding_lock_path(self, binding_id: str) -> Path:
+        """Return canonical path for a binding_id lock file."""
+        self._validate_binding_id(binding_id)
+        return self.data_dir / f"{binding_id}.lock"
+
+    def _retired_path(self, binding_id: str) -> Path:
+        """Return canonical path for a binding_id retirement tombstone."""
+        self._validate_binding_id(binding_id)
+        return self.data_dir / f"{binding_id}.retired"
+
+    @contextmanager
+    def _acquire_binding_lock(
+        self,
+        binding_id: str,
+        timeout: Optional[float] = None,
+    ) -> Iterator[None]:
+        """
+        Acquire an exclusive cross-process lock for a single binding.
+        Uses msvcrt.locking on Windows, fcntl.flock on POSIX.
+        Lock file: data/confirmation_records/<binding_id>.lock
+
+        Lock files are intentionally retained as stable 0-byte files (not unlinked
+        during active operations) to prevent inode-recycling race conditions on POSIX.
+        Each binding creates one .lock file on first use. Call prune_lock_files()
+        during idle maintenance to reclaim disk space.
+
+        Raises:
+            TimeoutError: if lock cannot be acquired within timeout seconds
+            OSError: if the lock file cannot be opened or locked
+
+        Always releases the lock on exit, including on exception or process termination.
+        """
+        self._validate_binding_id(binding_id)
+        lock_path = self._binding_lock_path(binding_id)
+        to = timeout if timeout is not None else self.lock_timeout
+
+        lock_fd = open(lock_path, "a+b")
+        acquired = False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                deadline = time.monotonic() + to
+                while True:
+                    try:
+                        lock_fd.seek(0)
+                        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {to:.1f}s waiting for lock on {binding_id}"
+                            )
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                deadline = time.monotonic() + to
+                while True:
+                    try:
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except (BlockingIOError, OSError):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {to:.1f}s waiting for lock on {binding_id}"
+                            )
+                        time.sleep(0.01)
+            yield
+        finally:
+            if acquired:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        lock_fd.seek(0)
+                        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                lock_fd.close()
+            except Exception:
+                pass
+            # Lock file is intentionally retained to avoid inode recycling races on POSIX.
+            # Cleaned via prune_lock_files() during idle maintenance windows.
 
     def register(
         self,
@@ -232,10 +367,10 @@ class DurableConfirmationStore:
         ttl_seconds: Optional[float] = None,
     ) -> bool:
         """
-        Register a new confirmation record.
+        Register a new confirmation record under cross-process lock.
 
-        Fails if binding_id already exists (does not silently overwrite).
-        Raises ValueError if binding_id already registered or malformed.
+        Fails if binding_id is already registered or has been retired.
+        Raises ValueError if binding_id already registered, retired, or malformed.
         """
         self._validate_binding_id(binding_id)
         now = created_at if created_at is not None else time.time()
@@ -255,16 +390,29 @@ class DurableConfirmationStore:
         )
 
         path = self._binding_path(binding_id)
+        retired_path = self._retired_path(binding_id)
         with self._lock:
-            if path.exists():
-                raise ValueError(
-                    f"Confirmation binding {binding_id!r} is already registered."
-                )
-            try:
-                _atomic_write(path, record.to_dict())
-            except Exception as exc:
-                _log.error("[DURABLE_CONFIRM] Failed to write record for %r: %s", binding_id, exc)
-                raise
+            with self._acquire_binding_lock(binding_id):
+                if retired_path.exists():
+                    try:
+                        with open(retired_path, "r", encoding="utf-8") as rf:
+                            json.load(rf)
+                    except Exception as exc:
+                        raise ValueError(
+                            f"Binding {binding_id!r} has a corrupt retirement record and cannot be registered: {exc}"
+                        ) from exc
+                    raise ValueError(
+                        f"Binding '{binding_id}' has been retired and cannot be re-registered"
+                    )
+                if path.exists():
+                    raise ValueError(
+                        f"Confirmation binding {binding_id!r} is already registered."
+                    )
+                try:
+                    _atomic_write(path, record.to_dict())
+                except Exception as exc:
+                    _log.error("[DURABLE_CONFIRM] Failed to write record for %r: %s", binding_id, exc)
+                    raise
         return True
 
     def consume(
@@ -276,11 +424,11 @@ class DurableConfirmationStore:
         current_time: Optional[float] = None,
     ) -> ConsumeOutcome:
         """
-        Atomically consume a confirmation binding.
+        Atomically consume a confirmation binding protected by cross-process file lock.
 
         Enforces all verification rules:
           - UNKNOWN_BINDING if record does not exist
-          - STORAGE_ERROR if record file is corrupted or schema version mismatch
+          - STORAGE_ERROR if record file is corrupted, schema version mismatch, or lock timeout
           - ALREADY_CONSUMED if previously consumed
           - CANCELLED if cancelled_at is set
           - EXPIRED if expires_at in the past
@@ -294,142 +442,183 @@ class DurableConfirmationStore:
         except ValueError:
             return ConsumeOutcome.UNKNOWN_BINDING
 
-        with self._lock:
-            if not path.is_file():
-                return ConsumeOutcome.UNKNOWN_BINDING
+        try:
+            with self._lock:
+                with self._acquire_binding_lock(binding_id):
+                    if not path.is_file():
+                        return ConsumeOutcome.UNKNOWN_BINDING
 
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (json.JSONDecodeError, OSError) as exc:
-                _log.warning("[DURABLE_CONFIRM] Failed to read record for %r: %s", binding_id, exc)
-                return ConsumeOutcome.STORAGE_ERROR
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                    except (json.JSONDecodeError, OSError) as exc:
+                        _log.warning("[DURABLE_CONFIRM] Failed to read record for %r: %s", binding_id, exc)
+                        return ConsumeOutcome.STORAGE_ERROR
 
-            if not isinstance(data, dict):
-                return ConsumeOutcome.STORAGE_ERROR
+                    if not isinstance(data, dict):
+                        return ConsumeOutcome.STORAGE_ERROR
 
-            # Schema version check
-            version = data.get("version") or data.get("schema_version")
-            if version != self.VERSION:
-                _log.warning(
-                    "[DURABLE_CONFIRM] Schema version mismatch for %r: expected %s, got %s",
-                    binding_id, self.VERSION, version,
-                )
-                return ConsumeOutcome.STORAGE_ERROR
+                    # Schema version check
+                    version = data.get("version") or data.get("schema_version")
+                    if version != self.VERSION:
+                        _log.warning(
+                            "[DURABLE_CONFIRM] Schema version mismatch for %r: expected %s, got %s",
+                            binding_id, self.VERSION, version,
+                        )
+                        return ConsumeOutcome.STORAGE_ERROR
 
-            # Verify required fields
-            required_fields = (
-                "binding_id",
-                "plan_id",
-                "step_id",
-                "operation_fingerprint",
-                "created_at",
-                "expires_at",
-            )
-            for rf in required_fields:
-                if rf not in data:
-                    _log.warning("[DURABLE_CONFIRM] Missing field %r in record %r", rf, binding_id)
-                    return ConsumeOutcome.STORAGE_ERROR
+                    # Verify required fields
+                    required_fields = (
+                        "binding_id",
+                        "plan_id",
+                        "step_id",
+                        "operation_fingerprint",
+                        "created_at",
+                        "expires_at",
+                    )
+                    for rf in required_fields:
+                        if rf not in data:
+                            _log.warning("[DURABLE_CONFIRM] Missing field %r in record %r", rf, binding_id)
+                            return ConsumeOutcome.STORAGE_ERROR
 
-            # Replay check (already consumed)
-            if data.get("consumed_at") is not None:
-                return ConsumeOutcome.ALREADY_CONSUMED
+                    # Replay check (already consumed)
+                    if data.get("consumed_at") is not None:
+                        return ConsumeOutcome.ALREADY_CONSUMED
 
-            # Cancellation check
-            if data.get("cancelled_at") is not None:
-                return ConsumeOutcome.CANCELLED
+                    # Cancellation check
+                    if data.get("cancelled_at") is not None:
+                        return ConsumeOutcome.CANCELLED
 
-            # Expiration check
-            now = current_time if current_time is not None else time.time()
-            try:
-                expires_at = float(data["expires_at"])
-            except (TypeError, ValueError):
-                return ConsumeOutcome.STORAGE_ERROR
+                    # Expiration check
+                    now = current_time if current_time is not None else time.time()
+                    try:
+                        expires_at = float(data["expires_at"])
+                    except (TypeError, ValueError):
+                        return ConsumeOutcome.STORAGE_ERROR
 
-            if now > expires_at:
-                return ConsumeOutcome.EXPIRED
+                    if now > expires_at:
+                        return ConsumeOutcome.EXPIRED
 
-            # Plan and step bound check
-            if data.get("plan_id") != plan_id or data.get("step_id") != step_id:
-                _log.warning(
-                    "[DURABLE_CONFIRM] Plan/step mismatch for %r: record has (%s, %s), caller passed (%s, %s)",
-                    binding_id, data.get("plan_id"), data.get("step_id"), plan_id, step_id,
-                )
-                return ConsumeOutcome.PLAN_STEP_MISMATCH
+                    # Plan and step bound check
+                    if data.get("plan_id") != plan_id or data.get("step_id") != step_id:
+                        _log.warning(
+                            "[DURABLE_CONFIRM] Plan/step mismatch for %r: record has (%s, %s), caller passed (%s, %s)",
+                            binding_id, data.get("plan_id"), data.get("step_id"), plan_id, step_id,
+                        )
+                        return ConsumeOutcome.PLAN_STEP_MISMATCH
 
-            # Operation fingerprint check
-            if data.get("operation_fingerprint") != operation_fingerprint:
-                _log.warning(
-                    "[DURABLE_CONFIRM] Fingerprint mismatch for %r: record has %s, caller passed %s",
-                    binding_id,
-                    str(data.get("operation_fingerprint"))[:12],
-                    str(operation_fingerprint)[:12],
-                )
-                return ConsumeOutcome.FINGERPRINT_MISMATCH
+                    # Operation fingerprint check
+                    if data.get("operation_fingerprint") != operation_fingerprint:
+                        _log.warning(
+                            "[DURABLE_CONFIRM] Fingerprint mismatch for %r: record has %s, caller passed %s",
+                            binding_id,
+                            str(data.get("operation_fingerprint"))[:12],
+                            str(operation_fingerprint)[:12],
+                        )
+                        return ConsumeOutcome.FINGERPRINT_MISMATCH
 
-            # Mark consumed and atomically update on disk
-            data["consumed_at"] = now
-            try:
-                _atomic_write(path, data)
-            except Exception as write_exc:
-                _log.error(
-                    "[DURABLE_CONFIRM] Storage write error during consume for %r: %s",
-                    binding_id, write_exc,
-                )
-                return ConsumeOutcome.STORAGE_ERROR
+                    # Mark consumed and atomically update on disk
+                    data["consumed_at"] = now
+                    try:
+                        _atomic_write(path, data)
+                    except Exception as write_exc:
+                        _log.error(
+                            "[DURABLE_CONFIRM] Storage write error during consume for %r: %s",
+                            binding_id, write_exc,
+                        )
+                        return ConsumeOutcome.STORAGE_ERROR
 
-            _log.info("[DURABLE_CONFIRM] Successfully consumed binding %r for plan=%s step=%s", binding_id, plan_id, step_id)
-            return ConsumeOutcome.CONSUMED
+                    _log.info("[DURABLE_CONFIRM] Successfully consumed binding %r for plan=%s step=%s", binding_id, plan_id, step_id)
+                    return ConsumeOutcome.CONSUMED
+        except (TimeoutError, OSError) as exc:
+            _log.error("[DURABLE_CONFIRM] Lock acquisition failed during consume for %r: %s", binding_id, exc)
+            return ConsumeOutcome.STORAGE_ERROR
 
     def cancel(self, binding_id: str, current_time: Optional[float] = None) -> bool:
         """
-        Mark confirmation binding as cancelled.
+        Mark confirmation binding as cancelled under cross-process lock.
 
+        Atomically updates the .json record with cancelled_at and writes a
+        durable retirement tombstone (<binding_id>.retired) with final_state='cancelled'.
         Idempotent: if already cancelled, returns True without error.
         Returns False if record does not exist or storage failure occurs.
         """
         try:
             self._validate_binding_id(binding_id)
             path = self._binding_path(binding_id)
+            retired_path = self._retired_path(binding_id)
         except ValueError:
             return False
 
-        with self._lock:
-            if not path.is_file():
-                return False
+        try:
+            with self._lock:
+                with self._acquire_binding_lock(binding_id):
+                    if not path.is_file():
+                        return False
 
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                return False
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                    except (json.JSONDecodeError, OSError):
+                        return False
 
-            if not isinstance(data, dict):
-                return False
+                    if not isinstance(data, dict):
+                        return False
 
-            version = data.get("version") or data.get("schema_version")
-            if version != self.VERSION:
-                return False
+                    version = data.get("version") or data.get("schema_version")
+                    if version != self.VERSION:
+                        return False
 
-            if data.get("consumed_at") is not None:
-                return False  # Cannot cancel already consumed binding
+                    if data.get("consumed_at") is not None:
+                        return False  # Cannot cancel already consumed binding
 
-            if data.get("cancelled_at") is not None:
-                return True  # Idempotent
+                    now = current_time if current_time is not None else time.time()
+                    retirement_record = {
+                        "binding_id": binding_id,
+                        "plan_id": str(data.get("plan_id", "")),
+                        "step_id": str(data.get("step_id", "")),
+                        "final_state": "cancelled",
+                        "consumed_at": None,
+                        "cancelled_at": float(data.get("cancelled_at") or now),
+                        "retired_at": now,
+                        "schema_version": RETIREMENT_SCHEMA_VERSION,
+                    }
 
-            now = current_time if current_time is not None else time.time()
-            data["cancelled_at"] = now
-            try:
-                _atomic_write(path, data)
-                return True
-            except Exception as exc:
-                _log.error("[DURABLE_CONFIRM] Failed to write cancelled state for %r: %s", binding_id, exc)
-                return False
+                    if data.get("cancelled_at") is not None:
+                        # Idempotent: ensure tombstone exists even if previously cancelled
+                        if not retired_path.exists():
+                            try:
+                                _atomic_write(retired_path, retirement_record)
+                            except Exception:
+                                pass
+                        return True
+
+                    data["cancelled_at"] = now
+                    try:
+                        _atomic_write(path, data)
+                        _atomic_write(retired_path, retirement_record)
+                        return True
+                    except Exception as exc:
+                        _log.error("[DURABLE_CONFIRM] Failed to write cancelled/retired state for %r: %s", binding_id, exc)
+                        return False
+        except (TimeoutError, OSError):
+            return False
 
     def is_consumed(self, binding_id: str) -> bool:
         """Check if a binding has been consumed without modifying it."""
         rec = self.load(binding_id)
         return rec is not None and rec.is_consumed
+
+    def is_retired(self, binding_id: str) -> bool:
+        """Check if a binding has been retired."""
+        try:
+            self._validate_binding_id(binding_id)
+            path = self._retired_path(binding_id)
+        except ValueError:
+            return False
+
+        with self._lock:
+            return path.is_file()
 
     def load(self, binding_id: str) -> Optional[ConfirmationRecord]:
         """
@@ -463,28 +652,70 @@ class DurableConfirmationStore:
                 _log.warning("[DURABLE_CONFIRM] Failed to parse record for %r: %s", binding_id, exc)
                 return None
 
-    def delete(self, binding_id: str) -> bool:
+    def delete(self, binding_id: str, current_time: Optional[float] = None) -> bool:
         """
-        Remove the confirmation record file.
+        Remove confirmation record file and write durable retirement tombstone.
 
         Called on terminal plan states (COMPLETED/FAILED/CANCELLED/DEADLINE_EXHAUSTED).
-        Returns True if deleted or did not exist, False on OS error.
+        Returns True if deleted and retired, False if record does not exist or OS error.
         """
         try:
             self._validate_binding_id(binding_id)
             path = self._binding_path(binding_id)
+            retired_path = self._retired_path(binding_id)
         except ValueError:
             return False
 
-        with self._lock:
-            try:
-                if path.is_file():
-                    path.unlink()
-                    return True
-                return False
-            except OSError as exc:
-                _log.warning("[DURABLE_CONFIRM] Failed to delete record for %r: %s", binding_id, exc)
-                return False
+        try:
+            with self._lock:
+                with self._acquire_binding_lock(binding_id):
+                    if not path.is_file():
+                        return False
+
+                    data: Dict[str, Any] = {}
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            data = loaded
+                    except Exception:
+                        pass
+
+                    # Determine final_state
+                    consumed_at = data.get("consumed_at")
+                    cancelled_at = data.get("cancelled_at")
+                    if consumed_at is not None:
+                        final_state = "consumed"
+                    elif cancelled_at is not None:
+                        final_state = "cancelled"
+                    else:
+                        final_state = "expired"
+
+                    now = current_time if current_time is not None else time.time()
+                    retirement_record = {
+                        "binding_id": binding_id,
+                        "plan_id": str(data.get("plan_id", "")),
+                        "step_id": str(data.get("step_id", "")),
+                        "final_state": final_state,
+                        "consumed_at": consumed_at,
+                        "cancelled_at": cancelled_at,
+                        "retired_at": now,
+                        "schema_version": RETIREMENT_SCHEMA_VERSION,
+                    }
+
+                    try:
+                        _atomic_write(retired_path, retirement_record)
+                        path.unlink()
+                        return True
+                    except OSError as exc:
+                        _log.warning(
+                            "[DURABLE_CONFIRM] Failed to delete/retire record for %r: %s",
+                            binding_id,
+                            exc,
+                        )
+                        return False
+        except (TimeoutError, OSError):
+            return False
 
     def prune_expired(
         self,
@@ -494,6 +725,9 @@ class DurableConfirmationStore:
         """
         Lazily remove expired confirmation records older than max_age_seconds.
 
+        For each expired record, writes a .retired tombstone (final_state='expired'
+        or 'cancelled') before removing the .json file, unless a tombstone already exists.
+
         Returns count of removed record files.
         """
         now = current_time if current_time is not None else time.time()
@@ -501,7 +735,13 @@ class DurableConfirmationStore:
         with self._lock:
             if not self.data_dir.exists():
                 return 0
-            for entry in self.data_dir.glob("*.json"):
+            for entry in list(self.data_dir.glob("*.json")):
+                try:
+                    binding_id = entry.stem
+                    self._validate_binding_id(binding_id)
+                except ValueError:
+                    continue
+
                 try:
                     with open(entry, "r", encoding="utf-8") as f:
                         data = json.load(f)
@@ -509,8 +749,96 @@ class DurableConfirmationStore:
                         continue  # Retain consumed records for replay audit
                     expires_at = float(data.get("expires_at", 0.0))
                     if now > (expires_at + max_age_seconds):
+                        with self._acquire_binding_lock(binding_id, timeout=1.0):
+                            if not entry.exists():
+                                continue
+                            retired_path = self._retired_path(binding_id)
+                            if not retired_path.exists():
+                                cancelled_at = data.get("cancelled_at")
+                                final_state = "cancelled" if cancelled_at is not None else "expired"
+                                retirement_record = {
+                                    "binding_id": binding_id,
+                                    "plan_id": str(data.get("plan_id", "")),
+                                    "step_id": str(data.get("step_id", "")),
+                                    "final_state": final_state,
+                                    "consumed_at": None,
+                                    "cancelled_at": cancelled_at,
+                                    "retired_at": now,
+                                    "schema_version": RETIREMENT_SCHEMA_VERSION,
+                                }
+                                _atomic_write(retired_path, retirement_record)
+                            entry.unlink()
+                            removed += 1
+                except Exception:
+                    continue
+        return removed
+
+    def prune_lock_files(
+        self,
+        older_than_seconds: float = 86400.0,
+        current_time: Optional[float] = None,
+    ) -> int:
+        """
+        Remove stale lock files (.lock) older than older_than_seconds.
+
+        MAINTENANCE OPERATION ONLY:
+        This method MUST NOT be called concurrently with active confirmation operations.
+        Lock files are retained as stable 0-byte files during active operations to prevent
+        inode-recycling race conditions on POSIX. Call this method only during dedicated
+        idle maintenance windows when no confirmation dispatches or registrations are active.
+
+        Disk implication: One 0-byte .lock file is retained per historical binding until
+        pruned by this method during maintenance.
+
+        Returns count of removed .lock files.
+        """
+        now = current_time if current_time is not None else time.time()
+        removed = 0
+        with self._lock:
+            if not self.data_dir.exists():
+                return 0
+            for entry in list(self.data_dir.glob("*.lock")):
+                try:
+                    mtime = entry.stat().st_mtime
+                    if now >= (mtime + older_than_seconds):
                         entry.unlink()
                         removed += 1
-                except Exception:
+                except OSError:
+                    continue
+        return removed
+
+    def prune_retired(
+        self,
+        max_age_seconds: float = 7 * 86400.0,
+        current_time: Optional[float] = None,
+    ) -> int:
+        """
+        Remove retired tombstone records older than max_age_seconds.
+
+        Returns count of removed retirement files.
+        """
+        now = current_time if current_time is not None else time.time()
+        removed = 0
+        with self._lock:
+            if not self.data_dir.exists():
+                return 0
+            for entry in self.data_dir.glob("*.retired"):
+                try:
+                    retired_at: Optional[float] = None
+                    try:
+                        with open(entry, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict) and "retired_at" in data:
+                            retired_at = float(data["retired_at"])
+                    except Exception:
+                        pass
+
+                    if retired_at is None:
+                        retired_at = entry.stat().st_mtime
+
+                    if now > (retired_at + max_age_seconds):
+                        entry.unlink()
+                        removed += 1
+                except OSError:
                     continue
         return removed
