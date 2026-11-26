@@ -272,9 +272,22 @@ def test_planner_receives_correct_dependencies(runtime):
 
 
 def test_orchestration_engine_receives_correct_dependencies(runtime):
-    """Test 4: OrchestrationEngine receives existing runtime dependencies."""
+    """Test 4: OrchestrationEngine receives existing runtime dependencies.
+
+    Phase 25D-4D: execution_engine may be a DispatchIntentEngine wrapper.
+    We verify that the underlying real engine is the correct instance.
+    """
     engine = runtime.orchestration_engine
-    assert engine.execution_engine is runtime.api_execution_engine
+    # Phase 25D-4D: execution_engine may be wrapped in DispatchIntentEngine.
+    # Accept either the real engine directly or a wrapper whose _real_engine
+    # is the expected instance.
+    actual_exec = engine.execution_engine
+    real_exec = getattr(actual_exec, "_real_engine", actual_exec)
+    assert real_exec is runtime.api_execution_engine, (
+        f"Expected runtime.api_execution_engine to be the real execution engine"
+        f" (possibly wrapped by DispatchIntentEngine), "
+        f"got {type(actual_exec).__name__} wrapping {type(real_exec).__name__}"
+    )
     assert engine.policy_engine is runtime.api_policy_engine
     assert engine.confirmation_store is runtime.confirmation_store
     assert engine.credential_manager is runtime.credential_manager
@@ -295,7 +308,13 @@ def test_no_duplicate_service_instances(runtime):
     assert planner_service is runtime.api_capability_service
 
     engine = runtime.orchestration_engine
-    assert engine.execution_engine is runtime.api_execution_engine
+    # Phase 25D-4D: execution_engine may be wrapped in DispatchIntentEngine.
+    actual_exec = engine.execution_engine
+    real_exec = getattr(actual_exec, "_real_engine", actual_exec)
+    assert real_exec is runtime.api_execution_engine, (
+        f"No duplicate: expected same api_execution_engine instance inside wrapper, "
+        f"got {type(actual_exec).__name__} -> {type(real_exec).__name__}"
+    )
     assert engine.policy_engine is runtime.api_policy_engine
     assert engine.confirmation_store is runtime.confirmation_store
     assert engine.credential_manager is runtime.credential_manager

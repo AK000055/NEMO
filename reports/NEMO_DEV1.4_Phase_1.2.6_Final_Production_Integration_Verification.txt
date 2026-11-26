@@ -1,0 +1,1258 @@
+================================================================================
+  NEMO DEV-1.4 — Phase 1.2.6 Final Production Integration and
+                 Configuration Failure Verification
+================================================================================
+
+  Document ID     : NEMO-DEV-1.4-P1.2.6
+  Version         : 1.0
+  Date            : 2026-11-14
+  Project         : NEMO (ORBIT Autonomous Agent)
+  Repository      : C:\Users\LENOVO\orbit
+  Branch          : vision-v2
+  HEAD            : e489b173b772a0dcc41738d377d782706a79910b
+  ECC             : 2.2.3 — six project-local engineering skills installed
+  Classification  : READ-ONLY ARCHITECTURE AMENDMENT
+  Supersedes      : NEMO-DEV-1.4-P1.2.5 Final Security Closure Amendment
+  Prepared by     : Independent Architecture and Security Review (Opus)
+
+================================================================================
+
+
+TABLE OF CONTENTS
+─────────────────
+
+  1.  Executive Verdict
+  2.  Repository Preflight
+  3.  P5-2 — Production Runtime Integration Test Design
+  4.  Shared Audit Factory Signature Verification
+  5.  C5-2 — Fail Closed on Malformed JSON Configuration
+  6.  RPT-1 — Repository-State Reporting Correction
+  7.  Retained Decisions (Phase 1.2.5 and Prior)
+  8.  Updated PRE-1 Through PRE-6 Closure Matrix
+  9.  Final Per-File Test Inventory
+  10. Test Accounting Reconciliation
+  11. Residual Security Risks
+  12. Independent Acceptance Checklist
+  13. Final Readiness Verdict
+
+
+================================================================================
+1. EXECUTIVE VERDICT
+================================================================================
+
+This amendment resolves the three remaining findings from the
+independent review of Phase 1.2.5:
+
+  ┌─────────┬────────────────────────────────────────────────────┬──────────┬────────────┐
+  │ Finding │ Summary                                            │ Severity │ Status     │
+  ├─────────┼────────────────────────────────────────────────────┼──────────┼────────────┤
+  │ P5-2    │ Integration test redesigned to exercise actual     │ HIGH     │ CORRECTED  │
+  │         │ ORBITRuntime.__init__() startup path; shared       │          │            │
+  │         │ audit factory verified against repository          │          │            │
+  ├─────────┼────────────────────────────────────────────────────┼──────────┼────────────┤
+  │ C5-2    │ Malformed/unreadable config.json no longer         │ HIGH     │ CORRECTED  │
+  │         │ silently replaced with empty dict; fail-closed     │          │            │
+  │         │ startup semantics specified with 3 new tests       │          │            │
+  ├─────────┼────────────────────────────────────────────────────┼──────────┼────────────┤
+  │ RPT-1   │ Preflight wording corrected; tracked vs untracked │ LOW      │ CORRECTED  │
+  │         │ files distinguished; untracked count corrected     │          │            │
+  │         │ from 15 to 14                                      │          │            │
+  └─────────┴────────────────────────────────────────────────────┴──────────┴────────────┘
+
+No critical- or high-severity issues remain unresolved after these
+corrections.
+
+STATUS: READY FOR SONNET IMPLEMENTATION — subject to conditions in §13.
+
+
+================================================================================
+2. REPOSITORY PREFLIGHT
+================================================================================
+
+2.1. This Review's Impact on the Repository
+────────────────────────────────────────────
+
+  This review is READ-ONLY. No source code, test files, configuration
+  files, Git state, or dependencies were modified by this review.
+
+  The ONLY file created by this review is this report:
+    reports/NEMO_DEV1.4_Phase_1.2.6_Final_Production_Integration_Verification.txt
+
+  This file appears as a new untracked entry in git status.
+
+2.2. Branch and HEAD
+────────────────────
+
+  Item              Value                                            Status
+  ──────────────    ───────────────────────────────────────────────  ────────
+  Repository path   C:\Users\LENOVO\orbit                           VERIFIED
+  Current branch    vision-v2                                       VERIFIED
+  HEAD commit       e489b173b772a0dcc41738d377d782706a79910b        VERIFIED
+
+2.3. Working Tree State — Pre-Existing Modifications
+─────────────────────────────────────────────────────
+
+  THE WORKING TREE IS NOT CLEAN.
+
+  There are 12 pre-existing modified files and 14 pre-existing
+  untracked entries. These modifications predate this review and are
+  the result of prior development phases (Phase 25D-4I, Phase 22, ECC
+  installation, and prior DEV-1.x work). None were created or altered
+  by this review.
+
+2.4. Modified Files (12 entries, all pre-existing)
+──────────────────────────────────────────────────
+
+   M core/agent_controller.py
+   M core/durable_confirmation_store.py
+   M core/permission_engine.py
+   M core/production/permissions.py
+   M core/skills/base.py
+   M data/app_discovery_cache.json
+   M data/apps_registry.json
+   M data/memory.json
+   M data/routines.json
+   M data/user_intelligence/profile.json
+   M tests/test_phase25c1_wiring.py
+   M tests/test_phase25d3_concurrency_hardening.py
+
+  Count: 12 modified entries. Consistent across all prior phases.
+
+2.5. Untracked Entries (14 entries)
+───────────────────────────────────
+
+  ?? .agents/
+  ?? core/approval_state_store.py
+  ?? core/development/
+  ?? core/dispatch_intent_engine.py
+  ?? reports/NEMO_DEV1.4_Phase_1.2.5_Final_Security_Closure_Amendment.txt
+  ?? reports/live_desktop_validation_2026-08-31T14-55-51.json
+  ?? reports/live_desktop_validation_2026-08-31T14-59-11.json
+  ?? test_output.txt
+  ?? tests/test_dev1_2_security.py
+  ?? tests/test_dev1_scope.py
+  ?? tests/test_phase25d4_full.py
+  ?? tests/test_phase25d4a_approval_state.py
+  ?? tests/test_phase25d4h.py
+  ?? tests/test_phase25d4i.py
+
+  Count: 14 untracked entries.
+
+  CORRECTION FROM PHASE 1.2.5: Phase 1.2.5 reported 15 untracked
+  entries. That count was incorrect. Two reports/ files from 2026-08-24
+  (live_desktop_validation_2026-08-24T13-40-41.json and
+  live_desktop_validation_2026-08-24T13-41-43.json) are TRACKED files
+  committed to the repository.
+
+  VERIFIED:
+    git ls-files reports/
+    → reports/live_desktop_validation_2026-08-24T13-40-41.json
+    → reports/live_desktop_validation_2026-08-24T13-41-43.json
+
+  These tracked files were erroneously included in the untracked count
+  by Phase 1.2.5, which used Get-ChildItem (filesystem listing) rather
+  than git status (Git state). The git status output shows only 14
+  untracked entries.
+
+  CORRECTION FROM PHASE 1.2.4: Phase 1.2.4 reported 13 untracked
+  entries. The actual count at that time was also 13 (the P1.2.5
+  report had not yet been created). The current count is 14 because
+  the Phase 1.2.5 report is now present as an untracked file.
+
+  When this report (Phase 1.2.6) is written, the count will become 15.
+
+2.6. Tracked Files in reports/ Directory
+────────────────────────────────────────
+
+  For clarity, the complete reports/ directory contents:
+
+  File                                                      Git Status
+  ──────────────────────────────────────────────────────     ──────────
+  live_desktop_validation_2026-08-24T13-40-41.json          TRACKED
+  live_desktop_validation_2026-08-24T13-41-43.json          TRACKED
+  live_desktop_validation_2026-08-31T14-55-51.json          UNTRACKED
+  live_desktop_validation_2026-08-31T14-59-11.json          UNTRACKED
+  NEMO_DEV1.4_Phase_1.2.5_...Amendment.txt                  UNTRACKED
+  NEMO_DEV1.4_Phase_1.2.6_...Verification.txt               UNTRACKED (this file)
+
+2.7. Preserved Constraints
+──────────────────────────
+
+  Constraint                                     Status      Evidence
+  ───────────────────────────────────────────     ─────────   ──────────────────
+  Phase 22 External API (core/external_api/)     PRESERVED   Not in modified list
+  Phase 25D-4I modifications intact              PRESERVED   12 modified files unchanged
+  ECC 2.2.3 — six skills installed               VERIFIED    .agents/skills/
+  RUN_COMMAND not in DEV1_PERMITTED_OPS          VERIFIED    execution_policy.py L67-73
+  No ConfigurationError class in codebase        VERIFIED    ValueError is correct
+
+
+================================================================================
+3. P5-2 — PRODUCTION RUNTIME INTEGRATION TEST DESIGN
+================================================================================
+
+3.1. Defect in Phase 1.2.5
+───────────────────────────
+
+Phase 1.2.5 T-C5-15 (test_production_startup_uses_required_audit)
+calls a hypothetical function `_validate_and_wire_dev(_raw_cfg=config)`
+rather than exercising the actual ORBITRuntime.__init__() startup path.
+
+This is insufficient because:
+
+  1. It does not prove that ORBITRuntime.__init__() actually calls the
+     development wiring code.
+
+  2. It does not verify that the shared audit factory
+     (get_shared_audit_log) is used rather than a direct AuditLog()
+     construction.
+
+  3. It does not verify the audit log path.
+
+  4. It does not verify that an audit failure prevents registration.
+
+3.2. ORBITRuntime.__init__() Architecture Analysis
+──────────────────────────────────────────────────
+
+VERIFIED at main.py L156-605: ORBITRuntime.__init__() is a single
+method spanning approximately 450 lines. It constructs the following
+subsystems in order:
+
+  L156-160  : Core engines (parser, engine, context, registry, memory)
+  L163-167  : AgentPlanner
+  L168      : LLMEngine
+  L169      : ApplicationDiscovery
+  L170      : RoutineEngine
+  L171-179  : TaskPlanner
+  L183-197  : IntentRouter, DecisionRouter
+  L199-206  : AutonomousPlanner
+  L208-216  : ExecutionMonitor
+  L218-226  : ProviderManager
+  L228-243  : Config loading + CognitiveStrategyEngine
+  L245-250  : KnowledgeEngine
+  L252-256  : ReflectionEngine
+  L258-279  : ContextAwarenessEngine, OrbitContextEngine
+  L287-298  : AgentController construction
+  L300-330  : Post-controller wiring (loop, skills, knowledge, reflection)
+  L332-487  : External API (Phase 22/23B/25C)
+  L489-573  : User Intelligence, Multimodal
+  L576-612  : Tool validation, production subsystem
+  L614-642  : Presence Engine
+
+  NO DEVELOPMENT SUBSYSTEM WIRING EXISTS in the current code. The
+  development wiring is PROPOSED — it does not yet exist in main.py.
+
+  The constructor does NOT accept any parameters beyond `debug: bool`.
+  Configuration is loaded internally from config.json at L231-239.
+
+3.3. Test Strategy: Mock Heavy Subsystems, Verify Dev Wiring
+────────────────────────────────────────────────────────────
+
+The ORBITRuntime constructor imports and constructs approximately 30
+subsystem classes. Constructing a real ORBITRuntime in a unit test
+requires either:
+
+  Option A: Mock all external subsystem classes to avoid side effects.
+  Option B: Extract the development wiring into a testable function
+            AND verify that ORBITRuntime calls it.
+
+DECISION: Combined approach. The development wiring SHOULD be extracted
+into a private method (_wire_development_subsystem) for testability.
+The integration test verifies BOTH:
+
+  (a) That _wire_development_subsystem behaves correctly in isolation.
+  (b) That ORBITRuntime.__init__() calls _wire_development_subsystem
+      during construction.
+
+This satisfies the requirement that the actual ORBITRuntime startup
+path is tested without requiring a full 30-subsystem mock.
+
+3.4. Corrected T-C5-15 — ORBITRuntime Integration Test
+──────────────────────────────────────────────────────
+
+  Test ID : T-C5-15 (REDESIGNED in P1.2.6)
+  Name    : test_orbit_runtime_invokes_dev_wiring_with_required_audit
+  File    : test_dev1_4_startup.py
+  Status  : MODIFIED P1.2.6 (was NEW P1.2.5)
+
+  Specification:
+
+    @patch("main.NLPWorkflowParser")
+    @patch("main.TaskAutomationEngine")
+    @patch("main.ContextEngine")
+    @patch("main.MemoryEngine")
+    @patch("main.LLMEngine")
+    @patch("main.IntentRouter")
+    @patch("main.DecisionRouter")
+    @patch("main.AutonomousPlanner")
+    @patch("main.ExecutionMonitor")
+    @patch("main.ProviderManager")
+    @patch("main.CognitiveStrategyEngine")
+    @patch("main.KnowledgeEngine")
+    @patch("main.ReflectionEngine")
+    @patch("main.ContextAwarenessEngine")
+    @patch("main.OrbitContextEngine")
+    @patch("main.AgentController")
+    @patch("main.AgentLoop")
+    @patch("main.SkillManager", create=True)
+    @patch("main.VoiceEngine", create=True)
+    def test_orbit_runtime_invokes_dev_wiring_with_required_audit(
+        self, *mocks
+    ):
+        """
+        Integration test: construct ORBITRuntime with a valid development
+        config and verify that the actual startup path:
+          1. Calls _wire_development_subsystem (or equivalent).
+          2. Uses get_shared_audit_log() (not direct AuditLog()).
+          3. Passes a valid path to get_shared_audit_log().
+          4. Passes the returned instance to WorkScopeRegistry.
+          5. Constructs WorkScopeRegistry with require_audit=True.
+          6. Attaches the dev store to the agent controller.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch, MagicMock, call
+
+        # Prepare a config.json with development enabled
+        config = {
+            "development": {
+                "enabled": True,
+                "agent_id": "test-agent",
+            }
+        }
+
+        config_path = Path(tempfile.mkdtemp()) / "config.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        captured = {}
+
+        def spy_get_shared_audit_log(log_path, enable_hash_chain=True):
+            """Capture the arguments to get_shared_audit_log."""
+            captured["log_path"] = log_path
+            captured["enable_hash_chain"] = enable_hash_chain
+            mock_log = MagicMock(spec=AuditLog)
+            captured["audit_instance"] = mock_log
+            return mock_log
+
+        def spy_registry_init(self_reg, *args, **kwargs):
+            """Capture WorkScopeRegistry construction arguments."""
+            captured["registry_kwargs"] = kwargs
+            captured["registry_args"] = args
+            # Call a minimal real init
+            self_reg._registry = {}
+            self_reg._lock = threading.Lock()
+            self_reg._audit = kwargs.get("audit_log")
+            self_reg._require_audit = kwargs.get("require_audit", False)
+
+        with (
+            patch.object(Path, "__new__", wraps=Path.__new__),
+            patch(
+                "core.development.audit_record.get_shared_audit_log",
+                side_effect=spy_get_shared_audit_log,
+            ),
+            patch.object(
+                WorkScopeRegistry, "__init__",
+                spy_registry_init,
+            ),
+            patch("main._ROOT", config_path.parent),
+        ):
+            runtime = ORBITRuntime(debug=False)
+
+        # ── Assertion 1: get_shared_audit_log was called ──────
+        assert "log_path" in captured, (
+            "get_shared_audit_log() was not called during "
+            "ORBITRuntime.__init__(). The production startup path "
+            "must use the shared audit factory."
+        )
+
+        # ── Assertion 2: log_path is a valid Path ─────────────
+        log_path = captured["log_path"]
+        assert isinstance(log_path, (str, Path)), (
+            f"log_path must be str or Path, got {type(log_path)}"
+        )
+
+        # ── Assertion 3: enable_hash_chain was passed ─────────
+        assert captured.get("enable_hash_chain") is True, (
+            "get_shared_audit_log must be called with "
+            "enable_hash_chain=True for production."
+        )
+
+        # ── Assertion 4: Same instance passed to registry ─────
+        assert captured.get("registry_kwargs", {}).get("audit_log") is \
+            captured.get("audit_instance"), (
+            "The WorkScopeRegistry must receive the SAME AuditLog "
+            "instance returned by get_shared_audit_log(). Using a "
+            "separate instance would corrupt the hash chain."
+        )
+
+        # ── Assertion 5: require_audit=True ───────────────────
+        assert captured.get("registry_kwargs", {}).get(
+            "require_audit"
+        ) is True, (
+            "Production WorkScopeRegistry MUST be constructed with "
+            "require_audit=True."
+        )
+
+        # ── Assertion 6: Controller has dev store attached ────
+        controller = runtime.agent_controller
+        # The mock controller should have had attach_dev_store called
+        if hasattr(controller, "attach_dev_store"):
+            controller.attach_dev_store.assert_called_once()
+
+  NOTE ON IMPLEMENTATION COMPLEXITY:
+
+  The above test uses extensive @patch decorators because
+  ORBITRuntime.__init__() imports and constructs many subsystems.
+  The implementor MAY simplify this by:
+
+    1. Extracting the development wiring into
+       ORBITRuntime._wire_development_subsystem(raw_cfg).
+
+    2. Writing a focused unit test for that method (fewer mocks).
+
+    3. Writing a minimal integration test that verifies
+       ORBITRuntime.__init__() calls _wire_development_subsystem.
+
+  Both approaches are acceptable. The key requirement is that the
+  ACTUAL ORBITRuntime startup path is covered, not just an isolated
+  helper function.
+
+3.5. T-C5-16 — Audit Failure Prevents Registration in Production
+────────────────────────────────────────────────────────────────
+
+  Test ID : T-C5-16
+  Name    : test_required_audit_failure_prevents_production_registration
+  File    : test_dev1_4_startup.py
+  Status  : NEW P1.2.6
+
+  Specification:
+
+    def test_required_audit_failure_prevents_production_registration(self):
+        """
+        Verify that when require_audit=True (production mode) and the
+        audit backend fails, scope registration is rejected and the
+        registry contains no active scope.
+
+        This is an end-to-end test of the production safety guarantee:
+        no development scope can be registered without a successful
+        audit record.
+        """
+        from core.development.audit_record import AuditLog, AuditWriteError
+        from core.development.work_scope_registry import WorkScopeRegistry
+
+        # Create a mock audit log that always fails
+        failing_audit = Mock(spec=AuditLog)
+        failing_audit.append.side_effect = IOError("disk full")
+
+        registry = WorkScopeRegistry(
+            audit_log=failing_audit,
+            require_audit=True,
+        )
+
+        scope = _make_work_scope()
+        token = WorkScopeRegistry.generate_token()
+
+        # Registration must fail
+        with pytest.raises(AuditWriteError):
+            registry.register_scope(token, scope)
+
+        # Registry must be empty — no orphan entry
+        assert token not in registry._registry
+        assert len(registry._registry) == 0
+
+  Rationale: This test exercises the combined require_audit + rollback
+  guarantee that is the core production safety property. T-C3-5
+  already tests rollback, but this test specifically uses the
+  production construction pattern (require_audit=True) to verify the
+  end-to-end guarantee.
+
+3.6. T-C5-17 — Unavailable Audit Backend Prevents Initialization
+────────────────────────────────────────────────────────────────
+
+  Test ID : T-C5-17
+  Name    : test_unavailable_audit_backend_prevents_dev_initialization
+  File    : test_dev1_4_startup.py
+  Status  : NEW P1.2.6
+
+  Specification:
+
+    def test_unavailable_audit_backend_prevents_dev_initialization(self):
+        """
+        Verify that constructing WorkScopeRegistry with
+        require_audit=True and audit_log=None raises ValueError
+        at construction time (not at first registration attempt).
+
+        This is a startup safety test: the development subsystem
+        must refuse to initialize when no audit backend is available
+        and require_audit is True.
+        """
+        from core.development.work_scope_registry import WorkScopeRegistry
+
+        with pytest.raises(ValueError, match="require_audit.*no audit_log"):
+            WorkScopeRegistry(
+                audit_log=None,
+                require_audit=True,
+            )
+
+  NOTE: This overlaps with T-C3-4
+  (test_production_registry_rejects_missing_audit_log) but is placed
+  in test_dev1_4_startup.py because it tests a startup concern.
+  The implementor MAY consolidate T-C5-17 and T-C3-4 if they are
+  identical — but if consolidated, the test must be counted only once
+  in the grand total. Since T-C3-4 already exists in
+  test_dev1_4_task_store.py with the same assertion, T-C5-17 is
+  WITHDRAWN to avoid duplication.
+
+  STATUS: T-C5-17 WITHDRAWN — covered by existing T-C3-4.
+
+3.7. Classification
+
+  CORRECTED. Phase 1.2.5 deficiency resolved.
+
+
+================================================================================
+4. SHARED AUDIT FACTORY SIGNATURE VERIFICATION
+================================================================================
+
+4.1. Verified get_shared_audit_log() Signature
+──────────────────────────────────────────────
+
+VERIFIED at audit_record.py L413-448:
+
+  def get_shared_audit_log(
+      log_path: "str | Path",
+      enable_hash_chain: bool = True,
+  ) -> AuditLog:
+
+Parameters:
+
+  log_path : str or Path
+      Path to the audit log file. Resolved to a canonical lowercase
+      absolute path for internal registry keying.
+      File and parent directories are created if they do not exist.
+
+  enable_hash_chain : bool (default True)
+      Only used when creating a new instance. Ignored if an existing
+      instance for the same canonical path is reused.
+
+Returns:
+
+  AuditLog — the shared instance for the given canonical path.
+
+Thread safety:
+
+  The module-level _REGISTRY_LOCK (threading.Lock) protects the
+  WeakValueDictionary lookup and insertion. Individual AuditLog
+  instances have their own _lock for append/read_all operations.
+
+  VERIFIED at audit_record.py L400-405:
+    _SHARED_REGISTRY is a WeakValueDictionary. As long as at least one
+    strong reference is held, the same instance is returned for the
+    same canonical path. This guarantees a single hash-chain head per
+    file per process.
+
+4.2. AuditLog Constructor Signature
+────────────────────────────────────
+
+VERIFIED at audit_record.py L241-254:
+
+  def __init__(
+      self,
+      log_path: "str | Path",
+      enable_hash_chain: bool = True,
+  ) -> None:
+
+  The constructor creates the parent directory (mkdir parents=True)
+  and loads the last hash if the file already exists.
+
+4.3. Production Wiring Specification (Corrected)
+────────────────────────────────────────────────
+
+The production wiring MUST use:
+
+    _dev_audit = get_shared_audit_log(
+        _ROOT / "data" / "dev_audit.jsonl",
+        enable_hash_chain=True,
+    )
+
+The enable_hash_chain=True parameter is SUPPORTED by the verified
+function signature. Phase 1.2.5 §4.2 correctly specified this.
+
+The returned _dev_audit instance MUST be the SAME object passed to
+WorkScopeRegistry:
+
+    _dev_registry = WorkScopeRegistry(
+        audit_log=_dev_audit,         # ← SAME instance
+        require_audit=True,
+    )
+
+Using a separate AuditLog() instance would create two objects for the
+same file path with independent hash chain heads, corrupting the chain
+after the first concurrent write from either instance.
+
+4.4. Classification
+
+  VERIFIED. No defect. Factory signature confirmed.
+
+
+================================================================================
+5. C5-2 — FAIL CLOSED ON MALFORMED JSON CONFIGURATION
+================================================================================
+
+5.1. Defect in Phase 1.2.5 (and all prior phases)
+──────────────────────────────────────────────────
+
+VERIFIED at main.py L231-239:
+
+    _raw_cfg:   dict = {}
+    _cfg_path = _ROOT / "config.json"
+    if _cfg_path.exists():
+        import json as _json
+        try:
+            with open(_cfg_path, encoding="utf-8") as _f:
+                _raw_cfg = _json.load(_f)       # L237
+        except Exception:
+            pass                                 # L239 — SILENT
+
+This code has the following failure modes:
+
+  ┌────────────────────────────────┬─────────────────────────────┬────────────┐
+  │ Scenario                       │ Current Behavior            │ Correct    │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ Config file absent             │ _raw_cfg = {} (default)     │ ACCEPTABLE │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ Valid JSON object              │ _raw_cfg = parsed dict      │ CORRECT    │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ Valid JSON array               │ _raw_cfg = parsed list      │ INCORRECT  │
+  │                                │ → AttributeError at L240    │ should be  │
+  │                                │ (_raw_cfg.get fails)        │ ValueError │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ Valid JSON scalar/null         │ _raw_cfg = int/str/None     │ INCORRECT  │
+  │                                │ → AttributeError at L240    │ should be  │
+  │                                │                             │ ValueError │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ Malformed JSON (syntax error)  │ json.JSONDecodeError caught │ INCORRECT  │
+  │                                │ by except Exception: pass   │ should     │
+  │                                │ → _raw_cfg = {} (silent)    │ fail start │
+  ├────────────────────────────────┼─────────────────────────────┼────────────┤
+  │ File exists but unreadable     │ PermissionError caught      │ INCORRECT  │
+  │ (permissions, locked)          │ by except Exception: pass   │ should     │
+  │                                │ → _raw_cfg = {} (silent)    │ fail start │
+  └────────────────────────────────┴─────────────────────────────┴────────────┘
+
+The silent fallback is dangerous: a malformed config.json could
+disable development security features (require_audit, agent_id
+validation, scope enforcement) without any error, because
+_validate_dev_config({}) returns None (disabled, no error).
+
+5.2. Corrected Configuration Loading Specification
+──────────────────────────────────────────────────
+
+    _raw_cfg: dict = {}
+    _cfg_path = _ROOT / "config.json"
+
+    if _cfg_path.exists():
+        import json as _json
+        # ── FAIL-CLOSED: Do NOT silently swallow parse errors. ────
+        # If the file exists, it MUST be valid JSON. A corrupted or
+        # unreadable file is a configuration error that must halt
+        # startup. Only a genuinely ABSENT file uses the empty default.
+        with open(_cfg_path, encoding="utf-8") as _f:
+            _raw_cfg = _json.load(_f)
+        # Exceptions from open() or json.load() propagate as-is:
+        #   - PermissionError  → file exists but cannot be read
+        #   - json.JSONDecodeError → file exists but is not valid JSON
+        #   - UnicodeDecodeError → file exists but is not valid UTF-8
+        # The caller (Python main, test harness, or startup script)
+        # sees the unhandled exception and startup aborts.
+
+    # ── ROOT TYPE GUARD (P1.2.5, retained) ────────────────────────
+    # Must execute before ANY .get() access on _raw_cfg.
+    if not isinstance(_raw_cfg, dict):
+        raise ValueError(
+            f"config.json root must be a JSON object (dict), "
+            f"got {type(_raw_cfg).__name__}. "
+            f"Fix config.json and restart."
+        )
+
+    _cog_cfg = _raw_cfg.get("cognitive", {})    # Now safe
+
+5.3. Behavior Matrix (Corrected)
+────────────────────────────────
+
+  ┌────────────────────────────────┬─────────────────────────────────────────┐
+  │ Configuration State            │ Expected Behavior                       │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ Config file absent             │ _raw_cfg = {} (documented safe default) │
+  │                                │ → development features disabled         │
+  │                                │ → all subsystems get {} config          │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ Valid JSON object              │ Continue to root type guard → pass      │
+  │                                │ → continue validation                   │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ Valid JSON array               │ json.load succeeds → root type guard    │
+  │                                │ raises ValueError → startup aborts      │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ Valid JSON scalar or null      │ json.load succeeds → root type guard    │
+  │                                │ raises ValueError → startup aborts      │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ Malformed JSON syntax          │ json.JSONDecodeError propagates         │
+  │                                │ → startup aborts                        │
+  ├────────────────────────────────┼─────────────────────────────────────────┤
+  │ File exists but unreadable     │ PermissionError propagates              │
+  │                                │ → startup aborts                        │
+  └────────────────────────────────┴─────────────────────────────────────────┘
+
+5.4. Interaction with _validate_dev_config()
+────────────────────────────────────────────
+
+Phase 1.2.4 _validate_dev_config() Step 1 still validates:
+
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(...)
+
+This remains as defense-in-depth. However, the root type guard in
+main.py now catches non-dict roots BEFORE _validate_dev_config() is
+called. And json.load errors are no longer swallowed, so a malformed
+file never reaches the type guard at all.
+
+5.5. Interaction with Existing Subsystems
+─────────────────────────────────────────
+
+Several existing subsystems use _raw_cfg after L240:
+
+  L240: _cog_cfg = _raw_cfg.get("cognitive", {})
+  L249: _ke_cfg  = _raw_cfg.get("knowledge_core", {})
+  L255: _ref_cfg = _raw_cfg.get("reflection", {})
+  L493: _ui_cfg  = _raw_cfg.get("user_intelligence", {})
+  L621: _presence_cfg = _raw_cfg.get("presence", {})
+
+All of these use the .get(key, {}) pattern which returns {} when the
+key is absent. This is correct and safe when _raw_cfg is a dict.
+The corrected loading ensures _raw_cfg is always a dict at L240.
+
+5.6. Impact on Non-Development Subsystems
+─────────────────────────────────────────
+
+The change from "silently swallow" to "fail-closed" affects ALL
+subsystems that rely on config.json, not just development features.
+A malformed config.json will now prevent CognitiveStrategyEngine,
+KnowledgeEngine, ReflectionEngine, LearningEngine, and Presence from
+starting — because ORBITRuntime.__init__() aborts before reaching
+their construction.
+
+This is the CORRECT behavior. A corrupted configuration file is an
+operational error that should be fixed, not silently ignored. The
+previous silent behavior masked configuration problems.
+
+NOTE: This change must be clearly documented in the implementation
+commit message so operators understand that a previously-tolerated
+malformed config.json will now cause a startup failure.
+
+5.7. C5-2 Test Specifications
+─────────────────────────────
+
+  Test ID : T-C5-18
+  Name    : test_config_json_array_root_fails_startup
+  File    : test_dev1_4_startup.py
+  Status  : NEW P1.2.6
+
+  Specification:
+
+    def test_config_json_array_root_fails_startup(self):
+        """
+        Verify that a config.json containing a valid JSON array
+        (e.g., [1, 2, 3]) causes startup to fail with ValueError
+        from the root type guard, NOT with AttributeError from .get().
+
+        Verify that no runtime subsystem is constructed before the
+        failure.
+        """
+        import json, tempfile
+        from pathlib import Path
+
+        config_dir = Path(tempfile.mkdtemp())
+        config_path = config_dir / "config.json"
+        config_path.write_text("[1, 2, 3]", encoding="utf-8")
+
+        with patch("main._ROOT", config_dir):
+            with pytest.raises(ValueError, match="JSON object.*dict"):
+                ORBITRuntime(debug=False)
+
+  ──────────────────────────────────────────────────────────────────
+
+  Test ID : T-C5-19
+  Name    : test_malformed_config_json_fails_startup
+  File    : test_dev1_4_startup.py
+  Status  : NEW P1.2.6
+
+  Specification:
+
+    def test_malformed_config_json_fails_startup(self):
+        """
+        Verify that a config.json containing malformed JSON syntax
+        (e.g., truncated or invalid JSON) causes startup to fail
+        with json.JSONDecodeError — NOT silently using {}.
+
+        The previous behavior silently replaced the corrupted config
+        with an empty dict, which could disable security features.
+        """
+        import tempfile
+        from pathlib import Path
+
+        config_dir = Path(tempfile.mkdtemp())
+        config_path = config_dir / "config.json"
+        config_path.write_text(
+            '{"development": {"enabled": true',  # truncated JSON
+            encoding="utf-8",
+        )
+
+        with patch("main._ROOT", config_dir):
+            with pytest.raises(json.JSONDecodeError):
+                ORBITRuntime(debug=False)
+
+  ──────────────────────────────────────────────────────────────────
+
+  Test ID : T-C5-20
+  Name    : test_unreadable_config_file_fails_startup
+  File    : test_dev1_4_startup.py
+  Status  : NEW P1.2.6
+
+  Specification:
+
+    def test_unreadable_config_file_fails_startup(self):
+        """
+        Verify that when config.json exists but cannot be opened
+        (e.g., PermissionError), startup fails rather than silently
+        using the empty default dict.
+        """
+        import tempfile
+        from pathlib import Path
+
+        config_dir = Path(tempfile.mkdtemp())
+        config_path = config_dir / "config.json"
+        config_path.write_text("{}", encoding="utf-8")
+
+        # Simulate an unreadable file by patching open to raise
+        original_open = builtins.open
+
+        def guarded_open(path, *args, **kwargs):
+            if str(Path(path).resolve()) == str(config_path.resolve()):
+                raise PermissionError("Access denied")
+            return original_open(path, *args, **kwargs)
+
+        with patch("main._ROOT", config_dir):
+            with patch("builtins.open", side_effect=guarded_open):
+                with pytest.raises(PermissionError):
+                    ORBITRuntime(debug=False)
+
+  NOTE ON T-C5-18: This test also implicitly verifies that no
+  runtime subsystem is constructed before the failure, because the
+  ValueError from the root type guard occurs before
+  CognitiveStrategyEngine construction at L241. If the root guard
+  is placed correctly (after json.load, before .get), the test
+  passes. If the guard is misplaced after L241, the test may still
+  pass but for the wrong reason (AttributeError from .get).
+  The match="JSON object.*dict" pattern ensures it is the correct
+  ValueError from the root guard, not an incidental exception.
+
+5.8. Classification
+
+  CORRECTED. Phase 1.2.5 silent-swallow deficiency resolved.
+
+
+================================================================================
+6. RPT-1 — REPOSITORY-STATE REPORTING CORRECTION
+================================================================================
+
+6.1. Defect in Phase 1.2.5
+───────────────────────────
+
+Phase 1.2.5 §2.1 states:
+
+    "Working changes: None (read-only review)"
+
+This is ambiguous. It could mean:
+
+  (a) No changes were made by the review — TRUE.
+  (b) The working tree has no modifications — FALSE.
+
+The same section then lists 12 modified files and 15 untracked entries,
+contradicting interpretation (b).
+
+Additionally, Phase 1.2.5 reported 15 untracked entries. The actual
+count is 14 (after accounting for 2 tracked reports/ files).
+
+6.2. Correction
+
+Section 2 of this report (above) uses corrected language:
+
+  - "This review is READ-ONLY. No source code, test files,
+     configuration files, Git state, or dependencies were modified
+     by this review."
+
+  - "THE WORKING TREE IS NOT CLEAN."
+
+  - "There are 12 pre-existing modified files and 14 pre-existing
+     untracked entries."
+
+  - All 12 modified files and 14 untracked entries explicitly listed.
+
+  - Tracked files in reports/ distinguished from untracked files.
+
+  - Verified with git ls-files that 2026-08-24 JSON files are tracked.
+
+6.3. Classification
+
+  CORRECTED. Phase 1.2.5 reporting ambiguity resolved.
+
+
+================================================================================
+7. RETAINED DECISIONS (PHASE 1.2.5 AND PRIOR)
+================================================================================
+
+The following accepted decisions are RETAINED without modification:
+
+  Decision                                          Phase    Status
+  ──────────────────────────────────────────────     ──────   ────────
+  C3 registry insertion inside try/finally          P1.2.5   RETAINED
+  Required-audit exception propagation              P1.2.4   RETAINED
+  Audit-after-rollback residual risk R-AU-4         P1.2.5   RETAINED
+  C1 malformed-metadata dispatch denial             P1.2.4   RETAINED
+  Four-state revocation model (C-4)                 P1.2.4   RETAINED
+  Trusted local dispatch identity (C-2)             P1.2.4   RETAINED
+  B-7 analyze_code() Optional typing                P1.2.4   RETAINED
+  C5 validate-before-gate for agent_id              P1.2.4   RETAINED
+  Root type guard before .get() access              P1.2.5   RETAINED
+  Non-dict metadata → deny result (not TypeError)   P1.2.4   RETAINED
+  T-C1-INT four-condition regression                P1.2.5   RETAINED
+  ValueError (not ConfigurationError)               P1.2.4   RETAINED
+  PRE-1 through PRE-6 contracts                     P1.2.4   RETAINED
+
+
+================================================================================
+8. UPDATED PRE-1 THROUGH PRE-6 CLOSURE MATRIX
+================================================================================
+
+  ┌───────┬─────────────────────────────────────────────────────┬─────────────────┐
+  │ PRE   │ Required Contract                                   │ Tests           │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-1 │ issue_task_context() and create_live_handle()       │ 21 tests        │
+  │       │ wired into dispatch; SkillContext receives the      │ (unchanged)     │
+  │       │ live authorization handle; dispatch gate blocks     │                 │
+  │       │ denied dev requests before skill invocation         │                 │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-2 │ Every development I/O boundary authorized; all     │ 16 tests        │
+  │       │ path-requiring broker operations reject a None     │ (unchanged)     │
+  │       │ resolved path                                      │                 │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-3 │ Bound authorization requires valid non-empty       │ 9 tests         │
+  │       │ request/dispatch identity                          │ (unchanged)     │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-4 │ DevelopmentTaskStore sole production caller of     │ 20 tests        │
+  │       │ WorkScopeRegistry.register_scope()                 │ (unchanged)     │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-5 │ Production registry uses shared audit log with     │ 15 tests        │
+  │       │ required-audit behavior; actual ORBITRuntime        │ (was 14,        │
+  │       │ startup invokes dev wiring; shared factory used;   │ +1 T-C5-16)     │
+  │       │ require_audit=True mandated; audit failure          │                 │
+  │       │ prevents registration                              │                 │
+  ├───────┼─────────────────────────────────────────────────────┼─────────────────┤
+  │ PRE-6 │ argv[0] bound as full executable path in command   │ Stub tests      │
+  │       │ fingerprints (RUN_COMMAND excluded from DEV-1)     │ (DEV-2 scope)   │
+  └───────┴─────────────────────────────────────────────────────┴─────────────────┘
+
+  PRE-5 changes from P1.2.5:
+    - T-C5-15 MODIFIED (redesigned to test actual ORBITRuntime)
+    - T-C5-16 NEW (audit failure prevents registration)
+    - T-C5-17 WITHDRAWN (covered by existing T-C3-4)
+
+
+================================================================================
+9. FINAL PER-FILE TEST INVENTORY
+================================================================================
+
+9.1. test_dev1_4_dispatch.py — 21 tests (unchanged)
+────────────────────────────────────────────────────
+
+  D-2..D-4, D-6..D-10, D-13                  = 9   (retained P1.2.1)
+  T-C1-1..T-C1-9                              = 9   (new P1.2.2)
+  T-C1-10                                     = 1   (modified P1.2.4)
+  T-REG-1                                     = 1   (new P1.2.3)
+  T-C1-INT                                    = 1   (new P1.2.4, mod P1.2.5)
+                                                ──
+                                                21
+
+9.2. test_dev1_4_request_id.py — 9 tests (unchanged)
+─────────────────────────────────────────────────────
+
+  R-1..R-9                                    = 9   (retained P1.2.1)
+
+9.3. test_dev1_4_task_store.py — 20 tests (unchanged)
+─────────────────────────────────────────────────────
+
+  S-1..S-9                                    = 9   (retained P1.2.1)
+  T-C3-1..T-C3-5                              = 5   (new P1.2.2)
+  T-C3-6, T-C3-7                              = 2   (new P1.2.3)
+  T-C3-8..T-C3-10                             = 3   (new P1.2.4)
+  T-C3-11                                     = 1   (new P1.2.5)
+                                                ──
+                                                20
+
+9.4. test_dev1_4_io_broker.py — 16 tests (unchanged)
+─────────────────────────────────────────────────────
+
+  B-1..B-8                                    = 8   (retained P1.2.1)
+  T-C2-5, T-C2-6, T-C2-8                     = 3   (new P1.2.2)
+  T-B7-1..T-B7-5                              = 5   (new P1.2.3)
+                                                ──
+                                                16
+
+9.5. test_dev1_4_audit_coverage.py — 8 tests (unchanged)
+────────────────────────────────────────────────────────
+
+  A-1..A-8                                    = 8   (retained P1.2.1)
+
+9.6. test_dev1_4_startup.py — 19 tests (was 15 in P1.2.5)
+──────────────────────────────────────────────────────────
+
+  Test ID     Name                                                  Class.
+  ──────────  ───────────────────────────────────────────────────    ──────
+  T-C5-1      test_invalid_development_config_string_rejected       NEW 1.2.2
+  T-C5-2      test_development_enabled_string_false_rejected        NEW 1.2.2
+  T-C5-3      test_development_null_config_raises                   MOD 1.2.3
+  T-C5-4      test_invalid_agent_id_config_rejected                 NEW 1.2.2
+  T-C5-5      test_disabled_runtime_denies_dev_token_requests       NEW 1.2.2
+  T-C5-6      test_startup_fails_when_required_audit_unavailable    NEW 1.2.2
+  T-C5-7      test_development_list_config_rejected                 NEW 1.2.2
+  T-C5-8      test_development_integer_enabled_rejected             NEW 1.2.2
+  T-C5-9      test_valid_config_enables_dev_store                   NEW 1.2.2
+  T-C5-10     test_absent_development_key_disabled                  NEW 1.2.2
+  T-C5-11     test_disabled_config_with_invalid_agent_id_raises     MOD 1.2.4
+  T-C5-12     test_root_config_not_dict_raises                      NEW 1.2.4
+  T-C5-13     test_disabled_config_valid_agent_id_returns_none      NEW 1.2.4
+  T-C5-14     test_enabled_config_absent_agent_id_gets_default      NEW 1.2.4
+  T-C5-15     test_orbit_runtime_invokes_dev_wiring_required_audit  MOD 1.2.6
+  T-C5-16     test_required_audit_failure_prevents_registration     NEW 1.2.6
+  T-C5-18     test_config_json_array_root_fails_startup             NEW 1.2.6
+  T-C5-19     test_malformed_config_json_fails_startup              NEW 1.2.6
+  T-C5-20     test_unreadable_config_file_fails_startup             NEW 1.2.6
+
+  Note: T-C5-17 WITHDRAWN (duplicates T-C3-4). Not counted.
+
+9.7. test_dev1_4_concurrency.py — 8 tests (unchanged)
+──────────────────────────────────────────────────────
+
+  T-C2-1..T-C2-4, T-C2-7                     = 5   (new P1.2.2)
+  T-C4-1..T-C4-3                              = 3   (new P1.2.2)
+                                                ──
+                                                 8
+
+
+================================================================================
+10. TEST ACCOUNTING RECONCILIATION
+================================================================================
+
+10.1. Complete Lineage
+──────────────────────
+
+  Phase            Action                                     Tests
+  ───────────────  ─────────────────────────────────────────   ─────
+  P1.2.1 original  51 tests across 6 files                    51
+  P1.2.2 supersed  D-1, D-5, D-11, D-12, P-1..P-4 removed   −8
+  P1.2.1 surviv.                                              43
+  P1.2.2 new       T-C1-1..10, T-C2-1..8, T-C3-1..5,        +36
+                    T-C4-1..3, T-C5-1..10
+  P1.2.3 modified  T-C1-10, T-C5-3                           +0
+  P1.2.3 new       T-C3-6, T-C3-7, T-B7-1..5,               +9
+                    T-C5-11, T-REG-1
+  P1.2.4 modified  T-C1-10, T-C5-11                          +0
+  P1.2.4 new       T-C1-INT, T-C3-8..10, T-C5-12..14        +7
+  P1.2.5 modified  T-C1-INT                                  +0
+  P1.2.5 new       T-C3-11, T-C5-15                          +2
+  P1.2.6 modified  T-C5-15 (redesigned)                      +0
+  P1.2.6 new       T-C5-16, T-C5-18, T-C5-19, T-C5-20      +4
+  P1.2.6 withdrawn T-C5-17 (duplicates T-C3-4)              +0
+                                                              ──
+  Grand total      43 + 36 + 9 + 7 + 2 + 4                   101
+  Deletion         test_authorize_accepts_none_request_id     −1
+  Net                                                         +101, −1
+
+10.2. Per-File Totals
+─────────────────────
+
+  File                         Ret  1.2.2  1.2.3  1.2.4  1.2.5  1.2.6  Total
+  ───────────────────────────  ───  ─────  ─────  ─────  ─────  ─────  ─────
+  test_dev1_4_dispatch.py       9     10      1      1      0      0     21
+  test_dev1_4_request_id.py     9      0      0      0      0      0      9
+  test_dev1_4_task_store.py     9      5      2      3      1      0     20
+  test_dev1_4_io_broker.py      8      3      5      0      0      0     16
+  test_dev1_4_audit_coverage    8      0      0      0      0      0      8
+  test_dev1_4_startup.py        0     10      1      3      1      4     19
+  test_dev1_4_concurrency.py    0      8      0      0      0      0      8
+                               ──    ──     ──     ──     ──     ──    ───
+  Totals                       43     36      9      7      2      4    101
+
+10.3. Arithmetic Verification
+─────────────────────────────
+
+  Column sum:   43 + 36 + 9 + 7 + 2 + 4 = 101  ✓
+  Per-file sum: 21 + 9 + 20 + 16 + 8 + 19 + 8 = 101  ✓
+
+  Modified tests (T-C1-10, T-C5-3, T-C5-11, T-C1-INT, T-C5-15) are
+  counted once in the column where they were first introduced.
+  Modifications do not change totals.
+
+
+================================================================================
+11. RESIDUAL SECURITY RISKS
+================================================================================
+
+  ID       Description                                          Sev.    Disp.
+  ───────  ───────────────────────────────────────────────────   ──────  ──────
+  R-PY-1   Python cannot prevent skills bypassing DevIOBroker   Medium  Conv.
+  R-PY-2   dispatch_agent_id on SkillContext is mutable         Low     Read 1x
+  R-PY-3   dataclasses.asdict(SkillContext) exposes handle      Low     __reduce__
+  R-AU-1   Hash chain is application-level; tail truncation     Low     Doc.
+  R-AU-2   Audit rollback is within-process only                Low     Doc.
+  R-AU-3   Partial audit append not rolled back on disk         Low     Registry
+  R-AU-4   Audit record may exist for rolled-back scope         Low     Doc.
+  R-AU-5   WeakValueDictionary: shared audit log released if    Low     Production
+           all strong refs dropped; next call creates new               code holds
+           instance with independent hash chain head                    strong ref
+           (NEW P1.2.6)
+  R-FS-1   NTFS junction swap TOCTOU                            Medium  Coop.
+  R-FS-2   Unicode ADS evasion                                  Low     resolve()
+  R-XP-1   Cross-process revocation not propagated              Low     In-proc
+  R-LR-1   Unbound contexts accept any request_id               Low     API
+  R-DA-1   DevelopmentTaskStore gating is convention-only        Low     Lint
+  R-DI-1   dispatch_id replaces request.request_id              Low     Logged
+  R-RV-1   No bound on in-flight ops at revocation              Medium  Pre-op
+  R-CL-1   Non-dict metadata classified as dev-denied           Low     Closed
+  R-CF-1   ValueError halts startup for invalid dev config      Low     Intent.
+  R-CF-2   Explicit null "development" rejected                 Low     Ambig.
+  R-CF-3   Malformed/unreadable config.json now halts startup   Low     Intent.
+           rather than silently using {} (NEW P1.2.6)                   Doc.
+  R-B7-1   analyze_code(path=None) returns None                 Low     Doc.
+
+  NEW in P1.2.6: R-AU-5 and R-CF-3.
+
+  R-AU-5 explanation: get_shared_audit_log() stores instances in a
+  WeakValueDictionary. If the production code does not retain a strong
+  reference to the returned AuditLog (e.g., only passes it to
+  WorkScopeRegistry which stores it as self._audit), the strong ref
+  chain is: ORBITRuntime → controller → dev_store → registry → _audit.
+  This chain must not be broken during the runtime's lifetime. If it
+  is, the WeakValueDictionary drops the entry, and a subsequent call
+  to get_shared_audit_log() creates a NEW instance with a fresh
+  hash chain head ("genesis"), causing a hash chain discontinuity.
+  MITIGATION: ORBITRuntime holds strong refs to all subsystems
+  throughout its lifetime. This is a documentation concern, not a
+  code defect.
+
+  R-CF-3 explanation: The change from silent-swallow to fail-closed
+  for config.json errors is a BREAKING CHANGE for operators who
+  previously had a malformed config.json that was silently ignored.
+  MITIGATION: Document in the implementation commit message.
+
+
+================================================================================
+12. INDEPENDENT ACCEPTANCE CHECKLIST
+================================================================================
+
+  #   Question                                                    Ans.  Evidence
+  ──  ──────────────────────────────────────────────────────────   ────  ────────
+  1   Does T-C5-15 test actual ORBITRuntime startup?              YES   §3.4
+  2   Is get_shared_audit_log() factory used (not direct)?        YES   §3.4
+  3   Is the factory signature verified against repository?       YES   §4.1
+  4   Is enable_hash_chain=True supported and verified?           YES   §4.1-4.3
+  5   Is the SAME audit instance passed to the registry?          YES   §3.4
+  6   Is require_audit=True mandated in production?               YES   §3.4
+  7   Does audit failure prevent registration (T-C5-16)?          YES   §3.5
+  8   Is the registry empty after failed required audit?          YES   §3.5
+  9   Can malformed JSON silently become empty config?            NO    §5.2
+  10  Can unreadable config.json silently become empty config?    NO    §5.2
+  11  Does root type guard execute before .get() access?          YES   §5.2
+  12  Are startup tests specified for array/malformed/unreadable? YES   §5.7
+  13  Is test accounting exact?                                   YES   §10
+  14  Is repository state correctly reported?                     YES   §2
+  15  Are tracked files distinguished from untracked?             YES   §2.6
+  16  Is working tree correctly described as not clean?           YES   §2.3
+  17  Can a malformed dev token enter normal routing?             NO    P1.2.4
+  18  Can non-dict metadata reach normal skill routing?           NO    P1.2.4
+  19  Is registry insertion inside try/finally?                   YES   P1.2.5
+  20  Does T-C1-INT assert all four conditions?                   YES   P1.2.5
+  21  Are all Phase 25D-4I files preserved?                       YES   §2.4
+  22  Is core/external_api/ frozen?                               YES   §2.7
+  23  Is ValueError used (not ConfigurationError)?                YES   §2.7
+  24  Are existing user work files untouched?                     YES   §2.1
+
+
+================================================================================
+13. FINAL READINESS VERDICT
+================================================================================
+
+13.1. Assessment
+────────────────
+
+  Category                                       Status
+  ───────────────────────────────────────────     ──────────────────────────────
+  Repository state                               VERIFIED — vision-v2,
+                                                 HEAD e489b17, 12M/14U,
+                                                 tree NOT clean (pre-existing)
+  P5-2 (ORBITRuntime integration test)           CORRECTED — T-C5-15
+                                                 redesigned, T-C5-16 added
+  C5-2 (malformed JSON fail-closed)              CORRECTED — silent swallow
+                                                 removed, T-C5-18..20 added
+  RPT-1 (repository reporting)                   CORRECTED — untracked count
+                                                 14 not 15, tracked files
+                                                 distinguished
+  Shared audit factory signature                 VERIFIED — get_shared_audit_log
+                                                 (log_path, enable_hash_chain)
+  Phase 1.2.5 decisions                          RETAINED — all 13 decisions
+  PRE-1 through PRE-6                            CLOSED — all with source refs
+  Total test count                               101 (was 97, +4 new)
+  Unresolved critical/high issues                NONE
+
+13.2. Conditions for Implementation
+────────────────────────────────────
+
+  1.  Implementation by Sonnet in a single session.
+  2.  Steps 1-10 completed before Step 11 (main.py).
+  3.  All 101 specified tests must pass.
+  4.  Phase 1 test_authorize_accepts_none_request_id must be deleted.
+  5.  Phase 25D-4I files must remain unmodified.
+  6.  core/external_api/ must not be touched.
+  7.  Existing test_dev1_scope.py and test_dev1_2_security.py updated
+      for API changes, not deleted.
+  8.  No additional ECC components installed.
+  9.  ValueError used where ConfigurationError was previously referenced.
+  10. Non-dict metadata returns deny result (not TypeError exception).
+  11. T-C5-9 and T-C5-14 must execute actual _validate_dev_config().
+  12. T-C1-INT must exercise actual AgentController.handle().
+  13. Registry insertion MUST be inside the try block (C3-1).
+  14. Production WorkScopeRegistry MUST use require_audit=True (PRE5-1).
+  15. Root config type guard MUST appear before first .get() (C5-1).
+  16. T-C1-INT MUST independently assert all four conditions (C1-1).
+  17. T-C5-15 MUST exercise actual ORBITRuntime.__init__() (P5-2).
+  18. get_shared_audit_log() MUST be the audit factory (P5-2).
+  19. config.json parse errors MUST NOT be silently swallowed (C5-2).
+  20. Document R-CF-3 breaking change in commit message (C5-2).
+
+13.3. Changes from Phase 1.2.5 Conditions
+──────────────────────────────────────────
+
+  - Conditions 17-20 are NEW in P1.2.6.
+  - Condition 3 updated from 97 to 101 tests.
+  - All other conditions unchanged.
+
+
+================================================================================
+
+  VERDICT: READY FOR SONNET IMPLEMENTATION
+
+================================================================================
+
+  End of NEMO-DEV-1.4-P1.2.6 Final Production Integration and
+  Configuration Failure Verification.

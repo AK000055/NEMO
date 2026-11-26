@@ -265,6 +265,27 @@ _DEFAULT_CAPABILITIES: Dict[str, ProviderCapability] = {
             "general":       0.72,
         },
     ),
+    "litellm": ProviderCapability(
+        name                  = "litellm",
+        priority              = 6,
+        cost                  = 0.5,
+        offline               = False,
+        supports_reasoning    = True,
+        supports_coding       = True,
+        supports_vision       = False,
+        supports_long_context = True,
+        supports_tool_calling = True,
+        task_scores           = {
+            "reasoning":     0.86,
+            "coding":        0.86,
+            "vision":        0.10,
+            "planning":      0.85,
+            "summarization": 0.85,
+            "conversation":  0.82,
+            "automation":    0.80,
+            "general":       0.84,
+        },
+    ),
 }
 
 
@@ -526,7 +547,15 @@ class ProviderManager:
         """
         from core.providers import PROVIDER_REGISTRY
 
-        for name, cls in PROVIDER_REGISTRY.items():
+        registry = dict(PROVIDER_REGISTRY)
+        if "litellm" not in registry:
+            try:
+                from core.providers.litellm_adapter import LiteLLMAdapter
+                registry["litellm"] = LiteLLMAdapter
+            except ImportError:
+                pass
+
+        for name, cls in registry.items():
             # Reuse the LLMEngine's active instance where possible
             if (
                 self._llm is not None
@@ -545,7 +574,7 @@ class ProviderManager:
                 self._health[name] = ProviderHealth(provider_name=name)
 
         # Ensure capabilities entry for all discovered providers
-        for name in list(PROVIDER_REGISTRY.keys()):
+        for name in list(registry.keys()):
             if name not in self._caps:
                 self._caps[name] = ProviderCapability(name=name)
 
@@ -576,6 +605,10 @@ class ProviderManager:
             kwargs["model"] = cfg.get("openai_model", "gpt-4o-mini")
         elif name == "claude":
             kwargs["model"] = cfg.get("claude_model", "claude-3-5-haiku-20241022")
+        elif name == "litellm":
+            kwargs["backend"] = cfg.get("litellm_backend", "openai")
+            kwargs["model"]   = cfg.get("litellm_model", "gpt-4o-mini")
+            kwargs["provider_name"] = "litellm"
         # nvidia uses env vars internally — no extra kwargs needed
 
         return cls(**kwargs)

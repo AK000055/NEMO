@@ -5,6 +5,7 @@ pyautogui>=0.9.54
 psutil>=5.9.8
 rich>=13.7.1
 python-dotenv>=1.0.1
+pyyaml>=6.0.0
 
 # ── Voice Engine (core/voice_engine.py) ───────────────────────────────────────
 # STT: faster-whisper (primary, offline) + SpeechRecognition (fallback)
@@ -32,3 +33,13 @@ Pillow>=10.0.0           # image I/O and manipulation
 easyocr>=1.7.0           # offline OCR engine
 pygetwindow>=0.0.9       # window enumeration (Windows/macOS/Linux)
 opencv-python>=4.8.0     # image preprocessing for OCR
+
+# ── Optional Provider Adapters (Phase 26C LiteLLM PoC) ────────────────────────
+# Evaluated version: litellm==1.110.2 (deferred from mandatory install due to footprint & global state)
+# litellm==1.110.2
+
+# ── Optional Model Context Protocol Client (Phase 26D MCP Integration) ──────────
+# Evaluated version: mcp==2.3.0 (optional dependency; see requirements-mcp.txt)
+# mcp==2.3.0
+
+

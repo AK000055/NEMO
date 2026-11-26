@@ -133,7 +133,8 @@ def test_b2_keyboard_resolver_registered():
 def test_b3_type_text_executes_via_keyboard_resolver():
     """
     Parse 'type hello world' -> run through TaskAutomationEngine ->
-    verify InputManager.type_text was called with 'hello world'.
+    verify unconfirmed execution fails closed, and bound-confirmed execution calls
+    InputManager.type_text with 'hello world'.
     Mock pyautogui.write to avoid typing on the real desktop.
     """
     parser = NLPWorkflowParser(verbose=False)
@@ -145,9 +146,17 @@ def test_b3_type_text_executes_via_keyboard_resolver():
 
     engine = TaskAutomationEngine(verbose=False)
 
+    # Unconfirmed step must fail closed under Phase 26I governance
+    unconfirmed = engine.run(steps, workflow_name="Test Type Text Unconfirmed")
+    assert unconfirmed["status"] == "failed"
+
     with mock.patch("pyautogui.write") as mock_write, \
          mock.patch.object(InputManager, "type_text", wraps=InputManager().type_text) as spy_type:
-        result = engine.run(steps, workflow_name="Test Type Text")
+        result = engine.run(
+            steps,
+            workflow_name="Test Type Text",
+            confirmation_context={"confirmed": True, "confirmed_action": "type_text"},
+        )
 
         assert result["status"] == "success"
         assert result["steps_passed"] == 1
@@ -178,9 +187,13 @@ def test_b4_keyboard_resolver_missing_text_returns_error():
     assert isinstance(res3, dict)
     assert res3.get("status") == "error"
 
-    # 4. Run step through engine.run without text param
+    # 4. Run step through engine.run without text param (with bound confirmation)
     step = {"module": "keyboard", "action": "type_text", "params": {}}
-    run_res = engine.run([step], stop_on_fail=False)
+    run_res = engine.run(
+        [step],
+        stop_on_fail=False,
+        confirmation_context={"confirmed": True, "confirmed_action": "type_text"},
+    )
     assert run_res["status"] == "success" or run_res["steps_failed"] == 0
     assert run_res["results"][0]["status"] == "success"
     assert run_res["results"][0]["result"]["status"] == "error"

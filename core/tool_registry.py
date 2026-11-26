@@ -60,6 +60,7 @@ class Category(str, Enum):
     AI         = "ai"
     VISION     = "vision"
     CONTEXT    = "context"
+    MCP        = "mcp"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -117,6 +118,7 @@ class ToolDefinition:
     aliases:     List[str]               = field(default_factory=list)
     examples:    List[str]               = field(default_factory=list)
     tags:        List[str]               = field(default_factory=list)
+    handler:     Optional[Any]           = None
 
     # ── Convenience ───────────────────────────────────────────────────────────
 
@@ -171,6 +173,16 @@ class ToolRegistry:
         self._tools: Dict[str, ToolDefinition] = {}
         # alias → canonical name mapping (built lazily)
         self._alias_map: Dict[str, str] = {}
+        self._emergency_stop: Optional[Any] = None
+
+    def bind_emergency_stop(self, emergency_stop: Any) -> None:
+        """Bind a shared EmergencyStop instance for registry tool handlers."""
+        self._emergency_stop = emergency_stop
+
+    @property
+    def emergency_stop(self) -> Optional[Any]:
+        """Return the shared EmergencyStop instance, if bound."""
+        return self._emergency_stop
 
     # ── Registration ──────────────────────────────────────────────────────────
 
@@ -198,6 +210,44 @@ class ToolRegistry:
         if canonical:
             return self._tools.get(canonical)
         return None
+
+    def get_action_risk(
+        self,
+        action_name: str,
+        module: Optional[str] = None,
+    ) -> RiskLevel:
+        """
+        Look up the RiskLevel for *action_name* (optionally scoped by *module*).
+
+        Security invariant (Phase 26I M1.1): unmapped or unknown actions MUST
+        fail closed to RiskLevel.DANGEROUS, never RiskLevel.SAFE.
+        """
+        raw = (action_name or "").strip()
+        if not raw:
+            return RiskLevel.DANGEROUS
+
+        candidates: List[str] = [raw]
+        if module:
+            mod = module.strip()
+            if mod:
+                candidates.insert(0, f"{mod}::{raw}")
+        if "." in raw and "::" not in raw:
+            candidates.append(raw.replace(".", "::", 1))
+
+        for cand in candidates:
+            tool = self.get_tool(cand)
+            if tool is not None:
+                return tool.risk
+
+        norm_action = raw.lower()
+        norm_module = (module or "").strip().lower()
+        for tool in self._tools.values():
+            if tool.action.lower() == norm_action:
+                if not norm_module or tool.module.lower() == norm_module:
+                    return tool.risk
+
+        # Fail closed for unmapped actions
+        return RiskLevel.DANGEROUS
 
     # ── Search ────────────────────────────────────────────────────────────────
 
@@ -338,6 +388,59 @@ class ToolRegistry:
 
         return len(errors) == 0, errors
 
+    # ── Execution ─────────────────────────────────────────────────────────────
+
+    def execute_tool(
+        self,
+        name: str,
+        params: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Execute a registered tool by name with parameter validation.
+
+        If the tool definition has an attached callable handler (such as an
+        approved MCP tool wrapper), dispatches directly to the handler.
+        Otherwise, resolves the module handler via standard module mapping.
+        """
+        tool = self.get_tool(name)
+        if tool is None:
+            raise ValueError(f"Tool {name!r} is not registered.")
+
+        call_params = dict(params or {})
+        call_params.update(kwargs)
+
+        ok, errors = self.validate_parameters(tool.name, call_params)
+        if not ok:
+            raise ValueError(
+                f"Invalid parameters for tool {tool.name!r}: {'; '.join(errors)}"
+            )
+
+        if tool.handler is not None and callable(tool.handler):
+            return tool.handler(**call_params)
+
+        # Fallback to module resolver if registered
+        _MODULE_MAP = {
+            "browser":  "modules.browser_automation",
+            "file":     "modules.file_manager",
+            "system":   "modules.system_control",
+        }
+        mod_path = _MODULE_MAP.get(tool.module)
+        if mod_path:
+            mod = importlib.import_module(mod_path)
+            handler = getattr(mod, tool.action, None)
+            if handler is None:
+                for attr in vars(mod).values():
+                    if isinstance(attr, type) and hasattr(attr, tool.action):
+                        handler = getattr(attr, tool.action, None)
+                        break
+            if handler is not None and callable(handler):
+                return handler(**call_params)
+
+        raise RuntimeError(
+            f"No executable handler registered for tool {tool.name!r} (module={tool.module})"
+        )
+
     # ── LLM / agent export ────────────────────────────────────────────────────
 
     def to_llm_schema(self) -> List[Dict[str, Any]]:
@@ -395,6 +498,15 @@ class ToolRegistry:
         for tool in self._tools.values():
             mod_path = _MODULE_MAP.get(tool.module)
             label    = f"{tool.module}.{tool.action}  ({tool.name})"
+
+            # Tools with attached executable handler (e.g. MCP-backed tools)
+            if tool.handler is not None and callable(tool.handler):
+                msg = f"[TOOL VALIDATION] Verified (handler): {label}"
+                _val_log.debug(msg)
+                if not silent:
+                    print(msg)
+                verified.append(tool.name)
+                continue
 
             # Context tools are dispatched via OrbitContextEngine (runtime-injected)
             if tool.module == "context" and tool.action in _CONTEXT_ACTIONS:
@@ -1024,6 +1136,243 @@ def _build_registry() -> ToolRegistry:
         tags        = ["summarize", "describe", "screen", "vision", "what"],
     ))
 
+    # ── UIA tools (Phase 27A) ───────────────────────────────────────────────
+
+    def _make_uia_adapter(kwargs: Dict[str, Any]):
+        from core.uia_adapter import UIAAdapter
+        estop = kwargs.get("emergency_stop") if kwargs.get("emergency_stop") is not None else r.emergency_stop
+        if "backend" in kwargs and kwargs["backend"] is not None:
+            return UIAAdapter(emergency_stop=estop, backend=kwargs["backend"])
+        return UIAAdapter(emergency_stop=estop)
+
+    def _require_uia_confirmation(
+        action: str,
+        hwnd: int,
+        kwargs: Dict[str, Any],
+        recomputed_fp: str,
+    ) -> str:
+        """Fail-closed durable-only confirmation gate for consequential UIA tool handlers."""
+        import hmac
+        from core.uia_adapter import UIASecurityError
+
+        token_val = kwargs.get("confirmation_token") or kwargs.get("binding_id")
+        if not token_val:
+            raise PermissionError(
+                f"UIA tool '{action}' requires a valid durable confirmation_token / binding_id"
+            )
+
+        expected_fp = kwargs.get("operation_fingerprint")
+        if expected_fp is not None and not hmac.compare_digest(str(expected_fp), recomputed_fp):
+            raise UIASecurityError(
+                f"UIA tool '{action}' operation fingerprint mismatch after element resolution"
+            )
+
+        plan_id = kwargs.get("plan_id")
+        step_id = kwargs.get("step_id")
+        if not (plan_id and step_id):
+            raise PermissionError(
+                f"UIA tool '{action}' requires plan_id and step_id with durable confirmation token"
+            )
+
+        from core.durable_confirmation_store import (
+            ConsumeOutcome,
+            DurableConfirmationStore,
+        )
+        store = kwargs.get("confirmation_store") or DurableConfirmationStore()
+        outcome = store.consume(
+            binding_id=str(token_val),
+            plan_id=str(plan_id),
+            step_id=str(step_id),
+            operation_fingerprint=recomputed_fp,
+        )
+        if outcome == ConsumeOutcome.FINGERPRINT_MISMATCH:
+            raise UIASecurityError(
+                f"UIA tool '{action}' durable confirmation fingerprint mismatch"
+            )
+        if outcome != ConsumeOutcome.CONSUMED:
+            raise PermissionError(
+                f"UIA tool '{action}' durable confirmation rejected: {outcome.value}"
+            )
+        return str(token_val)
+
+    def _uia_discover_windows_handler(**kwargs):
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        return [w.__dict__ for w in adapter.discover_windows(cancellation_token=token)]
+
+    def _uia_inspect_window_handler(hwnd=None, max_depth=5, **kwargs):
+        if hwnd is None:
+            raise ValueError("hwnd required")
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        return adapter.inspect_window(int(hwnd), max_depth=int(max_depth), cancellation_token=token)
+
+    def _uia_inspect_element_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        from core.uia_adapter import UIALocator
+        if hwnd is None:
+            raise ValueError("hwnd required")
+        loc = UIALocator(hwnd=int(hwnd), automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        return adapter.inspect_element(int(hwnd), loc, cancellation_token=token)
+
+    def _uia_set_focus_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        from core.uia_adapter import UIALocator
+        if hwnd is None:
+            raise ValueError("hwnd required")
+        loc = UIALocator(hwnd=int(hwnd), automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        return adapter.set_focus(int(hwnd), loc, cancellation_token=token)
+
+    def _uia_invoke_element_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        from core.uia_adapter import UIALocator, compute_uia_operation_fingerprint
+        if hwnd is None:
+            raise ValueError("hwnd required")
+        target_hwnd = int(hwnd)
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        adapter._check_emergency_stop("invoke_element")
+        adapter._check_cancellation(token, "invoke_element")
+        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
+            raise PermissionError(
+                "UIA tool 'invoke_element' requires a valid durable confirmation_token / binding_id"
+            )
+        loc = UIALocator(hwnd=target_hwnd, automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
+        resolved = adapter.resolve_element(target_hwnd, loc, cancellation_token=token)
+        recomputed_fp = compute_uia_operation_fingerprint(
+            action="invoke_element",
+            resolved_element=resolved,
+            locator=loc,
+            request_id=kwargs.get("request_id"),
+        )
+        _require_uia_confirmation("invoke_element", target_hwnd, kwargs, recomputed_fp)
+        return adapter.invoke_element(target_hwnd, loc, cancellation_token=token)
+
+    def _uia_set_value_handler(hwnd=None, value=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        from core.uia_adapter import UIALocator, compute_uia_operation_fingerprint
+        if hwnd is None or value is None:
+            raise ValueError("hwnd and value required")
+        target_hwnd = int(hwnd)
+        adapter = _make_uia_adapter(kwargs)
+        token = kwargs.get("cancellation_token")
+        adapter._check_emergency_stop("set_value")
+        adapter._check_cancellation(token, "set_value")
+        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
+            raise PermissionError(
+                "UIA tool 'set_value' requires a valid durable confirmation_token / binding_id"
+            )
+        loc = UIALocator(hwnd=target_hwnd, automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
+        resolved = adapter.resolve_element(target_hwnd, loc, cancellation_token=token)
+        recomputed_fp = compute_uia_operation_fingerprint(
+            action="set_value",
+            resolved_element=resolved,
+            locator=loc,
+            value=str(value),
+            request_id=kwargs.get("request_id"),
+        )
+        _require_uia_confirmation("set_value", target_hwnd, kwargs, recomputed_fp)
+        return adapter.set_value(target_hwnd, loc, str(value), cancellation_token=token)
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::discover_windows",
+        module      = "uia",
+        action      = "discover_windows",
+        description = "Discover eligible visible top-level windows via UI Automation.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [],
+        aliases     = ["discover windows", "list uia windows", "find windows"],
+        tags        = ["uia", "windows", "accessibility", "discovery"],
+        handler     = _uia_discover_windows_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::inspect_window",
+        module      = "uia",
+        action      = "inspect_window",
+        description = "Inspect bounded accessibility tree of a window.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("max_depth", "int", required=False, default=5, description="Maximum tree traversal depth"),
+        ],
+        aliases     = ["inspect window", "dump window tree", "uia tree"],
+        tags        = ["uia", "inspect", "accessibility", "tree"],
+        handler     = _uia_inspect_window_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::inspect_element",
+        module      = "uia",
+        action      = "inspect_element",
+        description = "Inspect accessibility properties of a specific UI element.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+            ParamSpec("control_type", "str", required=False, description="Expected control type"),
+        ],
+        aliases     = ["inspect element", "uia element info"],
+        tags        = ["uia", "inspect", "element", "accessibility"],
+        handler     = _uia_inspect_element_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::set_focus",
+        module      = "uia",
+        action      = "set_focus",
+        description = "Set keyboard focus to a UI element.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["focus element", "set uia focus"],
+        tags        = ["uia", "focus", "element", "control"],
+        handler     = _uia_set_focus_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::invoke_element",
+        module      = "uia",
+        action      = "invoke_element",
+        description = "Invoke (click/activate) a UI control via UIA InvokePattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["invoke control", "uia click", "uia invoke"],
+        tags        = ["uia", "invoke", "click", "control"],
+        handler     = _uia_invoke_element_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::set_value",
+        module      = "uia",
+        action      = "set_value",
+        description = "Set value on an editable control via UIA ValuePattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("value", "str", required=True, description="Value to set"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["set uia value", "uia type", "uia edit"],
+        tags        = ["uia", "value", "edit", "control"],
+        handler     = _uia_set_value_handler,
+    ))
+
     return r
 
 
@@ -1031,3 +1380,18 @@ def _build_registry() -> ToolRegistry:
 # Module-level singleton — import this directly
 # ══════════════════════════════════════════════════════════════════════════════
 ORBIT_REGISTRY: ToolRegistry = _build_registry()
+
+
+def classify_action_risk(
+    action_name: str,
+    module: Optional[str] = None,
+    registry: Optional[ToolRegistry] = None,
+) -> RiskLevel:
+    """
+    Classify *action_name* into a RiskLevel using *registry* (default: ORBIT_REGISTRY).
+    Unmapped actions fail closed to RiskLevel.DANGEROUS, never RiskLevel.SAFE.
+    """
+    reg = registry if registry is not None else ORBIT_REGISTRY
+    if reg is None:
+        return RiskLevel.DANGEROUS
+    return reg.get_action_risk(action_name, module=module)

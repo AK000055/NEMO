@@ -1026,18 +1026,13 @@ class TestSecurityFinalAudit:
         sm.execute.assert_not_called()
 
     def test_shell_true_in_system_control_is_documented_last_resort(self):
-        """shell=True in system_control.py must be documented and wrapped."""
+        """shell=True must not be used in system_control.py (all calls enforce shell=False)."""
         sc_file = _ROOT / "modules" / "system_control.py"
         assert sc_file.exists(), "system_control.py not found"
         content = sc_file.read_text(encoding="utf-8", errors="ignore")
-        assert "shell=True" in content
-        # Must have 'Last attempt' comment
-        assert "Last attempt" in content or "last resort" in content.lower()
-        # Must be wrapped in try/except
-        shell_idx = content.index("shell=True")
-        surrounding = content[max(0, shell_idx - 200):shell_idx + 200]
-        assert "except" in surrounding, \
-            "shell=True in system_control.py not wrapped in try/except"
+        assert "shell=True" not in content, \
+            "Unexpected shell=True in modules/system_control.py"
+        assert "shell=False" in content
 
     def test_no_hardcoded_credential_patterns_in_nemo_source(self):
         """Scan NEMO source (not third-party) for hardcoded credentials."""

@@ -139,6 +139,7 @@ _DURATION_MAP: Dict[str, float] = {
     "communication":2.0,
     "media":        1.0,
     "system":       1.0,
+    "uia":          1.5,
     "llm":          4.0,
     "planner":      0.5,
     "unknown":      2.0,

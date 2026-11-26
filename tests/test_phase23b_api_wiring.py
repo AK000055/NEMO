@@ -414,7 +414,8 @@ def test_preconfirmed_execution_delegates_to_engine():
     assert resp.success is True
     assert resp.api_used is True
     assert resp.api_operation_id == "restart_service"
-    assert "completed successfully" in resp.response
+    assert "restart_service" in resp.response
+    assert "completed" in resp.response
 
 
 def test_execution_failure_handling():
@@ -482,7 +483,7 @@ def test_fallback_to_stage8_when_no_api_match():
     controller.attach_api_capability_service(mock_api_service)
 
     mock_runtime = mock.MagicMock()
-    mock_runtime.run.return_value = {
+    mock_runtime.execute_direct.return_value = {
         "status": "success",
         "steps_passed": 1,
         "steps_failed": 0,
@@ -492,8 +493,10 @@ def test_fallback_to_stage8_when_no_api_match():
     req = AgentRequest(text="open my documents folder")
     resp = controller.handle(req, runtime=mock_runtime)
 
-    # Verification: runtime.run() WAS called because API Stage 7.6 fell through
-    mock_runtime.run.assert_called_once_with("open my documents folder")
+    # Verification: Stage 10 execute_direct() WAS called without re-entering runtime.run()
+    mock_runtime.execute_direct.assert_called_once()
+    assert mock_runtime.execute_direct.call_args[0][0] == "open my documents folder"
+    mock_runtime.run.assert_not_called()
     assert resp.success is True
     assert resp.api_used is False
 
@@ -666,8 +669,9 @@ def test_response_safety_untrusted_data():
     resp = controller.handle(req)
 
     assert resp.success is True
-    # The response text must NOT evaluate or display raw dangerous payload directly as executable command
-    assert "completed successfully" in resp.response
+    # Phase 25B formats API output safely as untrusted text without execution
+    assert "get_current_weather" in resp.response
+    assert "completed" in resp.response
     # The response data is safely isolated in execution_summary
     assert resp.execution_summary.get("response_data") == malicious_body
 

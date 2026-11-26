@@ -211,6 +211,53 @@ CAPABILITY_REGISTRY: Dict[str, CapabilityDescriptor] = {
         requires_confirmation=True,
         max_trust_level=PluginTrustLevel.BUILTIN,
     ),
+
+    # ── Development capabilities (DEV-1) ───────────────────────────────────────
+    # File read/write only; no execution or git operations in DEV-1.
+    "coding.read": CapabilityDescriptor(
+        name="coding.read",
+        level=CapabilityLevel.READ_ONLY,
+        description="Read source files for analysis. No execution.",
+        max_trust_level=PluginTrustLevel.TRUSTED,
+    ),
+    "coding.write": CapabilityDescriptor(
+        name="coding.write",
+        level=CapabilityLevel.CONFIRM_REQUIRED,
+        description="Write or modify source files within a project scope.",
+        requires_confirmation=True,
+        max_trust_level=PluginTrustLevel.BUILTIN,
+    ),
+    # DEV-2+ operations — defined here for capability registry completeness.
+    # Not executable until DEV-2 is approved.
+    "coding.run_command": CapabilityDescriptor(
+        name="coding.run_command",
+        level=CapabilityLevel.RESTRICTED,
+        description="Execute shell commands within a bounded project scope (DEV-2+).",
+        requires_confirmation=True,
+        dangerous_patterns=(".*",),
+        max_trust_level=PluginTrustLevel.BUILTIN,
+    ),
+    "coding.git_add": CapabilityDescriptor(
+        name="coding.git_add",
+        level=CapabilityLevel.CONFIRM_REQUIRED,
+        description="Stage files for commit within project scope (DEV-3+).",
+        requires_confirmation=True,
+        max_trust_level=PluginTrustLevel.BUILTIN,
+    ),
+    "coding.git_commit": CapabilityDescriptor(
+        name="coding.git_commit",
+        level=CapabilityLevel.RESTRICTED,
+        description="Commit staged changes (DEV-3+). Always requires confirmation.",
+        requires_confirmation=True,
+        max_trust_level=PluginTrustLevel.BUILTIN,
+    ),
+    "coding.git_branch": CapabilityDescriptor(
+        name="coding.git_branch",
+        level=CapabilityLevel.RESTRICTED,
+        description="Create or switch git branches (DEV-3+). Always requires confirmation.",
+        requires_confirmation=True,
+        max_trust_level=PluginTrustLevel.BUILTIN,
+    ),
 }
 
 

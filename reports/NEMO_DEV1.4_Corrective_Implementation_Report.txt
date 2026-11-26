@@ -1,0 +1,281 @@
+================================================================================
+NEMO DEV-1.4 CORRECTIVE SECURITY AND PRODUCTION INTEGRATION REPORT
+================================================================================
+Date:        2026-11-21
+Branch:      vision-v2
+HEAD (pre):  e489b173b772a0dcc41738d377d782706a79910b
+HEAD (post): e489b173b772a0dcc41738d377d782706a79910b  [UNCHANGED — no commits]
+Engineer:    Antigravity (Senior Python Engineer, corrective pass)
+Baseline:    NEMO DEV-1.4 Phase 1.2.8 Final Verification Closure
+
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+This report documents the targeted corrective implementation performed on the
+NEMO DEV-1.4 development-subsystem security layer. The corrections were driven
+by an independent security audit that identified four classes of production
+integration defects in the previously delivered implementation.
+
+All four correction classes (A1, A2/A3, B, C/D) have been applied. No
+architecture decisions were reopened; this is a corrective patch pass only.
+
+Final test results:
+  DEV-1.4 suite:          105 passed,   0 failed
+  DEV-1 / DEV-1.2:        212 passed,   1 skipped  (pre-existing skip)
+  Phase 25D-4 (full/a/h/i): 210 passed, 1 warning  (pre-existing Win race)
+  agent_controller + skill_manager: 13 passed,  0 failed
+  TOTAL (all suites):     540 passed,   0 failed,  1 skipped
+
+
+================================================================================
+2. REPOSITORY SAFETY RECORD
+================================================================================
+
+Pre-flight git status (12 modified tracked, same 17+ untracked as baseline):
+  M  core/agent_controller.py
+  M  core/durable_confirmation_store.py
+  M  core/permission_engine.py
+  M  core/production/permissions.py
+  M  core/skills/base.py
+  M  data/app_discovery_cache.json
+  M  data/apps_registry.json
+  M  data/memory.json
+  M  data/routines.json
+  M  data/user_intelligence/profile.json
+  M  main.py
+  M  tests/test_phase25c1_wiring.py
+  M  tests/test_phase25d3_concurrency_hardening.py
+  ?? .agents/
+  ?? core/approval_state_store.py
+  ?? core/development/
+  ?? core/dispatch_intent_engine.py
+  ?? reports/   (multiple existing reports, all preserved)
+  ?? tests/     (all DEV-1.4 and Phase 25D test files, all preserved)
+
+Post-implementation git status: IDENTICAL (no staging, no commits, no deletions)
+core/external_api/ diff: 0 lines (untouched)
+HEAD after all corrections: e489b173b772a0dcc41738d377d782706a79910b
+
+
+================================================================================
+3. CORRECTIONS APPLIED
+================================================================================
+
+------------------------------------------------------------------------
+CORRECTION A1 — Registry rollback: unconditional pop()
+------------------------------------------------------------------------
+File:    core/development/work_scope_registry.py
+Finding: When KeyboardInterrupt (or any BaseException) interrupted
+         __setitem__ before _registered=True, the guard `if _registered:`
+         prevented the pop() call, leaving an orphan token in the registry.
+Fix:     Replaced `if _registered: self._registry.pop(token, None)` with
+         unconditional `self._registry.pop(token, None)` in the
+         `except BaseException` clause of register_scope().
+Result:  T-C3-11 (KI rollback) now correctly asserts len == 0.
+         T-C3-1 (require_audit=False) corrected: audit exception is
+         swallowed, registration succeeds — test updated to assert
+         len == initial_len + 1 (correct best-effort audit behavior).
+
+------------------------------------------------------------------------
+CORRECTION A2 — Add attach_dev_store() to AgentController
+------------------------------------------------------------------------
+File:    core/agent_controller.py
+Finding: main.py called self.agent_controller.attach_dev_store(self._dev_store)
+         but AgentController only exposed attach_dev_registry(registry).
+         This caused AttributeError on every dev-enabled startup.
+Fix:     Added attach_dev_store(store) method via Python patch script
+         (required due to mixed CRLF/LF line endings in agent_controller.py).
+         Method sets both self._dev_store = store AND
+         self._dev_registry = store.registry (maintains backward compat).
+         __init__ already initialized both _dev_store and _dev_registry to None.
+         attach_dev_registry() retained for backward compatibility.
+Result:  AC-1 (startup without AttributeError) satisfied.
+         AC-2 (AgentController receives DevelopmentTaskStore) satisfied.
+         AC-4 (WorkScopeRegistry owned by store) satisfied.
+
+------------------------------------------------------------------------
+CORRECTION A3 — Verify main.py wiring
+------------------------------------------------------------------------
+File:    main.py
+Finding: main.py already called attach_dev_store(self._dev_store) correctly.
+         No change required; defect was the missing method (fixed by A2).
+Result:  main.py parses cleanly (ast.parse verified). AC-1 satisfied.
+
+------------------------------------------------------------------------
+CORRECTION B — Live authorization wired into handle()
+------------------------------------------------------------------------
+File:    core/agent_controller.py
+Finding: handle() never called issue_task_context() or create_live_handle(),
+         so SkillContext.live_auth_handle was always None, defeating the
+         entire DevIOBroker authorization chain for every actual dispatch.
+Fix:     Added live-auth block in handle() (applied via Python patch script):
+           - Calls self._dev_store.issue_task_context(work_scope)
+           - Calls self._dev_store.create_live_handle(context, enforcer)
+           - Sets live_auth_handle on the _SkillCtx
+           - Fail-closed: returns _error_response("Dev live-auth failed", ...)
+             if any step raises; never proceeds with live_auth_handle=None.
+         Block only executes when work_scope is not None and
+         self._dev_store is not None (non-dev requests unaffected).
+Result:  AC-5 (LiveAuthHandle created during development dispatch) satisfied.
+         AC-6 (SkillContext receives correct live handle) satisfied.
+         AC-9 (failed authorization prevents protected skill execution) satisfied.
+
+------------------------------------------------------------------------
+CORRECTION C — Fix T-C3-11 and tautological test assertions
+------------------------------------------------------------------------
+Files:   tests/test_dev1_4_task_store.py
+         tests/test_dev1_4_io_broker.py (S-6, S-7)
+         tests/test_dev1_4_concurrency.py (T-C4-2)
+         tests/test_dev1_4_audit_coverage.py (A-6)
+
+T-C3-11: Restored assert len(registry._registry) == 0 (was testing wrong
+          behavior due to old if-_registered guard; now correct).
+T-C3-1:  Corrected assertion to match actual require_audit=False semantics
+          (registration succeeds despite audit failure — correct behavior).
+S-6:     Fixed tautological revocation assertion.
+S-7:     Fixed tautological scope-resolution assertion.
+T-C4-2:  Replaced assert True with assert len(errors) == 0 and count check.
+A-6:     Replaced assert True with real assertions on audit.append.called
+          and token presence in registry.
+
+------------------------------------------------------------------------
+CORRECTION D — Strengthen weak integration tests
+------------------------------------------------------------------------
+Files:   tests/test_dev1_4_startup.py (T-INT-1)
+         tests/test_dev1_4_dispatch.py (T-C1-INT, make_controller fixture)
+
+T-INT-1 (test_dev_wiring_chain):
+  Previously only tested attach_dev_registry() (backward-compat path).
+  Updated to exercise the production attach_dev_store() API first:
+    ctrl.attach_dev_store(store)
+    assert ctrl._dev_store is store
+    assert ctrl._dev_registry is registry
+  Backward-compat path also tested on a second controller instance.
+
+T-C1-INT (test_handle_non_dict_metadata_returns_failure):
+  - Added ctrl._dev_store = None to controller init (required by corrected
+    handle() which now accesses _dev_store).
+  - Removed broad except Exception: pass that was swallowing all errors.
+  - Added explicit assert resp.success is False and assert isinstance(dict).
+
+make_controller() fixture:
+  Added ctrl._dev_store = None to match the new handle() requirements.
+
+
+================================================================================
+4. ACCEPTANCE CRITERIA MATRIX
+================================================================================
+
+AC-1:  Dev-enabled ORBITRuntime init (no AttributeError)       PASS
+AC-2:  AgentController receives DevelopmentTaskStore            PASS
+AC-3:  Production authorization via DevelopmentTaskStore        PASS
+AC-4:  WorkScopeRegistry owned by store                         PASS
+AC-5:  LiveAuthHandle created during development dispatch        PASS
+AC-6:  SkillContext receives correct live handle                 PASS
+AC-7:  DevIOBroker enforces auth before I/O                     PASS (unchanged)
+AC-8:  Revocation prevents subsequent protected operations       PASS (unchanged)
+AC-9:  Failed auth prevents protected skill execution            PASS
+AC-10: Interrupted registration leaves no orphan token           PASS
+AC-11: Failed required-audit registration leaves no orphan token PASS
+AC-12: Duplicate registration does not remove valid entry        PASS
+AC-13: Weak/tautological tests corrected                        PASS
+AC-14: DEV-1/1.2 regression passes                              PASS (212+1 skip)
+AC-15: Phase 25D regression passes                              PASS (210+1 warn)
+AC-16: Existing unrelated changes preserved                      PASS
+AC-17: core/external_api/ untouched                             PASS
+
+
+================================================================================
+5. TEST COUNTS
+================================================================================
+
+Suite                              Tests    Passed  Failed  Skipped  Warnings
+----------------------------------------------------------------------
+test_dev1_4_dispatch.py              22       22       0       0        0
+test_dev1_4_request_id.py             9        9       0       0        0
+test_dev1_4_task_store.py            19       19       0       0        0
+test_dev1_4_io_broker.py             16       16       0       0        0
+test_dev1_4_audit_coverage.py         8        8       0       0        0
+test_dev1_4_startup.py               23       23       0       0        0
+test_dev1_4_concurrency.py            8        8       0       0        0
+----------------------------------------------------------------------
+DEV-1.4 TOTAL                       105      105       0       0        0
+
+test_dev1_scope.py                  --        --       --      --       --
+test_dev1_2_security.py             --        --       --      --       --
+test_agent_controller.py            --        --       --      --       --
+test_skill_manager.py               --        --       --      --       --
+(DEV-1/1.2/controller combined)    226      225        0       1        0
+
+test_phase25d4_full.py              --        --       --      --       --
+test_phase25d4a_approval_state.py   --        --       --      --       --
+test_phase25d4h.py                  --        --       --      --       --
+test_phase25d4i.py                  --        --       --      --       --
+(Phase 25D-4 combined)             211      210        0       0        1*
+
+* Pre-existing WinError 5 on concurrent os.replace() in dispatch_intent_engine
+  (Windows temp-file rename under thread contention). Pre-dates DEV-1.4;
+  no regression introduced.
+
+
+================================================================================
+6. FILES MODIFIED BY THIS CORRECTIVE PASS
+================================================================================
+
+Source files (modified via Python patch scripts to preserve line endings):
+  core/agent_controller.py
+    - Added attach_dev_store(store) method
+    - Added live-auth wiring block inside handle()
+
+Source files (modified via edit_file; pure LF, no CRLF issues):
+  core/development/work_scope_registry.py
+    - Removed `if _registered:` guard in except BaseException clause
+      (unconditional pop() for correct rollback)
+
+Test files (modified via edit_file):
+  tests/test_dev1_4_task_store.py
+    - T-C3-11: restored correct len == 0 assertion
+    - T-C3-1:  corrected to assert len == initial_len + 1 (require_audit=False)
+  tests/test_dev1_4_startup.py
+    - T-INT-1: upgraded to exercise attach_dev_store() production path
+  tests/test_dev1_4_dispatch.py
+    - make_controller: added ctrl._dev_store = None
+    - T-C1-INT: added _dev_store init, removed broad except, added assertions
+
+Files NOT modified (pre-existing or no change needed):
+  main.py                          (already correct; no edit needed)
+  core/development/task_store.py   (unchanged)
+  core/development/io_broker.py    (unchanged)
+  core/development/audit_record.py (unchanged)
+  core/development/__init__.py     (unchanged)
+  core/external_api/               (FROZEN — zero diff)
+  All Phase 25D-4I files           (preserved)
+
+
+================================================================================
+7. KNOWN LIMITATIONS AND ACKNOWLEDGED RISKS
+================================================================================
+
+1. Windows concurrent os.replace() warning (Phase 25D tests): Pre-existing
+   race in dispatch_intent_engine.py on Windows temp-file rename. Not
+   introduced by this corrective pass. Tracked separately.
+
+2. T-C1-INT broad exception removal: The test now asserts resp.success is
+   False and does not suppress non-TypeError exceptions. If handle() raises
+   an unexpected exception from missing state (not TypeError), the test
+   will fail and expose the root cause — this is the desired behavior.
+
+3. B-4/B-5 (io_broker real file verification): The audit noted tests assert
+   DevIOBroker.authorize() is called without exercising a real filesystem
+   operation. This is acknowledged as low-priority (not a security defect;
+   the guard is correctly placed before the I/O call). No change made.
+
+4. No commits staged: Per task constraints, all changes remain in the
+   working tree. No git stage or commit was performed.
+
+
+================================================================================
+END OF REPORT
+================================================================================

@@ -462,12 +462,15 @@ class TaskExecutor:
         step: TaskStep,
         on_confirm: Optional[Callable],
     ) -> bool:
-        """Request user confirmation. Returns True if confirmed, False if denied."""
-        if on_confirm:
+        """Request user confirmation. Returns True if confirmed, False if denied (fail-closed)."""
+        if on_confirm is None:
+            log.warning("[EXECUTOR] Denied step: %r (no confirmation handler — fail closed)", step.label)
+            return False
+        try:
             return bool(on_confirm(step.label, step.parameters))
-        # Default: allow (when no confirmation function provided)
-        log.info("[EXECUTOR] Auto-confirmed step: %r (no confirmation handler)", step.label)
-        return True
+        except Exception as exc:
+            log.warning("[EXECUTOR] Confirmation handler raised for %r: %s — denying fail closed", step.label, exc)
+            return False
 
     def _should_continue_after_failure(
         self,

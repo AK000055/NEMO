@@ -87,6 +87,7 @@ from core.execution_monitor    import ExecutionMonitor, ExecutionSession, RetryP
 from core.provider_manager     import ProviderManager, ProviderCapability, ProviderScore
 from core.agent_controller     import AgentController, AgentRequest, AgentResponse, AgentState
 from core.agent_loop           import AgentLoop, ExecutionContext, GoalStatus, GoalRecord
+from core.cancellation         import EmergencyStop, StoppedError
 from core.memory_engine        import MemoryEngine
 from core.routine_engine       import RoutineEngine
 from core.task_planner         import TaskPlanner, TaskPlanResult, PlanStatus, StepStatus
@@ -155,10 +156,30 @@ class ORBITRuntime:
 
     def __init__(self, debug: bool = False) -> None:
         self.debug    = debug
+
+        # ── DEV-1.4: Config loading (must precede ALL subsystem constructors) ──
+        _raw_cfg: dict = {}
+        _cfg_path = _ROOT / "config.json"
+        if _cfg_path.exists():
+            import json as _json
+            with open(_cfg_path, encoding="utf-8") as _f:
+                _raw_cfg = _json.load(_f)
+            if not isinstance(_raw_cfg, dict):
+                raise ValueError(
+                    f"config.json root must be a JSON object (dict), "
+                    f"got {type(_raw_cfg).__name__}"
+                )
+
+        self.emergency_stop = EmergencyStop()
         self.parser   = NLPWorkflowParser(verbose=debug)
-        self.engine   = TaskAutomationEngine(verbose=debug)
+        self.engine   = TaskAutomationEngine(
+            verbose=debug,
+            emergency_stop=self.emergency_stop,
+        )
         self.context  = ContextEngine(debug=debug)
         self.registry = ORBIT_REGISTRY
+        if hasattr(self.registry, "bind_emergency_stop"):
+            self.registry.bind_emergency_stop(self.emergency_stop)
         self.memory   = MemoryEngine(verbose=debug)
         self.planner  = AgentPlanner(
             registry=ORBIT_REGISTRY,
@@ -228,15 +249,6 @@ class ORBITRuntime:
         # ── Phase 9: Cognitive Strategy Engine ──────────────────────────────────
         # Determines HOW ORBIT approaches every task before planning or
         # model selection begins. Wired into AgentController as Stage 3.5.
-        _raw_cfg:   dict = {}
-        _cfg_path = _ROOT / "config.json"
-        if _cfg_path.exists():
-            import json as _json
-            try:
-                with open(_cfg_path, encoding="utf-8") as _f:
-                    _raw_cfg = _json.load(_f)
-            except Exception:
-                pass
         _cog_cfg = _raw_cfg.get("cognitive", {})
         self.cognitive_engine: CognitiveStrategyEngine = CognitiveStrategyEngine(
             config=_cog_cfg
@@ -295,7 +307,23 @@ class ORBITRuntime:
             llm                = self.llm,
             verbose            = False,
             cognitive_engine   = self.cognitive_engine,  # Phase 9
+            emergency_stop     = self.emergency_stop,    # M1.5 shared latch
         )
+
+        # ── DEV-1.4: Development subsystem wiring ──────────────
+        _dev_cfg = _raw_cfg.get("development", {})
+        if isinstance(_dev_cfg, dict) and _dev_cfg.get("enabled", False):
+            from core.development.audit_record import get_shared_audit_log
+            from core.development.work_scope_registry import WorkScopeRegistry
+            from core.development.task_store import DevelopmentTaskStore
+            _audit_path = _ROOT / "data" / "dev_audit.jsonl"
+            self._dev_audit = get_shared_audit_log(_audit_path, enable_hash_chain=True)
+            _dev_registry = WorkScopeRegistry(
+                audit_log=self._dev_audit,
+                require_audit=True,
+            )
+            self._dev_store = DevelopmentTaskStore(registry=_dev_registry)
+            self.agent_controller.attach_dev_store(self._dev_store)
 
         # ── Wire context engine into execution engine ─────────────────────────
         # Allows workflow steps with module='context' to resolve to the live
@@ -306,9 +334,10 @@ class ORBITRuntime:
         # Goal-oriented autonomous execution. Iterates over ExecutionPlan steps
         # one at a time via runtime.run(). Attached to AgentController Stage 10.
         self.agent_loop: AgentLoop = AgentLoop(
-            planner = self.autonomous_planner,
-            memory  = self.memory,
-            verbose = False,
+            planner        = self.autonomous_planner,
+            memory         = self.memory,
+            verbose        = False,
+            emergency_stop = self.emergency_stop,
         )
         self.agent_controller.attach_loop(self.agent_loop)
 
@@ -781,6 +810,67 @@ class ORBITRuntime:
                 f"time={_plan.metadata.get('planning_time_ms', 0):.1f}ms"
             ))
 
+        return self.execute_direct(
+            command,
+            resolved=resolved,
+            intent_result=_intent_result,
+            decision=_decision,
+            plan=_plan,
+        )
+
+    def execute_direct(
+        self,
+        command: str,
+        *,
+        resolved: Optional[str] = None,
+        intent_result: Optional[Any] = None,
+        decision: Optional[Any] = None,
+        plan: Optional[Any] = None,
+        confirmation_context: Optional[Dict[str, Any]] = None,
+    ) -> Result:
+        """
+        Phase 26I: Targeted workflow planning and engine execution without
+        re-running memory extraction, context resolution, intent routing,
+        decision routing, or autonomous planning.
+
+        Called by AgentController Stage 10 and by ORBITRuntime.run().
+        """
+        self.emergency_stop.check()
+
+        if not command or not command.strip():
+            return {
+                "status":   "error",
+                "message":  "Empty command — nothing to do.",
+                "command":  command,
+                "workflow": [],
+            }
+
+        from types import SimpleNamespace as _SNS
+        resolved = resolved if resolved is not None else command
+        _intent_result = intent_result if intent_result is not None else _SNS(
+            intent="unknown",
+            confidence=0.0,
+            method="direct",
+            source="agent_controller",
+            entities={},
+            classification_time_ms=0.0,
+        )
+        _decision = decision if decision is not None else _SNS(
+            engine="direct",
+            provider=None,
+            planner_required=False,
+            confidence=0.0,
+            decision_time_ms=0.0,
+        )
+        _plan = plan if plan is not None else _SNS(
+            metadata={"mode": "direct"},
+            estimated_steps=0,
+            confidence=0.0,
+            requires_confirmation=False,
+            estimated_duration=0.0,
+            summary="",
+        )
+
         t0 = time.perf_counter()
         used_planner = False
         llm_planned  = False
@@ -882,10 +972,19 @@ class ORBITRuntime:
                 f"steps={_em_session.total_steps}"
             ))
 
-        result = self.engine.run(
-            executable,
-            workflow_name=command[:60] + ("…" if len(command) > 60 else ""),
-        )
+        import inspect as _inspect
+        _run_sig = _inspect.signature(self.engine.run)
+        if "confirmation_context" in _run_sig.parameters:
+            result = self.engine.run(
+                executable,
+                workflow_name=command[:60] + ("…" if len(command) > 60 else ""),
+                confirmation_context=confirmation_context,
+            )
+        else:
+            result = self.engine.run(
+                executable,
+                workflow_name=command[:60] + ("…" if len(command) > 60 else ""),
+            )
 
         # Record result in monitor (observational — no execution logic)
         self.execution_monitor.record_result(_em_session, result, executable)
@@ -4658,6 +4757,36 @@ def _make_cli_progress_fn() -> "Callable[[int, int, str, str], None]":
     return _progress_fn
 
 
+def _dispatch_via_agent_controller(
+    runtime: ORBITRuntime,
+    text: str,
+    *,
+    source: str = "cli",
+    voice: bool = False,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Phase 26I: Route CLI/REPL/demo/voice commands through AgentController."""
+    from core.agent_controller import AgentRequest as _AgentRequest
+    _ac_req = _AgentRequest(
+        text=text,
+        voice=voice,
+        source=source,
+        metadata=dict(metadata) if metadata else {},
+    )
+    _ac_resp = runtime.agent_controller.handle(_ac_req, runtime=runtime)
+    if _ac_resp._full_engine_result:
+        return _ac_resp._full_engine_result
+    return {
+        "status": "success" if _ac_resp.success else "error",
+        "message": _ac_resp.response,
+        "steps_passed": _ac_resp.execution_summary.get("steps_passed", 0),
+        "steps_failed": _ac_resp.execution_summary.get("steps_failed", 0),
+        "steps_skipped": _ac_resp.execution_summary.get("steps_skipped", 0),
+        "elapsed_s": _ac_resp.execution_summary.get("elapsed_s", 0.0),
+        "parse_ms": 0,
+    }
+
+
 def _run_interactive(debug: bool = False) -> None:
     _print_banner()
 
@@ -5048,7 +5177,16 @@ def _run_interactive(debug: bool = False) -> None:
                     print(cyan(f"  [VOICE] Heard: {text!r}  — executing…\n"))
                     workflow = runtime.parser.parse(text)
                     _print_workflow_preview(workflow)
-                    result = runtime.run(text)
+                    result = _dispatch_via_agent_controller(
+                        runtime,
+                        text,
+                        source="voice",
+                        voice=True,
+                        metadata={
+                            "confirmation_fn": _make_cli_confirmation_fn(),
+                            "progress_fn": _make_cli_progress_fn(),
+                        },
+                    )
                     _print_result(result)
                 else:
                     print(yellow("  [VOICE] Nothing heard. Try again.\n"))
@@ -5432,7 +5570,15 @@ def _run_interactive(debug: bool = False) -> None:
                 print(bold(f"  > {cmd}"))
                 workflow = runtime.parser.parse(cmd)
                 _print_workflow_preview(workflow)
-                result   = runtime.run(cmd)
+                result = _dispatch_via_agent_controller(
+                    runtime,
+                    cmd,
+                    source="demo",
+                    metadata={
+                        "confirmation_fn": _make_cli_confirmation_fn(),
+                        "progress_fn": _make_cli_progress_fn(),
+                    },
+                )
                 _print_result(result)
                 time.sleep(0.5)
             continue

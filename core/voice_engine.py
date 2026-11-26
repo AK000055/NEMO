@@ -1437,7 +1437,7 @@ class VoiceEngine:
             if self._runtime is not None:
                 try:
                     _vlog(f"[EXEC] Dispatching command to runtime: {command!r}")
-                    result = self._runtime.run(command)
+                    result = self._dispatch_command_to_runtime(command)
                     status = result.get('status', 'error')
                     _vlog(f"[EXEC] Runtime returned status={status!r}")
                     self._set_state(VoiceState.SPEAKING)
@@ -1462,6 +1462,35 @@ class VoiceEngine:
                 pass
 
         _vlog("Dispatch thread stopped")
+
+    def _dispatch_command_to_runtime(self, command: str) -> Dict[str, Any]:
+        """Route voice commands through VoiceAdapter or AgentController when available."""
+        rt = self._runtime
+        rt_dict = getattr(rt, "__dict__", {})
+        rt_type = type(rt)
+
+        has_voice_adapter = "voice_adapter" in rt_dict or hasattr(rt_type, "voice_adapter")
+        if has_voice_adapter:
+            adapter = getattr(rt, "voice_adapter", None)
+            if adapter is not None and adapter is not rt:
+                return adapter.run(command)
+
+        has_agent_ctrl = "agent_controller" in rt_dict or hasattr(rt_type, "agent_controller")
+        if has_agent_ctrl:
+            ctrl = getattr(rt, "agent_controller", None)
+            if ctrl is not None:
+                from core.agent_controller import AgentRequest as _AgentRequest
+                req = _AgentRequest(text=command, voice=True, source="voice")
+                resp = ctrl.handle(req, runtime=rt)
+                if getattr(resp, "_full_engine_result", None):
+                    return resp._full_engine_result
+                return {
+                    "status": "success" if getattr(resp, "success", False) else "error",
+                    "message": getattr(resp, "response", "") or "",
+                    "results": [],
+                }
+
+        return rt.run(command)
 
     def _tts_worker(self) -> None:
         """

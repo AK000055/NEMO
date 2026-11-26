@@ -133,6 +133,20 @@ class ApplicationAgentSkill(Skill):
 
     def execute(self, request: SkillRequest, context: SkillContext) -> SkillResponse:
         t0 = time.perf_counter()
+        es = getattr(context, "emergency_stop", None) if context else None
+        if es is not None and (es.is_active() if hasattr(es, "is_active") else bool(es.is_set())):
+            from core.cancellation import StoppedError
+            raise StoppedError("EmergencyStop active — application skill execution blocked")
+
+        token = getattr(request, "cancellation_token", None) or getattr(context, "cancellation_token", None)
+        if token is not None and getattr(token, "is_cancelled", lambda: False)():
+            return SkillResponse(
+                success=False,
+                message=f"[{self.name}] Operation cancelled: {getattr(token, 'reason', '')}",
+                data={"status": "cancelled", "reason": getattr(token, "reason", "")},
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t0,
+            )
         intent = request.intent or "application.task"
 
         # Status / cancel queries
@@ -166,16 +180,14 @@ class ApplicationAgentSkill(Skill):
 
         agent = self._get_agent(context)
 
-        # Route confirmation callback through existing AgentController mechanism
-        def _confirm(label: str, params: dict) -> bool:
-            """Default: allow but log. Real confirmation raised by AgentController."""
-            log.info("[APPLICATION_SKILL] Auto-confirming: %r", label)
-            return True
+        # M1.6: Fail closed when no real confirmation handler is provided
+        meta = getattr(request, "metadata", None) or {}
+        on_confirm = meta.get("confirmation_fn") if isinstance(meta, dict) else None
 
         try:
             result = agent.run(
                 goal=goal,
-                on_confirm=_confirm,
+                on_confirm=on_confirm,
                 use_ai_content=True,
             )
 

@@ -1,0 +1,739 @@
+================================================================================
+  NEMO DEV-1.4 — POST-IMPLEMENTATION INDEPENDENT SECURITY AND CODE REVIEW
+================================================================================
+
+  Document ID     : NEMO-DEV-1.4-PIR
+  Version         : 1.0
+  Date            : 2026-11-15
+  Project         : NEMO (ORBIT Autonomous Agent)
+  Repository      : C:\Users\LENOVO\orbit
+  Branch          : vision-v2
+  HEAD            : e489b173b772a0dcc41738d377d782706a79910b
+  Classification  : POST-IMPLEMENTATION REVIEW (Code Review, Security Audit)
+  Prepared by     : Independent Architecture and Security Review (Opus)
+
+================================================================================
+
+
+TABLE OF CONTENTS
+─────────────────
+
+  1.  Executive Summary
+  2.  Repository and Git Preflight
+  3.  Implementation Scope Assessment
+  4.  PRE-1 Through PRE-6 Verification
+  5.  Detailed Security and Architecture Review
+  6.  Configuration and Runtime Integration Review
+  7.  Test Execution Results
+  8.  Test Quality Assessment
+  9.  Regression and Change-Scope Review
+  10. Security Findings and Severity
+  11. Residual Risks
+  12. Phase 1.2.8 Acceptance Matrix
+  13. Final Acceptance Verdict
+  14. Recommended Next Development Milestone
+
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+  VERDICT: ██ C. NOT ACCEPTED — IMPLEMENTATION NOT PERFORMED ██
+
+  The DEV-1.4 Sonnet implementation phase WAS NEVER EXECUTED.
+
+  The repository is in exactly the same state as before the
+  implementation was authorized. The HEAD commit has not changed. No new
+  test files were created. No source files were modified for DEV-1.4
+  purposes. The seven required test files do not exist. The
+  DevelopmentTaskStore class does not exist. The DevIOBroker class does
+  not exist. The WorkScopeRegistry has not been hardened. Configuration
+  validation has not been added to main.py. No implementation condition
+  from Phase 1.2.8 §13 has been satisfied.
+
+  This is not a case of partial or incorrect implementation. The
+  implementation was simply never performed.
+
+  All pre-existing code (DEV-1, DEV-1.2, Phase 25D-4) remains intact
+  and passes its tests. There is no regression. There is no damage.
+
+  The recommended action is to execute the DEV-1.4 implementation
+  phase as originally authorized.
+
+
+================================================================================
+2. REPOSITORY AND GIT PREFLIGHT
+================================================================================
+
+2.1. Branch and HEAD
+─────────────────────
+
+  Item              Value                                            Status
+  ──────────────    ───────────────────────────────────────────────  ────────
+  Repository path   C:\Users\LENOVO\orbit                           VERIFIED
+  Current branch    vision-v2                                       VERIFIED
+  HEAD commit       e489b173b772a0dcc41738d377d782706a79910b        VERIFIED
+
+  The HEAD commit is IDENTICAL to the pre-implementation expected HEAD.
+  No commits have been made since the architecture review phases.
+
+  Git log (recent):
+    e489b17 phase25d3: cross-process locking, durable retirement...
+    0937bac phase25d2: interactive step-specific confirmation
+    260947e phase25d1: durable confirmation replay protection
+    9dfa23e phase25c: multi-step orchestration dispatch...
+
+  No DEV-1.4 commit exists.
+
+2.2. Working Tree State
+───────────────────────
+
+  The working tree contains the same 12 pre-existing modified files
+  and the same untracked entries that existed before the implementation
+  was authorized.
+
+  Modified Files (12, all pre-existing, unchanged from P1.2.8 report):
+
+    M core/agent_controller.py
+    M core/durable_confirmation_store.py
+    M core/permission_engine.py
+    M core/production/permissions.py
+    M core/skills/base.py
+    M data/app_discovery_cache.json
+    M data/apps_registry.json
+    M data/memory.json
+    M data/routines.json
+    M data/user_intelligence/profile.json
+    M tests/test_phase25c1_wiring.py
+    M tests/test_phase25d3_concurrency_hardening.py
+
+  These modifications are Phase 25D-4 work, NOT DEV-1.4.
+
+  Untracked entries (17, including Phase 1.2.5-1.2.8 reports):
+
+    ?? .agents/
+    ?? core/approval_state_store.py
+    ?? core/development/
+    ?? core/dispatch_intent_engine.py
+    ?? reports/NEMO_DEV1.4_Phase_1.2.5_...Amendment.txt
+    ?? reports/NEMO_DEV1.4_Phase_1.2.6_...Verification.txt
+    ?? reports/NEMO_DEV1.4_Phase_1.2.7_...Amendment.txt
+    ?? reports/NEMO_DEV1.4_Phase_1.2.8_...Closure.txt
+    ?? reports/live_desktop_validation_2026-08-31T14-55-51.json
+    ?? reports/live_desktop_validation_2026-08-31T14-59-11.json
+    ?? test_output.txt
+    ?? tests/test_dev1_2_security.py
+    ?? tests/test_dev1_scope.py
+    ?? tests/test_phase25d4_full.py
+    ?? tests/test_phase25d4a_approval_state.py
+    ?? tests/test_phase25d4h.py
+    ?? tests/test_phase25d4i.py
+
+  core/development/ is untracked — it was created in DEV-1/DEV-1.2
+  (prior implementation phases). It has NOT been modified for DEV-1.4.
+
+2.3. Impact of This Review
+──────────────────────────
+
+  This review is READ-ONLY. The ONLY file created is this report.
+  No source code, test files, configuration, or Git state was modified.
+
+
+================================================================================
+3. IMPLEMENTATION SCOPE ASSESSMENT
+================================================================================
+
+3.1. Expected Deliverables (Phase 1.2.8 §13)
+──────────────────────────────────────────────
+
+  Phase 1.2.8 authorized the following implementation:
+
+    Source files to CREATE or MODIFY:
+      - core/development/work_scope_registry.py    (MODIFY — hardening)
+      - core/development/audit_record.py           (MODIFY — AuditWriteError)
+      - core/development/task_store.py              (CREATE — DevelopmentTaskStore)
+      - core/development/io_broker.py               (CREATE — DevIOBroker)
+      - core/agent_controller.py                   (MODIFY — dispatch integration)
+      - core/skills/base.py                        (MODIFY — SkillContext.work_scope)
+      - main.py                                    (MODIFY — runtime wiring)
+
+    Test files to CREATE (7 files, 104 tests total):
+      - tests/test_dev1_4_dispatch.py               (21 tests)
+      - tests/test_dev1_4_request_id.py             (9 tests)
+      - tests/test_dev1_4_task_store.py             (20 tests)
+      - tests/test_dev1_4_io_broker.py              (16 tests)
+      - tests/test_dev1_4_audit_coverage.py         (8 tests)
+      - tests/test_dev1_4_startup.py                (22 tests)
+      - tests/test_dev1_4_concurrency.py            (8 tests)
+
+    Test to DELETE:
+      - test_authorize_accepts_none_request_id      (from existing file)
+
+3.2. Actual Deliverables Found
+──────────────────────────────
+
+  NONE.
+
+  Detailed file-by-file assessment:
+
+  File                                          Expected     Actual
+  ──────────────────────────────────────────    ─────────    ─────────
+  core/development/work_scope_registry.py       MODIFIED     UNMODIFIED
+  core/development/audit_record.py              MODIFIED     UNMODIFIED
+  core/development/task_store.py                CREATED      DOES NOT EXIST
+  core/development/io_broker.py                 CREATED      DOES NOT EXIST
+  core/agent_controller.py                      MODIFIED     NOT MODIFIED FOR DEV-1.4
+  core/skills/base.py                           MODIFIED     NOT MODIFIED FOR DEV-1.4
+  main.py                                       MODIFIED     UNMODIFIED
+
+  tests/test_dev1_4_dispatch.py                 CREATED      DOES NOT EXIST
+  tests/test_dev1_4_request_id.py               CREATED      DOES NOT EXIST
+  tests/test_dev1_4_task_store.py               CREATED      DOES NOT EXIST
+  tests/test_dev1_4_io_broker.py                CREATED      DOES NOT EXIST
+  tests/test_dev1_4_audit_coverage.py           CREATED      DOES NOT EXIST
+  tests/test_dev1_4_startup.py                  CREATED      DOES NOT EXIST
+  tests/test_dev1_4_concurrency.py              CREATED      DOES NOT EXIST
+
+  CLARIFICATION on core/agent_controller.py and core/skills/base.py:
+  These files DO show modifications in `git diff HEAD`, but ALL
+  modifications are attributable to Phase 25D-4 (approval state store,
+  dispatch intent engine, stranded plan detection, recovery readiness
+  flags). NONE of the modifications implement DEV-1.4 requirements
+  such as:
+    - Non-dict metadata denial
+    - dispatch_id generation
+    - DevelopmentTaskStore integration
+    - Configuration validation
+    - require_audit=True wiring
+
+  The SkillContext.work_scope field WAS added in a prior DEV-1 phase
+  (confirmed present), but this is pre-existing, not DEV-1.4 work.
+
+  The AgentController._resolve_work_scope() method WAS added in a
+  prior DEV-1 phase (confirmed present at L738-762), but lacks
+  DEV-1.4 hardening (no non-dict metadata guard, no dispatch_id,
+  no DevelopmentTaskStore wiring).
+
+
+================================================================================
+4. PRE-1 THROUGH PRE-6 VERIFICATION
+================================================================================
+
+4.1. PRE-1 — Dispatch Authorization and Live Authorization Wiring
+──────────────────────────────────────────────────────────────────
+
+  STATUS: NOT IMPLEMENTED
+
+  Evidence:
+
+  (a) _resolve_work_scope() exists (L738-762) but contains only the
+      basic DEV-1 lookup logic from the prior phase. It does not
+      validate non-dict metadata, generate a dispatch_id, or integrate
+      with DevelopmentTaskStore.
+
+  (b) No dispatch_id (uuid4) generation exists anywhere in the
+      controller for DEV-1.4 dispatch isolation.
+
+  (c) The _error_response() method at L4358 calls
+      dict(request.metadata), which would raise TypeError if metadata
+      is not a dict. Phase 1.2.8 requires a deny result, not an
+      exception.
+
+  (d) No DevelopmentTaskStore is created or attached.
+
+  (e) create_live_handle() is not called in the production dispatch
+      path.
+
+  (f) issue_task_context() exists on WorkScopeRegistry (L276-340)
+      from the prior DEV-1.2 phase but is not wired into the
+      controller.
+
+  (g) T-C1-INT, T-C1-1 through T-C1-10, D-2 through D-13: NONE of
+      these tests exist.
+
+4.2. PRE-2 — Development I/O Authorization
+───────────────────────────────────────────
+
+  STATUS: NOT IMPLEMENTED
+
+  Evidence:
+
+  (a) DevIOBroker class DOES NOT EXIST. No file core/development/
+      io_broker.py exists.
+
+  (b) No I/O authorization boundary is implemented.
+
+  (c) Tests test_dev1_4_io_broker.py: DOES NOT EXIST.
+
+4.3. PRE-3 — Bound Authorization Identity
+──────────────────────────────────────────
+
+  STATUS: NOT IMPLEMENTED
+
+  Evidence:
+
+  (a) No dispatch_id generation exists.
+
+  (b) No request identity binding beyond the pre-existing
+      AgentRequest.request_id (auto-generated uuid4 at L197).
+
+  (c) Tests test_dev1_4_request_id.py: DOES NOT EXIST.
+
+  (d) The obsolete test test_authorize_accepts_none_request_id was
+      not found in any test file. It may have never existed in this
+      codebase, or was already absent. No deletion was required.
+
+4.4. PRE-4 — DevelopmentTaskStore Ownership and Registry Safety
+───────────────────────────────────────────────────────────────
+
+  STATUS: NOT IMPLEMENTED
+
+  Evidence:
+
+  (a) DevelopmentTaskStore CLASS DOES NOT EXIST. No file
+      core/development/task_store.py exists.
+
+  (b) WorkScopeRegistry.register_scope() (L80-128) has NOT been
+      hardened:
+      - No try/finally block around insertion
+      - No rollback logic
+      - No duplicate detection under lock
+      - Registry insertion at L117 is a bare assignment
+      - Audit at L119-124 is fire-and-forget (outside any protection)
+
+  (c) _audit_event() (L249-272) silently swallows ALL exceptions via
+      except Exception (L271). No AuditWriteError propagation. No
+      require_audit check.
+
+  (d) Constructor (L60) does not accept require_audit parameter.
+      No self._require_audit attribute exists.
+
+  (e) Token validation (L110-111) accepts any non-empty string.
+      No UUID4 format validation.
+
+  (f) No duplicate token detection — L117 silently overwrites.
+
+  (g) Tests test_dev1_4_task_store.py: DOES NOT EXIST.
+
+4.5. PRE-5 — Production Audit Integration
+──────────────────────────────────────────
+
+  STATUS: NOT IMPLEMENTED
+
+  Evidence:
+
+  (a) main.py contains NO references to:
+      - get_shared_audit_log()
+      - WorkScopeRegistry
+      - DevelopmentTaskStore
+      - require_audit
+      - attach_dev_store()
+      - dev_audit.jsonl
+
+  (b) The production wiring chain
+      ORBITRuntime → AuditLog → WorkScopeRegistry →
+      DevelopmentTaskStore → AgentController
+      DOES NOT EXIST.
+
+  (c) Configuration loading (L231-239) still occurs AFTER all 13
+      subsystem constructors (L158-226). No reordering was performed.
+
+  (d) Malformed JSON is silently swallowed:
+      L238: except Exception:
+      L239:     pass
+
+  (e) No root type guard (isinstance check before .get()) exists.
+
+  (f) Tests test_dev1_4_startup.py: DOES NOT EXIST.
+
+4.6. PRE-6 — Command Executable-Path Binding
+─────────────────────────────────────────────
+
+  STATUS: NOT APPLICABLE (DEV-2 scope)
+
+  PRE-6 was documented as a stub for DEV-2. No implementation
+  was expected in DEV-1.4.
+
+
+================================================================================
+5. DETAILED SECURITY AND ARCHITECTURE REVIEW
+================================================================================
+
+  Not applicable. No implementation to review.
+
+  The existing pre-implementation code (DEV-1, DEV-1.2) is unchanged
+  and was previously reviewed. No new security-relevant code was
+  introduced.
+
+
+================================================================================
+6. CONFIGURATION AND RUNTIME INTEGRATION REVIEW
+================================================================================
+
+  Not applicable. main.py is UNMODIFIED.
+
+  The existing configuration handling retains all documented
+  deficiencies identified during the architecture review phases:
+
+  (a) Config loaded AFTER 13 subsystem constructors: L158-226
+      construct subsystems, L231-239 loads config.
+  (b) Malformed JSON silently swallowed: except Exception: pass
+  (c) No root type guard before .get() access at L240.
+  (d) Missing config uses empty dict {} (L231), which is correct
+      but no validation occurs.
+
+
+================================================================================
+7. TEST EXECUTION RESULTS
+================================================================================
+
+7.1. DEV-1.4 Tests
+──────────────────
+
+  CANNOT BE EXECUTED — NONE OF THE 7 TEST FILES EXIST.
+
+  Expected files and their status:
+
+    File                              Status
+    ────────────────────────────────  ──────────────────
+    test_dev1_4_dispatch.py           DOES NOT EXIST
+    test_dev1_4_request_id.py         DOES NOT EXIST
+    test_dev1_4_task_store.py         DOES NOT EXIST
+    test_dev1_4_io_broker.py          DOES NOT EXIST
+    test_dev1_4_audit_coverage.py     DOES NOT EXIST
+    test_dev1_4_startup.py            DOES NOT EXIST
+    test_dev1_4_concurrency.py        DOES NOT EXIST
+
+  DEV-1.4 test count: 0 of 104 expected.
+
+7.2. Existing DEV-1/DEV-1.2 Tests
+───────────────────────────────────
+
+  Command: python -m pytest tests/test_dev1_scope.py
+                             tests/test_dev1_2_security.py -v --tb=short
+
+  Result: 183 passed, 1 skipped in 1.29s
+
+  All pre-existing development tests continue to pass. The existing
+  test_dev1_scope.py contains approximately 100 tests covering
+  ProjectScope, WorkScope, ScopeEnforcer, WorkScopeRegistry (basic),
+  Fingerprint, ExecutionPolicy, AuditRecord, AuditLog, SkillContext,
+  and permission integration.
+
+  The test_dev1_2_security.py contains approximately 72 tests covering
+  DevTaskContext, SEC-3 trust boundary, LiveAuthHandle, DFP-2
+  fingerprinting, ADS validation, audit log multi-instance safety,
+  and backward compatibility.
+
+7.3. Phase 25D Regression Tests
+───────────────────────────────
+
+  Command: python -m pytest tests/test_phase25d4_full.py
+                             tests/test_phase25d4a_approval_state.py
+                             tests/test_phase25d4h.py
+                             tests/test_phase25d4i.py -v --tb=short
+
+  Result: 210 passed, 1 warning in 4.72s
+
+  Warning: Pre-existing Windows concurrency PermissionError in
+  test_concurrent_writer_does_not_corrupt_scan (os.replace race
+  on Windows). Not a regression.
+
+7.4. Targeted Regression Suite (Security-Critical Subset)
+──────────────────────────────────────────────────────────
+
+  Command: python -m pytest tests/test_dev1_scope.py
+             tests/test_dev1_2_security.py
+             tests/test_phase25d4_full.py
+             tests/test_phase25d4a_approval_state.py
+             tests/test_phase25d4h.py tests/test_phase25d4i.py
+             tests/test_phase25c1_wiring.py
+             tests/test_phase25c2_dispatch.py
+             tests/test_phase25c3_plan_store.py
+             tests/test_phase25c4_hardening.py
+             tests/test_phase25d1_durable_confirmation.py
+             tests/test_phase25d2_interactive_confirmation.py
+             tests/test_phase25d3_concurrency_hardening.py
+             tests/test_agent_controller.py
+             tests/test_skill_manager.py -q --tb=line
+
+  Result: 576 passed, 1 skipped, 1 warning in 32.39s
+
+  Warning: Pre-existing Windows concurrency PermissionError in
+  dispatch_intent_engine os.replace race. Not a regression.
+
+  Coverage: DEV-1, DEV-1.2, Phase 25C (all 4 files), Phase 25D
+  (all 6 files), AgentController, SkillManager.
+
+  No regressions detected.
+
+7.5. Full Suite Note
+─────────────────────
+
+  The full test suite (~130 files) was not run to completion due to
+  pre-existing missing 'yaml' dependency (test_phase22b_contract.py,
+  test_phase22g_sources.py, test_phase23d_contracts.py). These are
+  Phase 22/23 external API tests unrelated to DEV-1.4.
+
+  The targeted 576-test subset covers all security-critical paths.
+
+7.5. Obsolete Test Deletion
+────────────────────────────
+
+  The test test_authorize_accepts_none_request_id was searched across
+  all test files (tests/*.py). It DOES NOT EXIST in any file.
+
+  This test may have never existed in the repository, or may have been
+  part of a prior phase that was never committed. No deletion was
+  required, and no deletion was performed.
+
+
+================================================================================
+8. TEST QUALITY ASSESSMENT
+================================================================================
+
+  Not applicable. No DEV-1.4 tests exist to assess.
+
+  The existing DEV-1/DEV-1.2 tests (183 tests) demonstrate
+  reasonable quality:
+  - Tests cover actual security boundaries (scope enforcement, path
+    validation, ADS rejection, fingerprinting, audit chain integrity).
+  - Tests use appropriate isolation (tmp_path fixtures, real file I/O).
+  - Tests verify fail-closed behavior (expired tokens, forged tokens,
+    revoked scopes).
+  - Some tests involve concurrency (threading).
+
+  These tests do NOT cover DEV-1.4 requirements.
+
+
+================================================================================
+9. REGRESSION AND CHANGE-SCOPE REVIEW
+================================================================================
+
+9.1. core/external_api/
+────────────────────────
+
+  STATUS: UNTOUCHED. git diff HEAD -- core/external_api/ produces
+  zero lines of output. VERIFIED.
+
+9.2. Phase 25D-4I Work
+──────────────────────
+
+  STATUS: INTACT. The Phase 25D-4 test suite (210 tests) passes
+  without failure. Files core/approval_state_store.py and
+  core/dispatch_intent_engine.py are present as untracked files.
+  The modifications to core/agent_controller.py and
+  core/durable_confirmation_store.py are all Phase 25D-4 work.
+
+9.3. Unintended Changes
+────────────────────────
+
+  NONE. No changes attributable to DEV-1.4 exist in the repository.
+  The working tree is identical to its pre-implementation state.
+
+9.4. Data Files
+───────────────
+
+  The following data files show modifications (all pre-existing):
+  - data/app_discovery_cache.json
+  - data/apps_registry.json
+  - data/memory.json
+  - data/routines.json
+  - data/user_intelligence/profile.json
+
+  These are runtime data files modified by normal application use,
+  not by DEV-1.4.
+
+
+================================================================================
+10. SECURITY FINDINGS AND SEVERITY
+================================================================================
+
+  F-PIR-1  CRITICAL — Implementation Not Performed
+  ─────────────────────────────────────────────────
+
+  Severity    : CRITICAL
+  Affected    : Entire DEV-1.4 scope
+  Defect      : The DEV-1.4 implementation phase was never executed.
+                No source files were modified, no test files were
+                created, no new classes were implemented.
+  Evidence    : HEAD unchanged (e489b17), no DEV-1.4 test files exist,
+                no DevelopmentTaskStore class, no DevIOBroker class,
+                no config validation, no registry hardening.
+  Impact      : The entire DEV-1.4 security foundation is absent.
+                Development task scoping, I/O authorization, audit
+                hardening, and configuration validation do not exist.
+  Correction  : Execute the DEV-1.4 Sonnet implementation phase as
+                authorized by Phase 1.2.8.
+  Blocks      : YES — blocks acceptance.
+
+
+  No additional findings. The codebase has not been modified, so there
+  are no implementation defects, regressions, or newly introduced
+  vulnerabilities to report. All pre-existing code remains in its
+  previously reviewed state.
+
+
+================================================================================
+11. RESIDUAL RISKS
+================================================================================
+
+  All 20 residual risks documented in Phase 1.2.8 §10 remain
+  applicable because the code they describe has not changed:
+
+  R-PY-1, R-PY-2, R-PY-3, R-AU-1 through R-AU-5, R-FS-1, R-FS-2,
+  R-XP-1, R-LR-1, R-DA-1, R-DI-1, R-RV-1, R-CL-1, R-CF-1 through
+  R-CF-3, R-B7-1.
+
+  No new risks were introduced (no code was changed).
+
+
+================================================================================
+12. PHASE 1.2.8 ACCEPTANCE MATRIX
+================================================================================
+
+  All 28 implementation conditions from Phase 1.2.8 §13:
+
+  #   Condition                                        Status
+  ──  ───────────────────────────────────────────────  ──────────────
+  1   Implementation by Sonnet in a single session     NOT PERFORMED
+  2   Source steps 1-10 before step 11 (main.py)       NOT PERFORMED
+  3   All 104 specified DEV-1.4 tests must pass        NOT PERFORMED
+  4   test_authorize_accepts_none_request_id deleted   N/A (absent)
+  5   Phase 25D-4I files unmodified                    VERIFIED ✓
+  6   core/external_api/ not touched                   VERIFIED ✓
+  7   Existing test files updated for API changes      NOT PERFORMED
+  8   No additional ECC components installed            VERIFIED ✓
+  9   ValueError used (not ConfigurationError)         NOT PERFORMED
+  10  Non-dict metadata returns deny result            NOT PERFORMED
+  11  T-C5-9/T-C5-14 execute _validate_dev_config()   NOT PERFORMED
+  12  T-C1-INT exercises AgentController.handle()      NOT PERFORMED
+  13  Registry insertion inside try block              NOT PERFORMED
+  14  Production require_audit=True                    NOT PERFORMED
+  15  Root config type guard before .get()             NOT PERFORMED
+  16  T-C1-INT asserts all four conditions             NOT PERFORMED
+  17  T-C5-15 exercises ORBITRuntime.__init__()        NOT PERFORMED
+  18  get_shared_audit_log() is audit factory          NOT PERFORMED
+  19  config.json errors not silently swallowed        NOT PERFORMED
+  20  Document R-CF-3 breaking change                  NOT PERFORMED
+  21  T-C3-11 uses InterruptingDict                    NOT PERFORMED
+  22  T-INT-1 full chain with isinstance checks        NOT PERFORMED
+  23  Config loading before ALL constructors            NOT PERFORMED
+  24  T-C5-18/19/20 instrument all 13 constructors    NOT PERFORMED
+  25  T-INT-1 audit mock uses spec=AuditLog            NOT PERFORMED
+  26  T-INT-1 verifies controller store identity       NOT PERFORMED
+  27  DevelopmentTaskStore as self._dev_store           NOT PERFORMED
+  28  DevelopmentTaskStore stores self._registry        NOT PERFORMED
+
+  Conditions met:     3 of 28 (conditions 5, 6, 8 — preservation only)
+  Conditions unmet:  24 of 28 (all implementation conditions)
+  Not applicable:     1 of 28 (condition 4 — test was already absent)
+
+
+================================================================================
+13. FINAL ACCEPTANCE VERDICT
+================================================================================
+
+  ┌────────────────────────────────────────────────────────────────────┐
+  │                                                                    │
+  │  C. NOT ACCEPTED — IMPLEMENTATION NOT PERFORMED                   │
+  │                                                                    │
+  │  The DEV-1.4 Sonnet implementation phase was never executed.      │
+  │                                                                    │
+  │  0 of 7 test files created.                                       │
+  │  0 of 104 tests exist.                                            │
+  │  0 of 2 new source files created.                                 │
+  │  0 of 3 source files modified for DEV-1.4 purposes.              │
+  │  0 of 28 implementation conditions satisfied.                     │
+  │                                                                    │
+  │  The repository is in exactly the same state it was in when       │
+  │  Phase 1.2.8 authorized implementation.                           │
+  │                                                                    │
+  │  There are no defects to fix because there is no implementation.  │
+  │                                                                    │
+  │  Finding count:                                                    │
+  │    Critical : 1 (F-PIR-1 — Implementation not performed)         │
+  │    High     : 0                                                    │
+  │    Medium   : 0                                                    │
+  │    Low      : 0                                                    │
+  │                                                                    │
+  └────────────────────────────────────────────────────────────────────┘
+
+
+  POSITIVE OBSERVATIONS
+  ─────────────────────
+
+  Despite the absence of implementation:
+
+  1. All pre-existing code is intact and undamaged.
+  2. Phase 25D-4I work is fully preserved (210 tests pass).
+  3. DEV-1/DEV-1.2 foundation is intact (183 tests pass).
+  4. core/external_api/ is untouched.
+  5. No regressions have been introduced.
+  6. The architecture specification (Phase 1.2.8) remains valid and
+     complete as an implementation guide.
+
+  The project is in a clean, stable state ready for implementation.
+
+
+================================================================================
+14. RECOMMENDED NEXT DEVELOPMENT MILESTONE
+================================================================================
+
+14.1. Immediate Action: Execute DEV-1.4 Implementation
+──────────────────────────────────────────────────────
+
+  The Phase 1.2.8 architecture specification is complete, internally
+  consistent, and ready to guide implementation. The 28 conditions in
+  §13 remain valid.
+
+  The implementation should:
+
+  1. Read Phase 1.2.8 report:
+     reports/NEMO_DEV1.4_Phase_1.2.8_Final_Verification_Closure.txt
+
+  2. Read Phase 1.2.4 artifact for the full architecture contract.
+
+  3. Create source files in dependency order (steps 1-10 before
+     step 11 per §13 condition 2).
+
+  4. Create all 7 test files with exactly 104 tests.
+
+  5. Run all tests to verify correctness.
+
+  6. Commit the implementation.
+
+14.2. What DEV-1.4 Enables
+──────────────────────────
+
+  Once implemented, DEV-1.4 provides the security foundation for:
+
+  - Autonomous development task execution with scoped authorization
+  - File I/O boundaries for development skills
+  - Audit trail with integrity verification
+  - Configuration validation and fail-closed startup
+  - Production-grade registry with rollback guarantees
+  - Integration between ORBITRuntime, AgentController, and the
+    development subsystem
+
+  This foundation is a prerequisite for DEV-2 (command execution),
+  DEV-3 (Git operations), and the broader autonomous development
+  capability of NEMO.
+
+14.3. No Architecture Changes Required
+──────────────────────────────────────
+
+  The architecture does not need revision. The Phase 1.2.8
+  specification was the result of 8 iterative review phases and
+  addresses all identified security, testing, and consistency
+  concerns. It should be implemented as-is.
+
+
+================================================================================
+
+  End of NEMO-DEV-1.4 Post-Implementation Review.
+
+  Reviewer: Independent Architecture and Security Review (Opus)
+  Date: 2026-11-15
+
+================================================================================

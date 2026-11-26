@@ -1,0 +1,553 @@
+================================================================================
+NEMO DEV-1.4 INDEPENDENT AUDIT REPORT
+================================================================================
+Audit Date    : 2026-11-21
+Repository    : C:\Users\LENOVO\orbit
+Branch        : vision-v2
+Expected HEAD : e489b173b772a0dcc41738d377d782706a79910b
+Actual HEAD   : e489b17 (phase25d3: cross-process locking, durable retirement tombstones, concurrency hardening)
+Auditor       : Independent automated audit agent (read-only, no source modifications)
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+VERDICT: CORRECTIONS REQUIRED
+
+The DEV-1.4 implementation contains one confirmed critical production defect
+(Finding A — severity: CRITICAL) that will prevent the development subsystem
+from wiring at runtime. The defect: main.py calls
+  self.agent_controller.attach_dev_store(self._dev_store)      [main.py line 318]
+but AgentController exposes NO such method. The existing method is named
+  attach_dev_registry(registry)                                  [controller line 719]
+
+As a consequence, every production startup with development.enabled=True will
+raise AttributeError before any development scope can be attached. The entire
+DEV-1.4 live-auth-handle chain is dead on arrival in production.
+
+Three additional findings are classified below, but all 105 DEV-1.4 tests pass
+(the test suite did not catch the method-name mismatch because T-INT-1 / the
+startup test only tests attach_dev_registry, never attach_dev_store).
+
+core/external_api/ has zero diff — constraint satisfied.
+No repository files were modified during this audit.
+
+================================================================================
+2. REPOSITORY AND GIT STATE
+================================================================================
+
+Branch: vision-v2
+HEAD:   e489b17 phase25d3: cross-process locking, durable retirement tombstones, concurrency hardening
+
+Note: The HEAD commit message references phase25d3, NOT phase25d4 or DEV-1.4.
+     The DEV-1.4 additions are entirely in untracked files plus modifications to
+     13 tracked files relative to the commit.
+
+git status --short (abridged):
+  M  core/agent_controller.py
+  M  core/durable_confirmation_store.py
+  M  core/permission_engine.py
+  M  core/production/permissions.py
+  M  core/skills/base.py
+  M  data/app_discovery_cache.json
+  M  data/apps_registry.json
+  M  data/memory.json
+  M  data/routines.json
+  M  data/user_intelligence/profile.json
+  M  main.py
+  M  tests/test_phase25c1_wiring.py
+  M  tests/test_phase25d3_concurrency_hardening.py
+  ?? core/development/      ← entire DEV-1.4 package (untracked)
+  ?? core/approval_state_store.py
+  ?? core/dispatch_intent_engine.py
+  ?? tests/test_dev1_4_*.py (7 files, untracked)
+  ?? reports/NEMO_DEV1.4_*.txt (several, untracked)
+
+git diff HEAD -- core/external_api/
+  (no output — external_api is completely untouched) ✓
+
+Pre-existing Phase 25D-4I work in tracked modifications:
+  core/agent_controller.py : adds _dispatch_intent_blocked, _dispatch_recovery_ready,
+       _approval_recovery_ready, _stranded_plan_ids, attach_orchestration_engine
+       wrapping, _approval_state_store, ApprovalStateStore; also adds DEV-1.4
+       fields (_dev_registry, _project_scope, _dev_store), attach_dev_registry(),
+       attach_project_scope(), _resolve_work_scope(), non-dict metadata guard in
+       handle(), and work_scope injection into SkillContext.
+  core/skills/base.py : adds work_scope and live_auth_handle fields to SkillContext.
+  main.py : moves config loading before constructors (DEV-1.4), adds dev subsystem
+       wiring block.
+
+================================================================================
+3. REGISTRY ROLLBACK ANALYSIS — Finding A (Partial)
+================================================================================
+
+Source: core/development/work_scope_registry.py, register_scope()
+
+EXACT LINES from register_scope():
+  Line 167:  expiry = time.time() + ttl_seconds
+  Line 168:  _registered = False
+  Line 169:  with self._lock:
+  Line 170:    if token in self._registry:
+  Line 171:      raise ValueError(...)
+  Line 178:    try:
+  Line 179:      self._registry[token] = (work_scope, expiry)   ← __setitem__ called
+  Line 180:      _registered = True                             ← set AFTER insertion
+  Line 183:      self._audit_event(...)
+  Line 189:    except BaseException:
+  Line 190:      if _registered:
+  Line 191:        self._registry.pop(token, None)
+  Line 192:      raise
+
+ANALYSIS of InterruptingDict scenario (as specified in audit brief):
+
+  Execution trace when InterruptingDict.__setitem__ fires:
+    1. Python evaluates:   self._registry[token] = (work_scope, expiry)
+    2. InterruptingDict.__setitem__ is called.
+    3. Inside:             super().__setitem__(key, value) runs → item IS INSERTED.
+    4. Then:               raise KeyboardInterrupt fires.
+    5. Control unwinds back to the try/except BaseException in register_scope.
+    6. At this point:      _registered is still False (line 180 never executed).
+    7. The except clause:  if _registered: → FALSE → pop() is NOT called.
+    8. The item REMAINS in the registry dict.
+
+CONCLUSION: The analysis in the brief is CONFIRMED by reading the actual source.
+  _registered=True is set on line 180, which is AFTER the __setitem__ on line 179.
+  A KeyboardInterrupt thrown inside __setitem__ after the dict insert but before
+  line 180 leaves _registered=False, so the rollback pop() is skipped, and a
+  phantom entry remains in the registry.
+
+WHAT T-C3-11 ACTUALLY TESTS:
+  Test file (test_dev1_4_task_store.py lines 285-319) docstring confirms this:
+    "The key security guarantee tested here is that the lock is always released"
+    "Note: _registered=False at interruption time, so item may remain in dict.
+     This is a known edge case documented in the architecture spec."
+  The test asserts: lock is released (not deadlocked). ✓
+  The test does NOT assert: len(registry._registry) == 0 after the interrupt.
+  The test EXPLICITLY DOCUMENTS that the phantom entry may remain.
+
+  Therefore: T-C3-11 tests LOCK RELEASE ONLY, not rollback completeness.
+  The residual-entry risk is acknowledged as a known gap, but no assertion
+  catches it. This is a test coverage deficiency (Finding C).
+
+TEST RESULT: test_rollback_on_keyboard_interrupt PASSED (1 passed in 0.77s)
+  — passes because the lock-release assertion succeeds, not because rollback
+  was verified as complete.
+
+================================================================================
+4. DEVELOPMENTTASKSTORE OWNERSHIP ANALYSIS — Finding B
+================================================================================
+
+CALL-SITE EVIDENCE (from actual source inspection):
+
+main.py:309  — from core.development.work_scope_registry import WorkScopeRegistry
+main.py:310  — from core.development.task_store import DevelopmentTaskStore
+main.py:313  — _dev_registry = WorkScopeRegistry(audit_log=self._dev_audit, require_audit=True)
+main.py:317  — self._dev_store = DevelopmentTaskStore(registry=_dev_registry)
+main.py:318  — self.agent_controller.attach_dev_store(self._dev_store)   ← LINE 318
+
+agent_controller.py:719   — def attach_dev_registry(self, registry: Any) -> None:
+                              (no attach_dev_store defined anywhere in the file)
+
+CONFIRMED: AgentController has NO attach_dev_store method.
+  hasattr(AgentController, 'attach_dev_store') → False
+  hasattr(AgentController, 'attach_dev_registry') → True
+
+IMPLICATION: When main.py's development block executes (enabled=True in config):
+  1. WorkScopeRegistry is created correctly.
+  2. DevelopmentTaskStore is created correctly.
+  3. attach_dev_store(self._dev_store) raises AttributeError.
+  4. The exception propagates — ORBITRuntime.__init__ fails.
+  5. The dev subsystem is never wired; the entire startup fails if the except
+     is not caught, or the registry remains unattached if it is caught silently.
+
+What main.py SHOULD call:
+  self.agent_controller.attach_dev_registry(_dev_registry)  ← the method exists
+  (Optionally also store the store for future DevelopmentTaskStore API use)
+
+ADDITIONAL OWNERSHIP ISSUES:
+  Q: Does handle() use _dev_store or _dev_registry?
+     A: handle() calls self._resolve_work_scope(request) [line 1493]
+        _resolve_work_scope uses self._dev_registry [line 762]
+        _dev_store is NEVER used by handle() or any production code path.
+
+  Q: Is DevelopmentTaskStore.create_task() called in production?
+     A: No. Only called in tests.
+
+  Q: Is DevelopmentTaskStore.issue_context() called in production?
+     A: No. Only called in tests (test_dev1_4_task_store.py::test_issue_context_delegates).
+
+  Q: Is DevelopmentTaskStore.create_live_handle() called anywhere in production?
+     A: No. No production path calls it.
+
+  Q: Can production register scopes without DevelopmentTaskStore?
+     A: Yes — the registry is exposed via the .registry property of the store,
+        and _resolve_work_scope bypasses the store by using _dev_registry directly.
+        The boundary is advisory, not enforced at the type level.
+
+================================================================================
+5. LIVE AUTHORIZATION EXECUTION TRACE — Finding C
+================================================================================
+
+Expected chain (per DEV-1.4 spec):
+  handle() → issue_context() → live_handle → SkillContext.live_auth_handle → DevIOBroker.authorize()
+
+ACTUAL CHAIN EVIDENCE from agent_controller.py handle():
+
+  Step 1: dispatch_id generated?
+    → Searched all of handle() (lines 1170-end) for 'dispatch_id': NO OCCURRENCES.
+      dispatch_id is not generated in handle(). Tests D-2/D-3/D-4 test uuid4 in
+      isolation but never instrument the actual handle() call path.
+
+  Step 2: _resolve_work_scope() called?
+    → YES. Line 1493: work_scope = self._resolve_work_scope(request)  ✓
+
+  Step 3: issue_context() called?
+    → NO. handle() does NOT call issue_context(). No DevTaskContext is created
+      during request processing.
+
+  Step 4: live_handle created?
+    → NO. create_live_handle() is never called in handle().
+
+  Step 5: SkillContext.live_auth_handle set?
+    → SkillContext is constructed at line 1487-1494:
+        _sk_ctx = _SkillCtx(
+            runtime           = runtime,
+            memory            = self._memory,
+            execution_monitor = self._monitor,
+            provider_manager  = self._pm,
+            metrics           = self._metrics,
+            work_scope        = self._resolve_work_scope(request),  # DEV-1
+        )
+      live_auth_handle is NOT set in this construction. The field exists on
+      SkillContext (confirmed: core/skills/base.py adds it as a dataclass field
+      defaulting to None), but handle() never populates it.
+      
+    → Confirmed: 'live_auth_handle' has ZERO occurrences in agent_controller.py.
+
+  Step 6: DevIOBroker.authorize() called through the chain?
+    → UNREACHABLE: since live_auth_handle is never set, any skill that constructs
+      a DevIOBroker from ctx.live_auth_handle will get None, causing
+      DevIOBrokerError on the first operation.
+
+CONCLUSION:
+  The full chain handle() → issue_context → live_handle → SkillContext.live_auth_handle
+  → DevIOBroker.authorize() is INCOMPLETE. Steps 3, 4, and 5 are missing.
+  
+  The live authorization chain is architecturally present (all classes exist,
+  DevIOBroker.authorize() is implemented correctly, LiveAuthHandle exists) but
+  NOT wired into the production request path. Skills that depend on
+  ctx.live_auth_handle will find it None in every production request.
+
+================================================================================
+6. RUNTIME AND CONTROLLER INTEGRATION
+================================================================================
+
+main.py DEV-1.4 block (lines 302-320):
+  ✓ Config loading moved before all subsystem constructors
+  ✓ development.enabled gate checked
+  ✓ audit_log created via get_shared_audit_log with enable_hash_chain=True
+  ✓ WorkScopeRegistry constructed with require_audit=True
+  ✓ DevelopmentTaskStore constructed
+  ✗ attach_dev_store() called — METHOD DOES NOT EXIST (see Finding B above)
+
+AgentController init (line 653):
+  ✓ self._dev_store: Optional[Any] = None  — field declared
+  ✓ self._dev_registry: Optional[Any] = None  — field declared
+  ✓ attach_dev_registry() method defined and functional (line 719)
+  ✗ attach_dev_store() NOT defined — the gap confirmed
+
+handle() metadata guard (line 1200):
+  ✓ if not isinstance(request.metadata, dict): → returns failure response
+     This is a confirmed DEV-1.4 addition and works correctly.
+
+SkillContext.work_scope set via _resolve_work_scope (line 1493):
+  ✓ The WorkScope resolves from registry (fail-closed on no registry)
+  ✗ SkillContext.live_auth_handle is never set (None for every request)
+
+================================================================================
+7. TEST QUALITY AND EXECUTION EVIDENCE
+================================================================================
+
+Total tests collected: 105 (confirmed by: "105 tests collected in 0.76s")
+Total tests passed:    105 (confirmed by: "105 passed in 0.97s")
+Total failures:        0
+
+--- Per-file breakdown ---
+
+test_dev1_4_task_store.py (20 tests: S-1..S-9, T-C3-1..T-C3-11)
+  Quality assessment:
+  • S-3 (test_create_task_calls_register_scope): Uses real WorkScopeRegistry and
+    real WorkScope; asserts tok in reg._registry. ✓ Meaningful.
+  • S-4 (test_issue_context_delegates): Uses real registry, real scope, calls
+    store.issue_context(). ✓ Meaningful.
+  • S-5 (test_create_live_handle_delegates): Uses try/except; swallows errors
+    silently ("except Exception: pass"). ⚠ Weak — a broken create_live_handle
+    would still PASS.
+  • S-6 (test_revoke_task_delegates): Assert is `tok not in reg._registry or
+    result is not None` — the second clause is always True (revoke returns bool).
+    ⚠ Tautological — test always passes regardless of revocation behavior.
+  • S-7 (test_resolve_scope_delegates): Assert is `scope is None or scope is not
+    None` — always True. ⚠ Completely tautological — provides zero verification.
+  • T-C3-1 (test_registry_rollback_on_exception): Assert is len <= initial_len+1.
+    ⚠ Upper bound only; allows the entry to remain. Does not confirm rollback.
+  • T-C3-11: Documented above — tests lock release, not rollback completeness.
+    ⚠ Passes even though phantom entry may remain.
+  • T-C3-2 through T-C3-10: Structurally sound, test real behavior.
+  • T-C3-7: Wraps first registration in try/except, may not reach the second
+    registration test if first fails. ⚠ Structural fragility.
+
+test_dev1_4_dispatch.py (20 tests: D-2..D-10, T-C1-1..T-C1-10, T-REG-1, T-C1-INT)
+  Quality assessment:
+  • D-2 through D-10: Test uuid4 and dict-guard logic in ISOLATION, not via
+    handle(). These are unit-level logic tests, not integration tests.
+  • T-C1-1 through T-C1-5: Test AgentRequest/AgentResponse field access — valid.
+  • T-C1-6: Calls ctrl._resolve_work_scope(req) with non-dict metadata but
+    catches all exceptions except TypeError/AttributeError. ⚠ Passes even if
+    method doesn't correctly handle the case.
+  • T-C1-INT (test_handle_non_dict_metadata_returns_failure):
+    — Constructs AgentController via __new__ (skips __init__, missing state)
+    — Calls ctrl.handle(req) with non-dict metadata [list]
+    — Catches Exception silently if handle() can't run due to missing state
+    — PASSED (confirmed: "2 passed in 0.37s")
+    — The pass may be due to the except clause rather than the guard working
+    ⚠ Partial — does not confirm handle() actually returns success=False
+    with the populated _router and full pipeline.
+  • T-C1-10: Tests attach_dev_registry (correct method) — DOES NOT test
+    attach_dev_store (the broken production call). ⚠ The critical mismatch
+    is undetected because tests call the right method while main.py uses the wrong one.
+
+test_dev1_4_startup.py (23 tests: T-C5-1..T-C5-22, T-INT-1)
+  Quality assessment:
+  • T-C5-18/19/20: Simulate the config->constructor ordering using local
+    variables and try/except blocks. They do NOT instrument real ORBITRuntime
+    constructors. No real ORBITRuntime is ever constructed.
+  • T-INT-1 (test_dev_wiring_chain): 
+    — Constructs: get_shared_audit_log → WorkScopeRegistry → DevelopmentTaskStore
+      → AgentController.__new__() → ctrl.attach_dev_registry(registry) ✓
+    — DOES NOT call attach_dev_store(). Tests the correct method name.
+    — The production call in main.py uses attach_dev_store(), which is wrong.
+    — This test PASSES while the production wiring FAILS. ⚠ Critical gap.
+
+test_dev1_4_io_broker.py (16 tests: B-1..B-8, T-C2-5, T-C2-6, T-C2-8, T-B7-1..T-B7-5)
+  Quality assessment:
+  • B-4/B-5: Verify authorize() is CALLED before read/write (MagicMock assert).
+    Does not verify operation completes correctly after authorization. ⚠
+  • B-6: Tests that authorization failure (PermissionError side_effect) blocks.
+    Correctly raises Exception. ✓
+  • No test verifies that an operation COMPLETES successfully end-to-end when
+    authorization passes (actual file I/O). ⚠ Coverage gap.
+  • No test verifies the full chain from SkillContext.live_auth_handle → broker.
+    The broker is tested in isolation only.
+
+test_dev1_4_concurrency.py (8 tests: T-C2-1..T-C2-4, T-C2-7, T-C4-1..T-C4-3)
+  Quality assessment:
+  • T-C2-1: Verifies 50 concurrent token generations are unique. Uses set.
+    Correctly asserts len(set(tokens)) == 50. ✓
+  • T-C2-2: Registers same token from 5 threads; asserts results["success"] <= 1.
+    Correctly verifies at-most-one success. ✓
+  • T-C4-2 (test_task_store_concurrent_creates): Assert is `assert True` —
+    completely tautological. ⚠
+
+test_dev1_4_audit_coverage.py (8 tests: A-1..A-8)
+  Quality assessment:
+  • A-6: Ends with `assert True` — tautological. ⚠
+  • A-3..A-5, A-7, A-8: Structurally sound. ✓
+
+test_dev1_4_request_id.py (9 tests: R-1..R-9)
+  Quality assessment:
+  • R-1: assert hasattr(req, 'request_id') or hasattr(req, 'metadata') — the OR
+    makes this always true (metadata definitely exists). ⚠ Weak.
+  • R-7: Passes MagicMock() as work_scope — register_scope performs isinstance
+    check → raises TypeError, caught by pytest.raises(ValueError, Exception). ✓
+  • R-2 through R-9: Mostly valid uuid4 property tests.
+
+================================================================================
+8. GIT PRESERVATION ASSESSMENT — Finding D
+================================================================================
+
+Before audit:
+  git status --short output (pre-audit): 13 tracked modified files, 20+ untracked files
+After audit:
+  git status --short output (post-audit): IDENTICAL to pre-audit
+  
+No files were created, modified, deleted, staged, or committed during this audit.
+HEAD commit remains: e489b17 (unchanged)
+
+The 13 modified tracked files are all pre-existing Phase 25D-4I work plus
+DEV-1.4 additions — they existed before this audit and remain unchanged.
+
+The untracked DEV-1.4 package (core/development/, 7 test files, reports) were
+all pre-existing and remain unchanged.
+
+================================================================================
+9. FINDINGS AND SEVERITY TABLE
+================================================================================
+
+| ID   | Severity | Classification | Description                                        | Blocks Acceptance |
+|------|----------|----------------|----------------------------------------------------|--------------------|
+| F-A  | CRITICAL | A: Confirmed   | main.py line 318 calls                             | YES                |
+|      |          | Defect         | attach_dev_store(self._dev_store) but               |                    |
+|      |          |                | AgentController has no such method.                 |                    |
+|      |          |                | Production startup with development.enabled=True    |                    |
+|      |          |                | raises AttributeError.                              |                    |
+|      |          |                | Evidence: AgentController.attach_dev_store =        |                    |
+|      |          |                | hasattr() → False; main.py line 318 grep confirmed. |                    |
+|------|----------|----------------|----------------------------------------------------|--------------------|
+| F-B  | HIGH     | A: Confirmed   | SkillContext.live_auth_handle is never populated    | YES                |
+|      |          | Defect         | by handle(). The full chain:                        |                    |
+|      |          |                | issue_context() → live_handle → SkillContext        |                    |
+|      |          |                | .live_auth_handle → DevIOBroker.authorize()          |                    |
+|      |          |                | is NOT wired. Any skill using ctx.live_auth_handle  |                    |
+|      |          |                | receives None, causing DevIOBrokerError.             |                    |
+|      |          |                | Evidence: 0 occurrences of 'live_auth_handle' in    |                    |
+|      |          |                | agent_controller.py; SkillCtx constructed without   |                    |
+|      |          |                | it at line 1487-1494.                               |                    |
+|------|----------|----------------|----------------------------------------------------|--------------------|
+| F-C  | MEDIUM   | C: Test        | T-C3-11 and T-C3-1 do not assert rollback           | NO                 |
+|      |          | Coverage       | completeness. The phantom-entry scenario             |                    |
+|      |          | Deficiency     | (KeyboardInterrupt inside __setitem__ after          |                    |
+|      |          |                | insert, before _registered=True) leaves a stale     |                    |
+|      |          |                | entry in the registry but tests only assert          |                    |
+|      |          |                | lock release. Test docstring explicitly documents    |                    |
+|      |          |                | this as known but provides no assertion.             |                    |
+|      |          |                | Also: S-6/S-7/T-C4-2/A-6 contain tautological       |                    |
+|      |          |                | assertions that always pass (assert True, or         |                    |
+|      |          |                | `x is None or x is not None`).                      |                    |
+|------|----------|----------------|----------------------------------------------------|--------------------|
+| F-D  | MEDIUM   | B: Architecture| DevelopmentTaskStore is constructed and stored in   | NO                 |
+|      |          | Deviation      | main.py (self._dev_store) but its API (create_task, |                    |
+|      |          |                | issue_context, create_live_handle) is NEVER called  |                    |
+|      |          |                | in production code paths. handle() bypasses the     |                    |
+|      |          |                | store entirely and resolves scopes directly via      |                    |
+|      |          |                | _dev_registry. The store is a no-op wrapper in       |                    |
+|      |          |                | production, defeating its purpose as the ownership   |                    |
+|      |          |                | boundary described in PRE-4.                         |                    |
+|------|----------|----------------|----------------------------------------------------|--------------------|
+| F-E  | LOW      | C: Test        | T-INT-1 (test_dev_wiring_chain) tests               | NO                 |
+|      |          | Coverage       | attach_dev_registry() correctly, but main.py uses   |                    |
+|      |          | Deficiency     | attach_dev_store() — the production call site is    |                    |
+|      |          |                | never exercised by any test. The mismatch was        |                    |
+|      |          |                | undetected because tests use the correct method.     |                    |
+
+================================================================================
+10. FINAL ACCEPTANCE RECOMMENDATION
+================================================================================
+
+CORRECTIONS REQUIRED
+
+Rationale:
+  F-A is a confirmed CRITICAL defect: the production startup path will raise
+  AttributeError when development is enabled, completely preventing DEV-1.4
+  from functioning. No amount of testing coverage compensates for a broken
+  production wiring call.
+
+  F-B is a confirmed HIGH defect: even if F-A is corrected, the live
+  authorization chain (the central security feature of DEV-1.4) is never
+  wired into the request path. Any skill relying on ctx.live_auth_handle
+  will receive None.
+
+  The 105-test suite passes only because:
+  (a) Tests call attach_dev_registry (the correct method) while main.py calls
+      attach_dev_store (non-existent).
+  (b) Tests exercise components in isolation; no end-to-end test instantiates
+      ORBITRuntime with development.enabled=True.
+  (c) live_auth_handle is tested through DevIOBroker in isolation but never
+      through the production SkillContext injection path.
+
+================================================================================
+11. MINIMAL REQUIRED CORRECTIONS
+================================================================================
+
+CORRECTION 1 (addresses F-A — CRITICAL):
+  File: main.py, line 318
+  Current:  self.agent_controller.attach_dev_store(self._dev_store)
+  Fix:      self.agent_controller.attach_dev_registry(_dev_registry)
+  
+  Note: If the DevelopmentTaskStore needs to be accessible to the controller
+  for future create_task/issue_context calls, also add:
+      self.agent_controller._dev_store = self._dev_store
+  But the minimum fix to unblock the AttributeError is to call the correct
+  existing method: attach_dev_registry with the registry (not the store).
+
+CORRECTION 2 (addresses F-B — HIGH):
+  File: core/agent_controller.py, handle() method, SkillContext construction
+        (currently lines ~1487-1494)
+  
+  The production chain must be extended to:
+    a) Call self._dev_store.issue_context(token, agent_id, request_id) to create
+       a DevTaskContext bound to the current request.
+    b) Call self._dev_store.create_live_handle(context, enforcer) to get a
+       LiveAuthHandle.
+    c) Set live_auth_handle=live_handle in the _SkillCtx constructor.
+  
+  This requires a ScopeEnforcer to be available (from project scope config).
+  Alternatively, store the enforcer on AgentController during dev subsystem init.
+  
+  Minimum wiring sketch (inside handle() Phase B, before _SkillCtx construction):
+    _live_handle = None
+    _work_scope = self._resolve_work_scope(request)
+    if _work_scope is not None and self._dev_store is not None:
+        try:
+            _ctx = self._dev_store.issue_context(
+                token=request.metadata.get("dev_task_token", ""),
+                agent_id="orbit-agent",
+                request_id=request.request_id,
+            )
+            _enforcer = ...  # requires ScopeEnforcer attached at startup
+            _live_handle = self._dev_store.create_live_handle(_ctx, _enforcer)
+        except Exception:
+            _log.exception("[AGENT] Failed to issue live_handle")
+    _sk_ctx = _SkillCtx(
+        ...
+        work_scope       = _work_scope,
+        live_auth_handle = _live_handle,
+    )
+
+CORRECTION 3 (addresses F-C — MEDIUM, OPTIONAL):
+  test_dev1_4_task_store.py::test_rollback_on_keyboard_interrupt
+  Add after the lock-release assertion:
+    # Document known residual: phantom entry may exist (R-AU-4)
+    # Either assert the item is gone (strict) or assert that at most one
+    # registration can be active despite the interrupt:
+    if tok in registry._registry:
+        # Accept this as the documented residual R-AU-4
+        pass  # or fail with a warning comment
+  
+  Replace tautological assertions:
+    S-7: Replace `assert scope is None or scope is not None` with
+         `assert isinstance(scope, (WorkScope, type(None)))`
+    S-6: After revocation, assert `tok not in reg._registry`
+    T-C4-2: Replace `assert True` with meaningful state assertion
+
+================================================================================
+12. APPENDIX — GIT PRESERVATION CONFIRMATION
+================================================================================
+
+Final git status --short output (post-audit, identical to pre-audit):
+ M core/agent_controller.py
+ M core/durable_confirmation_store.py
+ M core/permission_engine.py
+ M core/production/permissions.py
+ M core/skills/base.py
+ M data/app_discovery_cache.json
+ M data/apps_registry.json
+ M data/memory.json
+ M data/routines.json
+ M data/user_intelligence/profile.json
+ M main.py
+ M tests/test_phase25c1_wiring.py
+ M tests/test_phase25d3_concurrency_hardening.py
+?? .agents/
+?? core/approval_state_store.py
+?? core/development/
+?? core/dispatch_intent_engine.py
+[reports, test output files omitted for brevity — all untracked, unchanged]
+
+Final HEAD: e489b17 phase25d3: cross-process locking, durable retirement tombstones, concurrency hardening
+
+CONFIRMED: No source or test files were modified, staged, or committed during
+this audit. The only new file created is this report.
+
+================================================================================
+END OF REPORT
+================================================================================

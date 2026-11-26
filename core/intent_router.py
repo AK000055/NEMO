@@ -107,6 +107,13 @@ INTENT_REGISTRY: Dict[str, str] = {
     "context.query":        "Ask about current context or activity",
     # Automation
     "automation.workflow":  "Multi-step workflow or macro",
+    # Windows UI Automation (Phase 27A)
+    "uia.discover_windows": "Discover eligible top-level Windows application windows",
+    "uia.inspect_window":   "Inspect the bounded UI Automation element tree of a window",
+    "uia.inspect_element":  "Inspect accessibility properties of a specific UI element",
+    "uia.set_focus":        "Set focus to a Windows UI element",
+    "uia.invoke_element":   "Invoke a Windows UI control via UI Automation",
+    "uia.set_value":        "Set a text or value on a Windows UI control via UI Automation",
     # Application Agent (Phase 18) — Universal Desktop Agent
     "application.task":     "Accomplish a computer task using the universal desktop agent",
     "application.create":   "Create a document, presentation, spreadsheet, or file",
@@ -290,6 +297,26 @@ def _build_rule_table() -> List[Tuple[str, float, str, str, re.Pattern]]:
         _r(r"\b(click (on |the )?(button|icon|element|link|text|label)|"
            r"press (the )?(button|icon|element))\b",
            "vision.click", 0.95, "Visual click command detected."),
+
+        # ── Windows UI Automation (Phase 27A) ───────────────────────────────
+        _r(r"\b(discover|list|enumerate|show)\s+(open\s+|top[\s-]level\s+|visible\s+|uia\s+)?windows\b|"
+           r"\buia\s+discover\b",
+           "uia.discover_windows", 0.96, "UIA window discovery intent detected."),
+        _r(r"\b(inspect|dump|read)\s+(the\s+)?(uia\s+)?(window(\s+tree)?|accessibility\s+tree)\b|"
+           r"\buia\s+inspect\s+window\b",
+           "uia.inspect_window", 0.96, "UIA window tree inspection intent detected."),
+        _r(r"\b(inspect|examine)\s+(the\s+)?(uia|ui|accessibility)\s+(element|control)\b|"
+           r"\buia\s+inspect\s+element\b",
+           "uia.inspect_element", 0.95, "UIA element inspection intent detected."),
+        _r(r"\b(focus|set\s+focus(\s+on)?)\s+(the\s+)?(uia\s+|ui\s+|accessibility\s+)?(element|control|window)\b|"
+           r"\buia\s+set_focus\b",
+           "uia.set_focus", 0.95, "UIA set focus intent detected."),
+        _r(r"\b(invoke|activate)\s+(the\s+)?(uia|ui|accessibility)\s+(element|control|button)\b|"
+           r"\buia\s+invoke\b",
+           "uia.invoke_element", 0.96, "UIA invoke element intent detected."),
+        _r(r"\bset\s+(the\s+)?(uia|ui|accessibility)\s+(element|control|field)\s+value\b|"
+           r"\buia\s+set_value\b",
+           "uia.set_value", 0.96, "UIA set value intent detected."),
 
         # ── Desktop close ───────────────────────────────────────────────────
         _r(r"\b(close|quit|exit|kill|terminate)\s+(app|application|program|window|"

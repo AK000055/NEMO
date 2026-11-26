@@ -289,13 +289,15 @@ def test_confirmation_accepted_executes_step():
 
 
 def test_no_confirmation_fn_auto_approves():
-    """If no confirmation_fn, dangerous steps auto-approve (non-interactive mode)."""
+    """If no confirmation_fn, dangerous steps MUST fail closed (cancelled)."""
     loop = _build_loop()
     step = _make_step("wipe disk", action="wipe_disk")
     plan = _FakePlan(goal="g", steps=[step])
     ctx  = _make_ctx(runtime=_make_runtime(["success"]))   # no confirmation_fn
     res  = loop.run_goal("g", plan, ctx)
-    assert res["status"] == "success"
+    assert res["status"] == "error"
+    assert "cancelled" in res["message"]
+    assert ctx.runtime.run.call_count == 0
 
 
 # ── replanning ────────────────────────────────────────────────────────────────

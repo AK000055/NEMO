@@ -54,6 +54,9 @@ EXECUTING_PLAN_BECOMES_PARTIALLY_AUTHORIZED_ON_LOAD: bool = True
 _log = logging.getLogger("orbit.plan_execution_store")
 
 
+from core.atomic_io import atomic_replace as _atomic_replace
+
+
 # =============================================================================
 # Exceptions
 # =============================================================================
@@ -75,7 +78,7 @@ def _atomic_write(path: Path, data: Dict[str, Any]) -> None:
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(tmp_path, str(path))
+        _atomic_replace(tmp_path, str(path))
     except Exception:
         try:
             os.unlink(tmp_path)

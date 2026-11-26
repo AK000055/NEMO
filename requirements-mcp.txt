@@ -1,0 +1,2 @@
+# NEMO Phase 26D — Optional Model Context Protocol (MCP) Client Dependency
+mcp==2.3.0

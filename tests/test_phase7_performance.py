@@ -86,5 +86,5 @@ class TestSelectionPerformance:
         )
 
     def test_registry_size_is_correct(self, loaded_registry):
-        """Registry should have 6 built-in + 20 synthetic = 26 skills (Phase 18: +ApplicationAgentSkill)."""
-        assert len(loaded_registry) == 26  # Phase 18: 6 builtins + 20 synthetic
+        """Registry should have 7 built-in + 20 synthetic = 27 skills (Phase 27A: +UIASkill)."""
+        assert len(loaded_registry) == 27  # Phase 27A: 7 builtins + 20 synthetic

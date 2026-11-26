@@ -41,9 +41,22 @@ CLI demo:
 import sys
 import time
 import json
+import inspect
+import logging
+import threading
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from core.cancellation import (
+    CancellationToken,
+    CancelledError,
+    EmergencyStop,
+    StoppedError,
+)
+from core.tool_registry import RiskLevel, classify_action_risk
+
+_audit_log_std = logging.getLogger("orbit.task_automation.audit")
 
 # ── Type aliases ──────────────────────────────────────────────────────────────
 Result     = Dict[str, Any]
@@ -55,6 +68,256 @@ try:
     from core.tool_registry import ORBIT_REGISTRY as _REGISTRY
 except Exception:
     _REGISTRY = None  # type: ignore[assignment]
+
+
+_CRITICAL_POWER_ACTIONS = frozenset({"shutdown", "restart"})
+_DANGEROUS_POWER_ACTIONS = frozenset({"sleep"})
+
+_INTENT_TO_AUTHORIZED_ACTIONS: Dict[str, frozenset] = {
+    "system.shutdown":    frozenset({"shutdown"}),
+    "system.restart":     frozenset({"restart"}),
+    "system.sleep":       frozenset({"sleep"}),
+    "uia.invoke":         frozenset({"invoke", "invoke_element"}),
+    "uia.invoke_element": frozenset({"invoke", "invoke_element"}),
+    "uia.set_value":      frozenset({"set_value"}),
+    "filesystem.delete":  frozenset({"delete_file"}),
+    "filesystem.write":   frozenset({"write_file"}),
+    "filesystem.move":    frozenset({"move_file", "move"}),
+    "vision.click":       frozenset({"click_text"}),
+}
+
+
+def _is_emergency_stop_active(emergency_stop: Optional[Any]) -> bool:
+    if emergency_stop is None:
+        return False
+    if hasattr(emergency_stop, "is_active"):
+        return bool(emergency_stop.is_active())
+    if hasattr(emergency_stop, "is_set"):
+        return bool(emergency_stop.is_set())
+    return False
+
+
+def _is_token_cancelled(cancellation_token: Optional[Any]) -> bool:
+    if cancellation_token is None:
+        return False
+    if hasattr(cancellation_token, "is_cancelled"):
+        return bool(cancellation_token.is_cancelled())
+    return False
+
+
+def _audit_step_decision(
+    *,
+    action_name: str,
+    module: Optional[str],
+    risk_value: str,
+    decision: str,
+    reason: str,
+    audit_log: Optional[Any] = None,
+) -> None:
+    """Emit structured authorization audit record for TaskAutomationEngine step execution."""
+    msg = (
+        f"[AUDIT] decision={decision} module={module or 'unknown'} "
+        f"action={action_name} risk={risk_value} reason={reason}"
+    )
+    if decision == "ALLOW":
+        _audit_log_std.info(msg)
+    else:
+        _audit_log_std.warning(msg)
+
+    if audit_log is not None and hasattr(audit_log, "append"):
+        try:
+            sig = inspect.signature(audit_log.append)
+            if "record" in sig.parameters or len(sig.parameters) == 1:
+                from core.development.audit_record import AuditEventType, AuditRecord
+                rec = AuditRecord(
+                    event_type=(
+                        AuditEventType.OP_AUTHORIZED
+                        if decision == "ALLOW"
+                        else AuditEventType.OP_DENIED
+                    ),
+                    outcome=decision.lower(),
+                    agent_id="task_automation_engine",
+                    op_type=f"{module or 'unknown'}.{action_name}",
+                    failure_reason="" if decision == "ALLOW" else reason,
+                    extra={
+                        "module": module or "",
+                        "action": action_name,
+                        "risk": risk_value,
+                        "decision": decision,
+                        "reason": reason,
+                    },
+                )
+                audit_log.append(rec)
+            else:
+                audit_log.append(
+                    event_type=f"task_automation.step.{decision.lower()}",
+                    actor="task_automation_engine",
+                    payload={
+                        "module": module or "",
+                        "action": action_name,
+                        "risk": risk_value,
+                        "decision": decision,
+                        "reason": reason,
+                    },
+                )
+        except Exception as exc:
+            _audit_log_std.warning("[AUDIT] Audit log append failed: %s", exc)
+
+
+def _is_confirmation_bound_to_action(
+    confirmation_context: Optional[Dict[str, Any]],
+    action_name: str,
+    module: Optional[str],
+    args: Optional[Dict[str, Any]],
+    confirmation_store: Optional[Any],
+) -> bool:
+    """
+    Verify bound authorization for a DANGEROUS/CRITICAL planned step.
+    Never accepts bare {"confirmed": True} or environment bypass flags.
+    """
+    ctx = confirmation_context if isinstance(confirmation_context, dict) else {}
+    norm_action = (action_name or "").strip().lower()
+    norm_module = (module or "").strip().lower()
+    qualified_dot = f"{norm_module}.{norm_action}" if norm_module else norm_action
+    qualified_col = f"{norm_module}::{norm_action}" if norm_module else norm_action
+
+    # 1. DurableConfirmationStore single-use token consumption if bound metadata is present
+    store = confirmation_store
+    binding_id = ctx.get("binding_id") or (args.get("binding_id") if isinstance(args, dict) else None)
+    if store is not None and binding_id:
+        plan_id = ctx.get("plan_id")
+        step_id = ctx.get("step_id")
+        op_fp = ctx.get("operation_fingerprint")
+        if plan_id and step_id and op_fp:
+            outcome = store.consume(
+                str(binding_id),
+                str(plan_id),
+                str(step_id),
+                str(op_fp),
+            )
+            return str(getattr(outcome, "value", outcome)) == "CONSUMED"
+        return False
+
+    # 2. Bound confirmation context from Stage 6 / caller
+    if ctx.get("confirmed") is not True:
+        return False
+
+    confirmed_action = str(ctx.get("confirmed_action") or "").strip().lower()
+    if confirmed_action and confirmed_action in (norm_action, qualified_dot, qualified_col):
+        return True
+
+    approved_actions = ctx.get("approved_actions")
+    if isinstance(approved_actions, (list, tuple, set, frozenset)):
+        normalized_approved = {str(a).strip().lower() for a in approved_actions}
+        if norm_action in normalized_approved or qualified_dot in normalized_approved or qualified_col in normalized_approved:
+            return True
+
+    confirmed_intent = str(ctx.get("confirmed_intent") or "").strip().lower()
+    if confirmed_intent:
+        if confirmed_intent in (norm_action, qualified_dot):
+            return True
+        mapped = _INTENT_TO_AUTHORIZED_ACTIONS.get(confirmed_intent)
+        if mapped and norm_action in mapped:
+            return True
+        if "." in confirmed_intent and confirmed_intent.split(".")[-1] == norm_action:
+            return True
+
+    return False
+
+
+def _classify_and_guard_step(
+    action_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    risk_level: Optional[Any] = None,
+    confirmation_store: Optional[Any] = None,
+    *,
+    module: Optional[str] = None,
+    registry: Optional[Any] = None,
+    emergency_stop: Optional[Any] = None,
+    cancellation_token: Optional[Any] = None,
+    confirmation_context: Optional[Dict[str, Any]] = None,
+    audit_log: Optional[Any] = None,
+) -> RiskLevel:
+    """
+    Phase 26I M1.3: Deterministic authorization guard for planned sub-steps.
+
+    1. Checks EmergencyStop and CancellationToken
+    2. Resolves RiskLevel via ToolRegistry (unmapped fails closed -> DANGEROUS)
+    3. Requires bound confirmation for DANGEROUS/CRITICAL actions
+    4. Audits every ALLOW/DENY decision
+    """
+    norm_action = (action_name or "").strip().lower()
+
+    if _is_emergency_stop_active(emergency_stop):
+        _audit_step_decision(
+            action_name=norm_action,
+            module=module,
+            risk_value="STOPPED",
+            decision="DENY",
+            reason="emergency_stop_active",
+            audit_log=audit_log,
+        )
+        raise StoppedError("EmergencyStop active — step execution blocked")
+
+    if _is_token_cancelled(cancellation_token):
+        _audit_step_decision(
+            action_name=norm_action,
+            module=module,
+            risk_value="CANCELLED",
+            decision="DENY",
+            reason="cancellation_token_cancelled",
+            audit_log=audit_log,
+        )
+        raise CancelledError("CancellationToken cancelled — step execution blocked")
+
+    resolved_risk: Optional[RiskLevel] = None
+    if isinstance(risk_level, RiskLevel):
+        resolved_risk = risk_level
+    elif isinstance(risk_level, str) and risk_level.strip():
+        try:
+            resolved_risk = RiskLevel(risk_level.strip().upper())
+        except ValueError:
+            resolved_risk = RiskLevel.DANGEROUS
+
+    if resolved_risk is None:
+        if norm_action in _CRITICAL_POWER_ACTIONS:
+            resolved_risk = RiskLevel.CRITICAL
+        elif norm_action in _DANGEROUS_POWER_ACTIONS:
+            resolved_risk = RiskLevel.DANGEROUS
+        else:
+            reg = registry if registry is not None else _REGISTRY
+            resolved_risk = classify_action_risk(norm_action, module=module, registry=reg)
+
+    if resolved_risk in (RiskLevel.DANGEROUS, RiskLevel.CRITICAL):
+        if not _is_confirmation_bound_to_action(
+            confirmation_context=confirmation_context,
+            action_name=norm_action,
+            module=module,
+            args=args,
+            confirmation_store=confirmation_store,
+        ):
+            _audit_step_decision(
+                action_name=norm_action,
+                module=module,
+                risk_value=resolved_risk.value,
+                decision="DENY",
+                reason="missing_or_unbound_confirmation",
+                audit_log=audit_log,
+            )
+            raise PermissionError(
+                f"Step '{module or 'unknown'}.{norm_action}' (risk={resolved_risk.value}) "
+                "requires explicit bound confirmation."
+            )
+
+    _audit_step_decision(
+        action_name=norm_action,
+        module=module,
+        risk_value=resolved_risk.value,
+        decision="ALLOW",
+        reason="safe_tool" if resolved_risk == RiskLevel.SAFE else "confirmed_bound_action",
+        audit_log=audit_log,
+    )
+    return resolved_risk
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -90,13 +353,29 @@ class TaskAutomationEngine:
 
     # ── Init ──────────────────────────────────────────────────────────────────
 
-    def __init__(self, verbose: bool = True) -> None:
+    def __init__(
+        self,
+        verbose: bool = True,
+        *,
+        emergency_stop: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+        confirmation_store: Optional[Any] = None,
+        audit_log: Optional[Any] = None,
+    ) -> None:
         """
         Args:
             verbose: Print step-by-step logs to stdout (default True).
         """
         self.verbose  = verbose
         self.registry = _REGISTRY   # ToolRegistry singleton (may be None)
+
+        # Governance & safety latches (M1.3 / M1.5)
+        self._emergency_stop: Optional[Any] = emergency_stop
+        self._cancellation_token: Optional[Any] = cancellation_token
+        self._confirmation_store: Optional[Any] = confirmation_store
+        self._audit_log: Optional[Any] = audit_log
+        self._active_confirmation_context: Optional[Dict[str, Any]] = None
+        self._step_guard_local: threading.local = threading.local()
 
         # Lazy module instances — created on first use
         self._browser_instance = None   # BrowserAutomation
@@ -116,10 +395,61 @@ class TaskAutomationEngine:
             "keyboard": self._call_keyboard,
         }
 
+    def attach_emergency_stop(self, emergency_stop: Any) -> None:
+        """Attach shared runtime EmergencyStop latch."""
+        self._emergency_stop = emergency_stop
+
+    def attach_cancellation_token(self, token: Any) -> None:
+        """Attach CancellationToken for cooperative step cancellation."""
+        self._cancellation_token = token
+
+    def attach_confirmation_store(self, store: Any) -> None:
+        """Attach DurableConfirmationStore for single-use step authorization."""
+        self._confirmation_store = store
+
+    def attach_audit_log(self, audit_log: Any) -> None:
+        """Attach AuditLog for structured step authorization decisions."""
+        self._audit_log = audit_log
+
+    def _classify_and_guard_step(
+        self,
+        action_name: str,
+        args: Optional[Dict[str, Any]] = None,
+        risk_level: Optional[Any] = None,
+        confirmation_store: Optional[Any] = None,
+        *,
+        module: Optional[str] = None,
+        confirmation_context: Optional[Dict[str, Any]] = None,
+    ) -> RiskLevel:
+        """Classify step risk and enforce EmergencyStop, cancellation, and bound confirmation."""
+        ctx = (
+            confirmation_context
+            if confirmation_context is not None
+            else self._active_confirmation_context
+        )
+        return _classify_and_guard_step(
+            action_name,
+            args=args,
+            risk_level=risk_level,
+            confirmation_store=confirmation_store or self._confirmation_store,
+            module=module,
+            registry=self.registry,
+            emergency_stop=self._emergency_stop,
+            cancellation_token=self._cancellation_token,
+            confirmation_context=ctx,
+            audit_log=self._audit_log,
+        )
+
     # ── Module dispatchers ────────────────────────────────────────────────────
 
     def _call_browser(self, action: str, params: dict) -> Any:
         """Route to BrowserAutomation. Instance reused across all calls."""
+        if not getattr(self._step_guard_local, "guarded", False):
+            self._classify_and_guard_step(
+                action,
+                args=params,
+                module="browser",
+            )
         if self._browser_instance is None:
             from modules.browser_automation import BrowserAutomation
             self._browser_instance = BrowserAutomation(headless=False)
@@ -154,6 +484,13 @@ class TaskAutomationEngine:
                 f"Available: {', '.join(sorted(_VALID))}"
             )
 
+        if not getattr(self._step_guard_local, "guarded", False):
+            self._classify_and_guard_step(
+                action,
+                args=params,
+                module="file",
+            )
+
         import modules.file_manager as fm_mod
         fn = getattr(fm_mod, action, None)
         if fn is None:
@@ -163,7 +500,7 @@ class TaskAutomationEngine:
         return fn(**params)
 
     def _call_system(self, action: str, params: dict) -> Any:
-        """Route to system_control module functions."""
+        """Route to system_control module functions with deterministic step authorization."""
         import modules.system_control as sc
 
         fn = getattr(sc, action, None)
@@ -174,30 +511,24 @@ class TaskAutomationEngine:
                 f"cancel_shutdown, get_running_processes"
             )
 
-        # ── CRITICAL-risk confirmation gate ───────────────────────────────
-        # shutdown and restart are CRITICAL — require explicit user confirmation
-        # unless ORBIT_SKIP_CONFIRM env var is set (used in tests / CI).
-        _CRITICAL_ACTIONS = {"shutdown", "restart"}
-        if action in _CRITICAL_ACTIONS:
-            import os
-            if not os.environ.get("ORBIT_SKIP_CONFIRM"):
-                try:
-                    answer = input(
-                        f"\n  [ORBIT] ⚠  This will {action} your computer. "
-                        f"Confirm? [y/N] "
-                    ).strip().lower()
-                except (EOFError, OSError):
-                    answer = ""
-                if answer not in ("y", "yes"):
-                    return {
-                        "status": "cancelled",
-                        "message": f"{action.capitalize()} cancelled by user.",
-                    }
+        # M1.3: Deterministic authorization gate (no env-var bypass or input() prompt)
+        if not getattr(self._step_guard_local, "guarded", False):
+            self._classify_and_guard_step(
+                action,
+                args=params,
+                module="system",
+            )
 
         return fn(**params)
 
     def _call_vision(self, action: str, params: dict) -> Any:
         """Route to VisionSystem. Instance reused across all calls."""
+        if not getattr(self._step_guard_local, "guarded", False):
+            self._classify_and_guard_step(
+                action,
+                args=params,
+                module="vision",
+            )
         if self._vision_instance is None:
             from modules.vision import VisionSystem
             self._vision_instance = VisionSystem()
@@ -299,7 +630,18 @@ class TaskAutomationEngine:
             params = params_or_context if isinstance(params_or_context, dict) else {}
 
         if "text" not in params or params["text"] is None:
+            if _is_emergency_stop_active(self._emergency_stop):
+                raise RuntimeError("EmergencyStop active — keyboard action denied")
+            if self._cancellation_token is not None and getattr(self._cancellation_token, "is_cancelled", lambda: False)():
+                raise RuntimeError("Operation cancelled before keyboard action")
             return {"status": "error", "message": "Missing 'text' parameter for keyboard action"}
+
+        if not getattr(self._step_guard_local, "guarded", False):
+            self._classify_and_guard_step(
+                action or "type_text",
+                args=params,
+                module="keyboard",
+            )
 
         text = str(params["text"])
         try:
@@ -378,12 +720,27 @@ class TaskAutomationEngine:
         last_error = ""
         for attempt in range(1, max_retries + 2):  # +1 for the first attempt
             try:
+                step_ctx = step.get("confirmation_context")
+                if step_ctx is None:
+                    step_ctx = self._active_confirmation_context
+                self._classify_and_guard_step(
+                    action,
+                    args=params,
+                    risk_level=step.get("risk_level"),
+                    module=module,
+                    confirmation_context=step_ctx,
+                )
+
                 self._log(
                     f"  [{step_num}/{total}]  {label}"
                     + (f" (attempt {attempt})" if attempt > 1 else "")
                 )
                 self._log(f"  [EXEC] Dispatching tool: {module}.{action}  params={params}")
-                result = resolver(action, params)
+                self._step_guard_local.guarded = True
+                try:
+                    result = resolver(action, params)
+                finally:
+                    self._step_guard_local.guarded = False
                 self._log(f"  [EXEC] {module}.{action} -> completed successfully")
                 self._log(f"             -> OK")
 
@@ -392,6 +749,14 @@ class TaskAutomationEngine:
                     time.sleep(delay_after)
 
                 return _step_ok(label, result)
+
+            except (StoppedError, CancelledError):
+                raise
+
+            except PermissionError as exc:
+                last_error = str(exc)
+                self._log(f"  [AUTH] {module}.{action} -> DENIED: {last_error}")
+                return _step_err(label, last_error, attempt)
 
             except Exception as exc:
                 last_error = str(exc)
@@ -410,15 +775,20 @@ class TaskAutomationEngine:
         workflow: Workflow,
         stop_on_fail: bool = False,
         workflow_name: str = "Unnamed Workflow",
+        *,
+        confirmation_context: Optional[Dict[str, Any]] = None,
+        cancellation_token: Optional[Any] = None,
     ) -> Result:
         """
         Execute a list of workflow steps sequentially.
 
         Args:
-            workflow:      List of step dicts (see module docstring for schema).
-            stop_on_fail:  If True, halt the workflow on the first failed step.
-                           Individual steps can also set "stop_on_fail": true.
-            workflow_name: Human-readable name for logging.
+            workflow:             List of step dicts (see module docstring for schema).
+            stop_on_fail:         If True, halt the workflow on the first failed step.
+                                  Individual steps can also set "stop_on_fail": true.
+            workflow_name:        Human-readable name for logging.
+            confirmation_context: Optional bound authorization metadata from caller.
+            cancellation_token:   Optional CancellationToken scoped to this run.
 
         Returns:
             {
@@ -431,6 +801,12 @@ class TaskAutomationEngine:
                 "results":      list[StepResult]
             }
         """
+        if _is_emergency_stop_active(self._emergency_stop):
+            raise StoppedError("EmergencyStop active — workflow aborted")
+        active_token = cancellation_token if cancellation_token is not None else self._cancellation_token
+        if _is_token_cancelled(active_token):
+            raise CancelledError("CancellationToken cancelled — workflow aborted")
+
         if not workflow:
             return _ok(
                 "Empty workflow — nothing to execute.",
@@ -451,26 +827,40 @@ class TaskAutomationEngine:
         self._log(f"{'='*60}")
 
         t_start = time.perf_counter()
+        prev_ctx = self._active_confirmation_context
+        prev_token = self._cancellation_token
+        self._active_confirmation_context = confirmation_context
+        if cancellation_token is not None:
+            self._cancellation_token = cancellation_token
 
-        for idx, step in enumerate(workflow, start=1):
-            if halted:
-                label = step.get("label") or f"Step {idx}"
-                results.append(_step_skipped(label, "Halted after previous failure."))
-                skipped += 1
-                continue
+        try:
+            for idx, step in enumerate(workflow, start=1):
+                if _is_emergency_stop_active(self._emergency_stop):
+                    raise StoppedError("EmergencyStop triggered during workflow")
+                if _is_token_cancelled(self._cancellation_token):
+                    raise CancelledError("CancellationToken cancelled during workflow")
 
-            step_result = self._execute_step(step, idx, total)
-            results.append(step_result)
+                if halted:
+                    label = step.get("label") or f"Step {idx}"
+                    results.append(_step_skipped(label, "Halted after previous failure."))
+                    skipped += 1
+                    continue
 
-            if step_result["status"] == "success":
-                passed += 1
-            else:
-                failed += 1
-                # Check both global and per-step stop_on_fail
-                step_sof = step.get("stop_on_fail", False)
-                if stop_on_fail or step_sof:
-                    self._log(f"  [HALT] stop_on_fail=True — aborting remaining steps.")
-                    halted = True
+                step_result = self._execute_step(step, idx, total)
+                results.append(step_result)
+
+                if step_result["status"] == "success":
+                    passed += 1
+                else:
+                    failed += 1
+                    # Check both global and per-step stop_on_fail
+                    step_sof = step.get("stop_on_fail", False)
+                    if stop_on_fail or step_sof:
+                        self._log(f"  [HALT] stop_on_fail=True — aborting remaining steps.")
+                        halted = True
+        finally:
+            self._active_confirmation_context = prev_ctx
+            self._cancellation_token = prev_token
 
         elapsed = time.perf_counter() - t_start
 

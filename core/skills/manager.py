@@ -33,6 +33,7 @@ _BUILTIN_SKILLS = [
     ("core.skills.vision_skill",       "VisionSkill"),
     ("core.skills.memory_skill",       "MemorySkill"),
     ("core.skills.application_skill",  "ApplicationAgentSkill"),  # Phase 18: Universal Desktop Agent
+    ("core.skills.uia_skill",          "UIASkill"),               # Phase 27A: Native Windows UIA
 ]
 
 

@@ -10,7 +10,7 @@ from config import Config
 PERMISSION_MAP: dict[str, set[str]] = {
     "low":    {"ai"},
     "medium": {"ai", "file"},
-    "high":   {"ai", "file", "system", "automation"},
+    "high":   {"ai", "file", "system", "automation", "coding"},
 }
 
 

@@ -1,7 +1,7 @@
 """
 core/durable_confirmation_store.py
 ===================================
-NEMO Phase 25D-3 — Durable Confirmation Concurrency Hardening
+NEMO Phase 25D-3 â€” Durable Confirmation Concurrency Hardening
 
 Persists confirmation records to disk as individual versioned JSON files
 with cross-process advisory file locking and tombstone retirement markers
@@ -38,7 +38,7 @@ RETIREMENT RECORDS & REPLAY PROTECTION:
     entropy, but technically possible).
   - This protection is bounded, not permanent.
   - Any re-registration requires full new user confirmation, fresh fingerprint,
-    and policy re-evaluation — it does not inherit prior authorization.
+    and policy re-evaluation â€” it does not inherit prior authorization.
   - Retirement markers contain strictly non-secret lifecycle metadata and never
     contain credentials, tokens, or operation parameter fingerprints.
   - Bounded retention is supported via prune_retired(max_age_seconds).
@@ -78,6 +78,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from core.atomic_io import atomic_replace as _atomic_replace
 
 # =============================================================================
 # Security Invariants & Module Constants
@@ -199,7 +201,7 @@ def _atomic_write(path: Path, data: Dict[str, Any]) -> None:
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(tmp_path, str(path))
+        _atomic_replace(tmp_path, str(path))
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -445,6 +447,13 @@ class DurableConfirmationStore:
         try:
             with self._lock:
                 with self._acquire_binding_lock(binding_id):
+                    # SEC-25E-01: Check .retired tombstone before proceeding.
+                    # A .retired file means the binding was cancelled or deleted,
+                    # even if the .json record still exists (crash between writes).
+                    _retired_path = self.data_dir / f"{binding_id}.retired"
+                    if _retired_path.exists():
+                        return ConsumeOutcome.CANCELLED
+
                     if not path.is_file():
                         return ConsumeOutcome.UNKNOWN_BINDING
 
@@ -595,8 +604,12 @@ class DurableConfirmationStore:
 
                     data["cancelled_at"] = now
                     try:
-                        _atomic_write(path, data)
+                        # SEC-25E-02: .retired tombstone written BEFORE updating .json
+                        # so that a crash between the two writes leaves the binding in
+                        # a read-as-retired state — consume() will find the tombstone
+                        # and return CANCELLED even if .json still has no cancelled_at.
                         _atomic_write(retired_path, retirement_record)
+                        _atomic_write(path, data)
                         return True
                     except Exception as exc:
                         _log.error("[DURABLE_CONFIRM] Failed to write cancelled/retired state for %r: %s", binding_id, exc)
@@ -777,32 +790,164 @@ class DurableConfirmationStore:
         self,
         older_than_seconds: float = 86400.0,
         current_time: Optional[float] = None,
+        maintenance_mode: bool = False,
     ) -> int:
         """
-        Remove stale lock files (.lock) older than older_than_seconds.
+        Remove stale lock files (.lock) for bindings that are durably retired.
 
-        MAINTENANCE OPERATION ONLY:
-        This method MUST NOT be called concurrently with active confirmation operations.
-        Lock files are retained as stable 0-byte files during active operations to prevent
-        inode-recycling race conditions on POSIX. Call this method only during dedicated
-        idle maintenance windows when no confirmation dispatches or registrations are active.
+        MAINTENANCE MODE REQUIRED
+        -------------------------
+        This method **must** be called with ``maintenance_mode=True`` during a
+        dedicated quiescent maintenance window (i.e., when no operations are
+        in flight and no other process is actively using the store).
 
-        Disk implication: One 0-byte .lock file is retained per historical binding until
-        pruned by this method during maintenance.
+        Calling it during normal runtime (default ``maintenance_mode=False``)
+        raises ``RuntimeError`` immediately without touching any file.
 
-        Returns count of removed .lock files.
+        Rationale: on POSIX, deleting a ``.lock`` file while another process
+        has it open (between ``open()`` and ``flock()``) creates a new inode
+        on the next ``open()``, breaking mutual exclusion for that binding.
+        The tombstone-gating and try-flock heuristics in this method reduce
+        (but cannot eliminate) that race during normal runtime.  The only safe
+        approach is to call this method when all confirmation operations for
+        the affected bindings have permanently concluded — which is only
+        guaranteed during a maintenance window.
+
+        Storage cost: one 0-byte file per historical binding.  For
+        single-user runtimes the accumulation rate is negligible.  There is
+        no need to call this method frequently.
+
+        SAFETY DESIGN
+        -------------
+        On POSIX, ``unlink()`` removes the directory entry but not the inode.
+        If another process has the same ``.lock`` file open (between ``open()``
+        and ``flock()``), it holds a file descriptor referencing the *original*
+        inode.  After unlink, a new ``open()`` on the same path creates a
+        *different* inode; both processes now hold independent ``flock`` locks on
+        different inodes, so mutual exclusion is broken.
+
+        Docstring warnings alone cannot prevent this race.  The only race-free
+        designs on POSIX are:
+          (a) Never delete lock files — the chosen approach here.
+          (b) Use a directory rename-based protocol with a coordinator, which is
+              too complex for a single-user runtime.
+
+        This implementation therefore applies the following policy:
+          1. Only prune a ``.lock`` file if the *same* binding_id has a ``.retired``
+             tombstone that is at least ``older_than_seconds`` old.  A retired
+             tombstone means ``register()``, ``consume()``, and ``cancel()`` will
+             all refuse to acquire the lock for that binding again — so the lock
+             file is guaranteed to be inert.
+          2. On POSIX, we attempt a non-blocking ``flock(LOCK_EX|LOCK_NB)`` on
+             each candidate.  If it fails, another process is actively holding the
+             lock (perhaps acquired before the tombstone was written); we skip that
+             file.  If it succeeds we hold the lock, re-verify the tombstone still
+             exists, and only then call ``unlink()``.  The unlink occurs while we
+             hold the lock so no new acquirer can see the path after unlink without
+             already holding a fd on the old inode.  We then release and close.
+          3. On Windows, the OS prevents deletion of open files via
+             ``DeleteFileW``; ``entry.unlink()`` raises ``PermissionError`` if any
+             process has the file open.  The ``except OSError: continue`` handles
+             that safely.
+
+        DEPLOYMENT LIMITATION
+        ---------------------
+        This method is MAINTENANCE ONLY.  It MUST NOT be called
+        during normal operation (e.g., from a request handler).  Lock-file
+        accumulation rate is one 0-byte file per historical binding — the storage
+        cost is negligible for single-user runtimes.
+
+        Parameters
+        ----------
+        older_than_seconds : float
+            Minimum age (in seconds) of the ``.retired`` tombstone before the
+            corresponding ``.lock`` file is eligible for deletion.
+            Default: 86400 (1 day).
+        current_time : float, optional
+            Unix timestamp to use as "now".  Defaults to ``time.time()``.
+        maintenance_mode : bool
+            Must be ``True`` to allow pruning.  Raises ``RuntimeError`` if
+            ``False`` (the default).  Pass ``True`` only during a dedicated
+            maintenance window when no confirmation operations are in flight.
+
+        Returns
+        -------
+        int
+            Count of removed .lock files.
+
+        Raises
+        ------
+        RuntimeError
+            If ``maintenance_mode`` is ``False``.
         """
+        if not maintenance_mode:
+            raise RuntimeError(
+                "prune_lock_files() must be called with maintenance_mode=True during a"
+                " dedicated quiescent maintenance window."
+                " Lock-file deletion during normal runtime can break POSIX mutual"
+                " exclusion (inode-recycling race between open() and flock())."
+                " Storage cost: one 0-byte file per historical binding — negligible"
+                " for single-user runtimes."
+            )
         now = current_time if current_time is not None else time.time()
         removed = 0
         with self._lock:
             if not self.data_dir.exists():
                 return 0
             for entry in list(self.data_dir.glob("*.lock")):
+                binding_id = entry.stem
                 try:
-                    mtime = entry.stat().st_mtime
-                    if now >= (mtime + older_than_seconds):
+                    self._validate_binding_id(binding_id)
+                except ValueError:
+                    continue  # Skip lock files with invalid names
+
+                try:
+                    # RULE 1: Only prune if binding is retired with an old-enough tombstone.
+                    retired_path = self._retired_path(binding_id)
+                    if not retired_path.exists():
+                        continue  # Binding not retired — lock file must be retained.
+                    try:
+                        ret_mtime = retired_path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if now < (ret_mtime + older_than_seconds):
+                        continue  # Tombstone too recent — retain lock file.
+
+                    if sys.platform == "win32":
+                        # RULE 3 (Windows): OS prevents deletion of open files.
+                        # If another process holds the lock fd open, unlink() raises
+                        # PermissionError/OSError, which we catch and skip.
                         entry.unlink()
                         removed += 1
+                    else:
+                        # RULE 2 (POSIX): Try-lock before unlink.
+                        import fcntl
+                        try:
+                            lock_fd = open(entry, "a+b")
+                        except OSError:
+                            continue
+                        try:
+                            try:
+                                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except (BlockingIOError, OSError):
+                                continue  # Another process holds the lock — skip.
+                            # Re-verify tombstone still exists (race guard).
+                            if not retired_path.exists():
+                                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                                continue
+                            # We hold the lock; no new acquirer can get past flock.
+                            # Unlink the directory entry while holding the lock.
+                            try:
+                                entry.unlink()
+                                removed += 1
+                            except OSError:
+                                pass
+                            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                        finally:
+                            try:
+                                lock_fd.close()
+                            except Exception:
+                                pass
                 except OSError:
                     continue
         return removed

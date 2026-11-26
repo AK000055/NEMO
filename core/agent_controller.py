@@ -1,4 +1,4 @@
-"""
+﻿"""
 ORBIT - core/agent_controller.py
 ===================================
 Agent Controller: Phase 6 of the ORBIT Brain.
@@ -53,12 +53,18 @@ controller via the AgentRequest → AgentResponse pipeline.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import threading
+from pathlib import Path
+from core.approval_state_store import ApprovalStateStore
+from core.cancellation import EmergencyStop, CancellationToken, CancelledError, StoppedError
+from core.request_normalizer import RequestNormalizer, NormalizedRequest, TrustTier
+
 from typing import Any, Deque, Dict, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -84,11 +90,28 @@ METRICS_HISTORY_SIZE     = 200    # rolling history for avg-latency computation
 
 # Intents that always require explicit confirmation
 _DESTRUCTIVE_INTENTS = {
-    "system.control",    # shutdown / restart
-    "filesystem.delete", # file deletion
-    "filesystem.format", # disk format
-    "process.kill",      # kill processes
+    "system.control",      # shutdown / restart / sleep
+    "system.shutdown",     # explicit shutdown intent
+    "system.restart",      # explicit restart intent
+    "system.sleep",        # explicit sleep intent
+    "filesystem.delete",   # file deletion
+    "filesystem.format",   # disk format
+    "process.kill",        # kill processes
+    "uia.invoke",          # UIA element invoke (alias)
+    "uia.invoke_element",  # UIA element invoke
+    "uia.set_value",       # UIA element set_value
+    # DEV-1: development operations requiring confirmation
+    "coding.run_command",
+    "coding.git_add",
+    "coding.git_commit",
+    "coding.git_branch",
 }
+
+# Regex for destructive keywords in generic filesystem requests
+_DESTRUCTIVE_PATTERNS = re.compile(
+    r"\b(delete|remove|format|erase|wipe|purge|rmdir|kill|terminate|shutdown|restart|reboot|power.?off)\b",
+    re.IGNORECASE,
+)
 
 # Intents that should consult Memory Engine
 _MEMORY_INTENTS = {
@@ -106,6 +129,42 @@ _CONTEXT_INTENTS = {
     "context.status",
     "context.history",
     "context.summarize",
+}
+
+# Phase 26I: Intent-to-action mapping for Stage 7.5 native skill dispatch
+INTENT_TO_ACTION: Dict[str, str] = {
+    "filesystem.read":    "read",
+    "filesystem.write":   "write",
+    "filesystem.list":    "list_directory",
+    "filesystem.create":  "create_folder",
+    "filesystem.delete":  "delete_file",
+    "filesystem.move":    "move_file",
+    "filesystem.copy":    "copy_file",
+    "browser.navigate":   "navigate",
+    "browser.open":       "open_website",
+    "browser.search":     "google_search",
+    "browser.youtube":    "youtube_search",
+    "memory.store":       "store",
+    "memory.remember":    "remember",
+    "memory.recall":      "recall",
+    "memory.query":       "recall",
+    "memory.forget":      "forget",
+    "memory.list":        "list_memories",
+    "desktop.open":       "open_application",
+    "desktop.settings":   "open_application",
+    "system.processes":      "get_running_processes",
+    "system.shutdown":       "shutdown",
+    "system.restart":        "restart",
+    "system.sleep":          "sleep",
+    "uia.discover":          "discover_windows",
+    "uia.discover_windows":  "discover_windows",
+    "uia.inspect":           "inspect_window",
+    "uia.inspect_window":    "inspect_window",
+    "uia.inspect_element":   "inspect_element",
+    "uia.invoke":            "invoke_element",
+    "uia.invoke_element":    "invoke_element",
+    "uia.set_value":         "set_value",
+    "uia.set_focus":         "set_focus",
 }
 
 # Intents that need Vision
@@ -192,6 +251,38 @@ class AgentRequest:
     timestamp:   float         = field(default_factory=time.time)
     source:      str           = "cli"
     metadata:    Dict[str, Any] = field(default_factory=dict)
+
+    def __init__(
+        self,
+        text: str,
+        request_id: Optional[str] = None,
+        voice: bool = False,
+        attachments: Optional[List[Any]] = None,
+        timestamp: Optional[float] = None,
+        source: str = "cli",
+        metadata: Optional[Dict[str, Any]] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> None:
+        self.text = text
+        self.request_id = request_id if request_id is not None else str(uuid.uuid4())
+        self.voice = voice
+        self.attachments = attachments if attachments is not None else []
+        self.timestamp = timestamp if timestamp is not None else time.time()
+        self.source = source
+        self.metadata = metadata if metadata is not None else {}
+        self._cancellation_token = cancellation_token
+        self._pipeline_depth: int = 0
+        self.__post_init__()
+
+    @property
+    def cancellation_token(self) -> Optional[Any]:
+        return getattr(self, "_cancellation_token", None) or (
+            self.metadata.get("cancellation_token") if isinstance(self.metadata, dict) else None
+        )
+
+    @cancellation_token.setter
+    def cancellation_token(self, value: Optional[Any]) -> None:
+        self._cancellation_token = value
 
     def __post_init__(self) -> None:
         if not self.text or not self.text.strip():
@@ -564,6 +655,8 @@ class AgentController:
         api_capability_service:     Optional[Any] = None,  # Phase 23B
         durable_confirmation_store: Optional[Any] = None,  # Phase 25D-1
         step_confirmation_presenter: Optional[Any] = None,  # Phase 25D-2
+        emergency_stop:             Optional[EmergencyStop] = None,  # Phase 26A
+        request_normalizer:         Optional[RequestNormalizer] = None,  # Phase 26A
     ) -> None:
         self._router    = intent_router
         self._decision  = decision_router
@@ -592,6 +685,29 @@ class AgentController:
         self._capability_planner: Optional[Any] = None
         self._orchestration_engine: Optional[Any] = None
         self._plan_store: Optional[Any] = None
+        # Phase 25D-4F: Set True if DispatchIntentEngine install fails.
+        # Blocks execute_plan() for steps with a confirmation_binding_id.
+        self._dispatch_intent_blocked: bool = False
+        self._dispatch_intent_block_reason: str = ""
+        # Phase 25D-4G Fix A: Dispatch recovery readiness.
+        # True only after a complete successful startup scan of all dispatch-intent
+        # records (every DISPATCHING record promoted to AMBIGUOUS without error).
+        # Starts False; set True by _scan_ambiguous_dispatch_intents() on success.
+        # While False, any step with confirmation_binding_id is blocked from
+        # dispatch (unless _dispatch_intent_blocked already covers it).
+        self._dispatch_recovery_ready: bool = False
+        self._dispatch_recovery_failure_reason: str = ""
+        # Phase 25D-4G Fix C: Plan IDs whose approval state is stranded
+        # (CONSUMED without a matching plan_store.update). These plans cannot
+        # resume automatically; a fresh approval cycle is required.
+        self._stranded_plan_ids: Set[str] = set()
+        # Phase 25D-4H Fix E: Approval recovery readiness.
+        # True only after _detect_stranded_approval_states() completes the full
+        # scan AND reconciles every PENDING_CONSUME record against DCS without
+        # error.  Starts False; set True by _detect_stranded_approval_states().
+        # While False, dispatch of steps with confirmation_binding_id is blocked.
+        self._approval_recovery_ready: bool = False
+        self._approval_recovery_failure_reason: str = ""
         # Phase 25C-4: Security Hardening (plan locking & replay protection)
         self._active_plan_locks: Dict[str, threading.Lock] = {}
         self._active_plan_locks_mutex: threading.Lock = threading.Lock()
@@ -600,6 +716,12 @@ class AgentController:
         self._durable_confirmation_store: Optional[Any] = durable_confirmation_store
         # Phase 25D-2: Step Confirmation Presenter
         self._step_presenter: Optional[Any] = step_confirmation_presenter
+        # Phase 25D-4A: Approval State Store
+        self._approval_state_store: Optional[ApprovalStateStore] = None
+        if self._plan_store is not None:
+            _approval_data_dir = getattr(self._plan_store, 'data_dir', None) or Path('data')
+            self._approval_state_store = ApprovalStateStore(Path(_approval_data_dir))
+        self._detect_stranded_approval_states()
 
         # Current and rolling state
         self._state:   AgentState            = AgentState.IDLE
@@ -609,6 +731,16 @@ class AgentController:
         self._loop:          Optional[Any]   = None  # AgentLoop instance
         # Skill System - wired after construction via attach_skill_manager()
         self._skill_manager: Optional[Any]   = None  # SkillManager instance
+        # DEV-1: Development scope registry (None = development features disabled)
+        self._dev_registry:    Optional[Any]   = None  # WorkScopeRegistry
+        self._project_scope:   Optional[Any]   = None  # ProjectScope
+        # DEV-1.4: DevelopmentTaskStore - production ownership boundary
+        self._dev_store:       Optional[Any]   = None  # DevelopmentTaskStore
+        # Phase 26A: Emergency stop latch and Request normalizer
+        self._emergency_stop:  EmergencyStop   = emergency_stop if emergency_stop is not None else EmergencyStop()
+        self._normalizer:      RequestNormalizer = request_normalizer if request_normalizer is not None else RequestNormalizer()
+        # Phase 26I: Per-thread pipeline recursion depth guard
+        self._pipeline_local:  threading.local = threading.local()
 
         _log.info("[AGENT] Controller initialised.")
         if self._verbose:
@@ -633,6 +765,34 @@ class AgentController:
     def history(self) -> List[AgentResponse]:
         """Copy of the rolling response history."""
         return list(self._history)
+
+    # ── Phase 26A: Emergency Stop & Request Normalizer ────────────────────────
+
+    @property
+    def emergency_stop(self) -> EmergencyStop:
+        """Live EmergencyStop latch instance."""
+        if not hasattr(self, "_emergency_stop") or self._emergency_stop is None:
+            self._emergency_stop = EmergencyStop()
+        return self._emergency_stop
+
+    @property
+    def normalizer(self) -> RequestNormalizer:
+        """Live RequestNormalizer instance."""
+        if not hasattr(self, "_normalizer") or self._normalizer is None:
+            self._normalizer = RequestNormalizer()
+        return self._normalizer
+
+    def request_emergency_stop(
+        self,
+        reason: str = "Operator requested emergency stop",
+        initiator: str = "operator",
+    ) -> None:
+        """Latch the emergency stop, blocking all new consequential dispatches."""
+        self.emergency_stop.activate(reason=reason, initiator=initiator)
+
+    def reset_emergency_stop(self, initiator: str = "operator") -> None:
+        """Reset the emergency stop latch, allowing new operations to proceed."""
+        self.emergency_stop.reset(initiator=initiator)
 
     def _set_state(self, state: AgentState) -> None:
         """Transition to a new state (logged in verbose mode)."""
@@ -673,6 +833,170 @@ class AgentController:
         self._skill_manager = manager
         count = len(manager.registry) if manager else 0
         _log.info("[AGENT] SkillManager attached (%d skills).", count)
+
+    def _derive_skill_action(
+        self,
+        skill_request: Any,
+        skill: Optional[Any] = None,
+    ) -> Optional[str]:
+        """
+        Phase 26I: Populate ``action`` and ``action_args`` on *skill_request*
+        from classified intent / metadata so Phase 26B native skills take
+        their direct ``_execute_native()`` path instead of falling back to
+        ``_execute_via_runtime()``.
+
+        Returns the derived action string, or ``None`` if the intent cannot
+        be mapped safely (in which case a warning is logged and legacy
+        fallback remains intact).
+        """
+        meta = getattr(skill_request, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+
+        action = getattr(skill_request, "action", None)
+        if not action:
+            classified_action = (
+                getattr(skill_request, "classified_action", None)
+                or meta.get("classified_action")
+            )
+            if classified_action:
+                action = str(classified_action).strip()
+
+        intent = (getattr(skill_request, "intent", "") or "").strip()
+        if not action:
+            action = INTENT_TO_ACTION.get(intent)
+
+        if not action and intent == "system.control":
+            text_low = (getattr(skill_request, "text", "") or "").lower()
+            if "cancel" in text_low and "shutdown" in text_low:
+                action = "cancel_shutdown"
+            elif "shutdown" in text_low or "power off" in text_low:
+                action = "shutdown"
+            elif "restart" in text_low or "reboot" in text_low:
+                action = "restart"
+            elif "sleep" in text_low or "hibernate" in text_low:
+                action = "sleep"
+            elif "process" in text_low:
+                action = "get_running_processes"
+
+        if not action:
+            _log.warning(
+                "[AGENT] Stage 7.5: Unable to derive native action for skill=%r intent=%r — "
+                "falling back to legacy runtime path.",
+                getattr(skill, "name", skill),
+                intent,
+            )
+            return None
+
+        skill_request.action = action
+
+        if getattr(skill_request, "action_args", None) is None:
+            derived_args: Dict[str, Any] = {}
+            _PARAM_KEYS = (
+                "path", "file_path", "folder_path", "src", "dst", "source",
+                "destination", "content", "url", "website", "target", "query",
+                "q", "search_query", "key", "value", "app_name", "app", "name",
+                "application", "hwnd", "max_depth", "delay_s", "delay", "limit",
+            )
+            for k in _PARAM_KEYS:
+                if k in meta and meta[k] is not None:
+                    derived_args[k] = meta[k]
+
+            entities = meta.get("entities") or []
+            if not derived_args:
+                if intent == "desktop.settings":
+                    derived_args["app_name"] = "settings"
+                elif isinstance(entities, (list, tuple)) and entities:
+                    first = str(entities[0]).strip()
+                    if first:
+                        if action in ("open_application", "launch_app", "open_app"):
+                            derived_args["app_name"] = first
+                        elif action in ("open_website", "navigate", "open_url", "open"):
+                            derived_args["url"] = first
+                        elif action in ("google_search", "search", "youtube_search"):
+                            derived_args["query"] = first
+                        elif action in ("read", "read_file", "write", "write_file",
+                                        "list_directory", "list_dir", "delete_file"):
+                            derived_args["path"] = first
+                        elif action in ("create_folder", "mkdir"):
+                            derived_args["folder_path"] = first
+                        elif action in ("recall", "query", "get", "forget"):
+                            derived_args["key"] = first
+                        elif action in ("remember", "store") and len(entities) >= 2:
+                            derived_args["key"] = first
+                            derived_args["value"] = str(entities[1]).strip()
+
+            skill_request.action_args = derived_args
+
+        return action
+
+    def attach_dev_registry(self, registry: Any) -> None:
+        """
+        Wire a WorkScopeRegistry for development task scope resolution (DEV-1).
+
+        When attached, _resolve_work_scope() looks up per-request WorkScopes
+        from the registry using the token in request.metadata["dev_task_token"].
+        Nothing changes for existing non-development requests.
+        """
+        self._dev_registry = registry
+        _log.info("[AGENT] WorkScopeRegistry attached.")
+
+    def attach_dev_store(self, store: Any) -> None:
+        """
+        Wire a DevelopmentTaskStore for production authorization (DEV-1.4).
+
+        The store owns the WorkScopeRegistry and all authorization operations.
+        AgentController must NOT reach into the registry directly for production
+        authorization — it must use the store's API (issue_context,
+        create_live_handle, revoke_task, etc.).
+
+        Parameters
+        ----------
+        store : DevelopmentTaskStore
+            The store instance. Must have a .registry attribute.
+        """
+        self._dev_store    = store
+        self._dev_registry = store.registry   # kept for _resolve_work_scope compat
+        _log.info(
+            "[AGENT] DevelopmentTaskStore attached (registry=%s).",
+            type(store.registry).__name__,
+        )
+
+    def attach_project_scope(self, scope: Any) -> None:
+        """
+        Set the session-level ProjectScope (DEV-1).
+
+        Called by trusted operator code at session start-up.  Not derived
+        from user text or LLM output.
+        """
+        self._project_scope = scope
+        _log.info("[AGENT] ProjectScope attached: %s", getattr(scope, 'name', scope))
+
+    def _resolve_work_scope(self, request: "AgentRequest") -> "Optional[Any]":
+        """
+        Resolve a WorkScope for this request from the trusted registry.
+
+        Uses request.metadata["dev_task_token"] as a LOOKUP KEY ONLY.
+        The WorkScope comes from the registry � never from metadata directly.
+
+        Returns None if:
+          - No registry is attached
+          - Token is absent, non-string, or empty
+          - Token is not registered, is expired, or is revoked
+
+        Never raises � returns None on any error (fail closed).
+        """
+        if self._dev_registry is None:
+            return None
+        try:
+            token = request.metadata.get("dev_task_token")
+            return self._dev_registry.resolve_scope(token)
+        except Exception:
+            _log.exception(
+                "[AGENT] WorkScope resolution failed for request %s",
+                request.request_id[:8],
+            )
+            return None
 
     def attach_knowledge_engine(self, engine: Any) -> None:
         """
@@ -739,8 +1063,73 @@ class AgentController:
         self._capability_planner = planner
 
     def attach_orchestration_engine(self, engine: Any) -> None:
-        """Attach an OrchestrationEngine instance for multi-step execution (Phase 25C)."""
+        """Attach an OrchestrationEngine instance for multi-step execution (Phase 25C).
+
+        Phase 25D-4D: Wraps the engine's ``execution_engine`` attribute with a
+        ``DispatchIntentEngine`` so that a durable dispatch-intent record is
+        written before each HTTP call.  This provides a crash-recovery signal
+        without modifying any frozen Phase 22 file.
+
+        Phase 25D-4F (Fix A): Distinguishes two failure cases:
+
+          (a) engine.execution_engine is None -- legitimate; no real engine to
+              wrap. Proceed without blocking.
+
+          (b) DispatchIntentEngine import/construction raises -- error; set
+              _dispatch_intent_blocked=True. execute_plan() calls for steps
+              with a confirmation_binding_id will be blocked. READ_ONLY steps
+              without a binding are unaffected.
+        """
         self._orchestration_engine = engine
+
+        # Phase 25D-4D: Inject DispatchIntentEngine wrapper around the real
+        # ApiExecutionEngine so every execute() call is bookended by durable
+        # DISPATCHING / COMPLETED / FAILED intent records.
+        real_exec = getattr(engine, "execution_engine", None)
+        if real_exec is None:
+            # Case (a): no execution_engine to wrap -- legitimate, no tracking needed.
+            # Recovery is trivially ready: nothing to scan.
+            self._dispatch_recovery_ready = True
+            _log.debug(
+                "[AGENT] Phase 25D-4D: engine has no execution_engine attribute"
+                " -- dispatch-intent tracking not applicable; recovery trivially ready."
+            )
+            return
+
+        # Case (b) path: real_exec is present; attempt to install the wrapper.
+        try:
+            from core.dispatch_intent_engine import DispatchIntentEngine
+            _data_dir = Path("data")
+            if self._plan_store is not None:
+                _plan_data = getattr(self._plan_store, "data_dir", None)
+                if _plan_data is not None:
+                    _data_dir = Path(_plan_data).parent
+            intent_engine = DispatchIntentEngine(
+                real_exec,
+                _data_dir,
+                approval_state_store=self._approval_state_store,
+            )
+            engine.execution_engine = intent_engine
+            _log.info(
+                "[AGENT] Phase 25D-4D: DispatchIntentEngine installed"
+                " (intent dir: %s/dispatch_intents)",
+                _data_dir,
+            )
+            # Startup scan: flag any leftover DISPATCHING records from prior
+            # crash as AMBIGUOUS and log operator warnings.
+            self._scan_ambiguous_dispatch_intents(intent_engine)
+        except Exception as _die_exc:
+            # Case (b) error: wrapper could not be installed.
+            # Fail closed: block any subsequent execute_plan() that involves
+            # steps with a confirmation_binding_id.
+            self._dispatch_intent_blocked = True
+            self._dispatch_intent_block_reason = str(_die_exc)
+            _log.error(
+                "[AGENT] Phase 25D-4F: Failed to install DispatchIntentEngine: %s"
+                " -- dispatch is BLOCKED for steps with a confirmation_binding_id."
+                " READ_ONLY steps without a binding are unaffected.",
+                _die_exc,
+            )
 
     def attach_plan_store(self, store: Any) -> None:
         """Attach a PlanExecutionStore for durable plan state (Phase 25C-3)."""
@@ -764,6 +1153,245 @@ class AgentController:
                 pass
         return self._step_presenter
 
+
+    def _detect_stranded_approval_states(self) -> None:
+        """Scan approval state records at startup; block stranded plans from resuming.
+
+        Phase 25D-4G Fix C / Phase 25D-4H Fix B + Fix E:
+
+        Populates self._stranded_plan_ids with plan IDs that cannot safely resume
+        automatically.  Sets self._approval_recovery_ready = True only after the
+        complete scan and reconciliation succeeds without error.
+
+        CONSUMED records:
+            Binding was spent; plan_store.update() did not complete.
+            Plan is unconditionally stranded.
+
+        PENDING_CONSUME records (Fix B):
+            Crash occurred between write_pending() and mark_consumed().
+            The binding may OR may not have been consumed.
+            Reconcile against DurableConfirmationStore:
+              - Confirmed unconsumed  -> log INFO; plan not blocked.
+              - Confirmed consumed    -> stranded; block plan.
+              - Missing from DCS      -> inconsistent; block plan.
+              - Cancelled or expired  -> block plan; fresh approval required.
+              - DCS lookup raises     -> approval recovery NOT ready.
+            If no DCS is available, PENDING_CONSUME is treated as unsafe
+            (cannot confirm state) and blocks the plan.
+
+        PLAN_UPDATED records:
+            Fully processed; no action required.
+
+        Does NOT modify any plan, binding, or approval state file.
+        """
+        # Reset approval recovery readiness; set True only on full success.
+        self._approval_recovery_ready = False
+        self._approval_recovery_failure_reason = ""
+        _all_reconciled = True
+
+        if self._approval_state_store is None:
+            # No approval store attached: trivially ready (nothing to reconcile).
+            self._approval_recovery_ready = True
+            return
+        try:
+            all_records = self._approval_state_store.load_all_for_plan("*")
+        except Exception as exc:
+            self._approval_recovery_failure_reason = (
+                f"Approval-state scan failed: {exc}"
+            )
+            _log.error(
+                "[AGENT] 25D-4H: %s -- approval recovery NOT ready.",
+                self._approval_recovery_failure_reason,
+            )
+            return  # readiness stays False
+
+        for rec in all_records:
+            state = rec.get("state", "")
+            plan_id = str(rec.get("plan_id", "unknown"))
+            binding_id = str(rec.get("binding_id", "unknown"))
+            step_id = str(rec.get("step_id", "unknown"))
+
+            if state == "CONSUMED":
+                self._stranded_plan_ids.add(plan_id)
+                _log.error(
+                    "[AGENT] 25D-4G STRANDED APPROVAL (CONSUMED):"
+                    " plan=%s step=%s binding=%s"
+                    " -- binding consumed but plan_store.update() did not complete."
+                    " Plan BLOCKED from automatic resume. Operator reconciliation required.",
+                    plan_id, step_id, binding_id,
+                )
+
+            elif state == "PENDING_CONSUME":
+                # Phase 25D-4H Fix B: reconcile against DurableConfirmationStore.
+                # PENDING_CONSUME does NOT prove the binding is unconsumed -- a crash
+                # could have occurred after consume() returned but before the approval
+                # state file was updated.
+                dcs = self._durable_confirmation_store
+                if dcs is None:
+                    # Cannot reconcile without DCS.  Treat as unsafe; block plan.
+                    self._stranded_plan_ids.add(plan_id)
+                    _log.error(
+                        "[AGENT] 25D-4H STRANDED APPROVAL (PENDING_CONSUME, no DCS):"
+                        " plan=%s step=%s binding=%s"
+                        " -- cannot reconcile binding state without DurableConfirmationStore."
+                        " Plan BLOCKED. Operator reconciliation required.",
+                        plan_id, step_id, binding_id,
+                    )
+                else:
+                    try:
+                        cr = dcs.load(binding_id)
+                        if cr is None:
+                            # Binding not found in DCS: deleted, retired, or never
+                            # persisted.  Inconsistent state; block plan.
+                            self._stranded_plan_ids.add(plan_id)
+                            _log.error(
+                                "[AGENT] 25D-4H STRANDED APPROVAL (PENDING_CONSUME, binding missing):"
+                                " plan=%s step=%s binding=%s"
+                                " -- binding not found in DCS; inconsistent state."
+                                " Plan BLOCKED. Operator reconciliation required.",
+                                plan_id, step_id, binding_id,
+                            )
+                        elif cr.is_consumed:
+                            # Binding was actually consumed -- PENDING_CONSUME is stale.
+                            # This is the crash-window-B scenario.
+                            self._stranded_plan_ids.add(plan_id)
+                            _log.error(
+                                "[AGENT] 25D-4H STRANDED APPROVAL (PENDING_CONSUME but DCS=consumed):"
+                                " plan=%s step=%s binding=%s"
+                                " -- DCS confirms binding was consumed; PENDING_CONSUME is stale."
+                                " Consumed binding cannot be restored."
+                                " Plan BLOCKED. Operator reconciliation required.",
+                                plan_id, step_id, binding_id,
+                            )
+                        elif cr.is_cancelled:
+                            # Binding was cancelled; approval workflow is invalid.
+                            self._stranded_plan_ids.add(plan_id)
+                            _log.error(
+                                "[AGENT] 25D-4H STRANDED APPROVAL (PENDING_CONSUME, binding cancelled):"
+                                " plan=%s step=%s binding=%s"
+                                " -- binding is cancelled; fresh approval required."
+                                " Plan BLOCKED.",
+                                plan_id, step_id, binding_id,
+                            )
+                        elif cr.check_expired():
+                            # Binding has expired; approval workflow is invalid.
+                            self._stranded_plan_ids.add(plan_id)
+                            _log.error(
+                                "[AGENT] 25D-4H STRANDED APPROVAL (PENDING_CONSUME, binding expired):"
+                                " plan=%s step=%s binding=%s"
+                                " -- binding is expired; fresh approval required."
+                                " Plan BLOCKED.",
+                                plan_id, step_id, binding_id,
+                            )
+                        else:
+                            # Binding confirmed unconsumed, not cancelled, not expired.
+                            # The crash happened BEFORE consume() was called; a fresh
+                            # approval workflow may be initiated.
+                            _log.info(
+                                "[AGENT] 25D-4H PENDING_CONSUME reconciled (unconsumed):"
+                                " plan=%s step=%s binding=%s"
+                                " -- binding confirmed unconsumed; fresh approval may proceed.",
+                                plan_id, step_id, binding_id,
+                            )
+                    except Exception as _recon_exc:
+                        # DCS lookup failed -- cannot determine binding state.
+                        # Approval recovery is NOT ready.
+                        _all_reconciled = False
+                        self._approval_recovery_failure_reason = (
+                            f"DCS reconciliation failed for binding {binding_id!r}: {_recon_exc}"
+                        )
+                        _log.error(
+                            "[AGENT] 25D-4H: %s -- approval recovery NOT ready.",
+                            self._approval_recovery_failure_reason,
+                        )
+            # PLAN_UPDATED and other terminal states: no action required.
+
+        if _all_reconciled:
+            self._approval_recovery_ready = True
+            _log.info(
+                "[AGENT] 25D-4H: Approval-state scan complete. %d record(s) scanned."
+                " Recovery ready.",
+                len(all_records),
+            )
+        else:
+            _log.error(
+                "[AGENT] 25D-4H: Approval recovery NOT ready: %s",
+                self._approval_recovery_failure_reason,
+            )
+
+    def _scan_ambiguous_dispatch_intents(self, intent_engine: Any) -> None:
+        """Scan dispatch-intent records at startup and flag DISPATCHING as AMBIGUOUS.
+
+        Phase 25D-4D / Phase 25D-4G Fix A:
+
+        Called once from attach_orchestration_engine() after the DispatchIntentEngine
+        is installed.  Any record still in DISPATCHING state was written before a
+        prior process crash and may represent an HTTP call whose outcome is unknown.
+        Overwrites the state to AMBIGUOUS and logs a warning for operator review.
+
+        Recovery readiness (Fix A):
+          Sets self._dispatch_recovery_ready = True ONLY when the entire scan
+          completes without error and every DISPATCHING record is successfully
+          promoted to AMBIGUOUS.  Any failure leaves readiness False, blocking
+          dispatch of confirmation-tracked steps.
+
+        Does NOT retry or re-dispatch.  Classification only.
+        """
+        # Reset readiness; set True only on complete success.
+        self._dispatch_recovery_ready = False
+        self._dispatch_recovery_failure_reason = ""
+        _all_promoted = True
+
+        try:
+            ambiguous = intent_engine.load_all_ambiguous()
+        except Exception as exc:
+            self._dispatch_recovery_failure_reason = (
+                f"Dispatch-intent startup scan failed: {exc}"
+            )
+            _log.error(
+                "[AGENT] 25D-4G: %s -- dispatch recovery NOT ready; blocking tracked ops.",
+                self._dispatch_recovery_failure_reason,
+            )
+            return  # readiness stays False
+
+        for rec in ambiguous:
+            b_id = rec.get("binding_id", "unknown")
+            _log.warning(
+                "[AGENT] 25D-4G AMBIGUOUS DISPATCH: binding=%s operation=%s %s %s"
+                " dispatched_at=%.3f -- process crashed mid-dispatch."
+                " Manual operator review required before retry.",
+                b_id,
+                rec.get("operation_id", "unknown"),
+                rec.get("method", ""),
+                rec.get("path", ""),
+                rec.get("dispatched_at", 0.0),
+            )
+            try:
+                intent_engine.mark_ambiguous(b_id)
+            except Exception as _mark_exc:
+                _all_promoted = False
+                _log.error(
+                    "[AGENT] 25D-4G: Failed to mark dispatch intent %r as AMBIGUOUS: %s"
+                    " -- record stays DISPATCHING; recovery NOT ready.",
+                    b_id, _mark_exc,
+                )
+
+        if _all_promoted:
+            self._dispatch_recovery_ready = True
+            _log.info(
+                "[AGENT] 25D-4G: Dispatch-intent scan complete."
+                " %d record(s) promoted to AMBIGUOUS. Recovery ready.",
+                len(ambiguous),
+            )
+        else:
+            self._dispatch_recovery_failure_reason = (
+                "One or more DISPATCHING records could not be promoted to AMBIGUOUS."
+            )
+            _log.error(
+                "[AGENT] 25D-4G: %s -- dispatch recovery NOT ready.",
+                self._dispatch_recovery_failure_reason,
+            )
+
     def _get_plan_lock(self, plan_id: str) -> threading.Lock:
         """Return or create a thread lock for the given plan_id (Phase 25C-4)."""
         with self._active_plan_locks_mutex:
@@ -771,6 +1399,99 @@ class AgentController:
                 self._active_plan_locks[plan_id] = threading.Lock()
             return self._active_plan_locks[plan_id]
 
+
+    def _get_pipeline_local(self) -> threading.local:
+        """Lazily return thread-local storage for pipeline depth tracking."""
+        local = getattr(self, "_pipeline_local", None)
+        if local is None:
+            local = threading.local()
+            self._pipeline_local = local
+        return local
+
+    def _execute_stage10_direct(
+        self,
+        runtime: Any,
+        request: "AgentRequest",
+        context_text: str,
+        intent_result: Any,
+        decision_result: Any,
+        plan: Optional[Any],
+    ) -> Dict[str, Any]:
+        """
+        Phase 26I: Direct targeted execution for Stage 10 without re-entering
+        ORBITRuntime.run().
+
+        Prefers ORBITRuntime.execute_direct(), falling back to direct
+        parser + TaskAutomationEngine execution when available.
+        """
+        conf_ctx = None
+        if isinstance(request.metadata, dict) and request.metadata.get("confirmed"):
+            if self._is_confirmation_valid(request, intent_result):
+                conf_ctx = {
+                    "confirmed": True,
+                    "confirmed_intent": request.metadata.get("confirmed_intent", ""),
+                    "confirmed_action": INTENT_TO_ACTION.get(intent_result.intent, ""),
+                    "binding_id": request.metadata.get("binding_id", ""),
+                    "confirmation_token": request.metadata.get("confirmation_token", ""),
+                }
+
+        if callable(getattr(runtime, "execute_direct", None)):
+            import inspect as _inspect
+            ed_kwargs: Dict[str, Any] = {
+                "resolved": context_text,
+                "intent_result": intent_result,
+                "decision": decision_result,
+                "plan": plan,
+            }
+            if conf_ctx is not None:
+                try:
+                    sig = _inspect.signature(runtime.execute_direct)
+                    if "confirmation_context" in sig.parameters or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        ed_kwargs["confirmation_context"] = conf_ctx
+                except (TypeError, ValueError):
+                    pass
+            direct_res = runtime.execute_direct(request.text, **ed_kwargs)
+            if isinstance(direct_res, dict):
+                return direct_res
+
+        parser = getattr(runtime, "parser", None)
+        engine = getattr(runtime, "engine", None)
+        if parser is not None and engine is not None and callable(getattr(engine, "run", None)):
+            workflow = parser.parse(context_text)
+            if isinstance(workflow, list):
+                executable = [
+                    s for s in workflow
+                    if isinstance(s, dict) and s.get("module") != "unknown"
+                ]
+                if executable:
+                    import inspect as _inspect
+                    run_kwargs: Dict[str, Any] = {
+                        "workflow_name": request.text[:60] + ("…" if len(request.text) > 60 else ""),
+                    }
+                    if conf_ctx is not None:
+                        try:
+                            sig = _inspect.signature(engine.run)
+                            if "confirmation_context" in sig.parameters or any(
+                                p.kind == _inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            ):
+                                run_kwargs["confirmation_context"] = conf_ctx
+                        except (TypeError, ValueError):
+                            pass
+                    eng_res = engine.run(executable, **run_kwargs)
+                    if isinstance(eng_res, dict):
+                        return eng_res
+
+        return {
+            "status": "unknown",
+            "steps_passed": 0,
+            "steps_failed": 0,
+            "steps_skipped": 0,
+            "elapsed_s": 0.0,
+        }
 
     # ── Main entry point ──────────────────────────────────────────────────────
 
@@ -786,16 +1507,12 @@ class AgentController:
         It orchestrates all subsystems and returns a complete
         :class:`AgentResponse`.
 
-        The ``runtime`` argument is optional but enables the controller to
-        invoke the existing ``ORBITRuntime.run()`` engine pipeline.
-        Without it, the controller stops after planning.
-
         Parameters
         ----------
         request : AgentRequest
             The incoming user request.
         runtime : ORBITRuntime, optional
-            The live runtime - used to call ``runtime.run()`` for execution.
+            The live runtime - used for targeted Stage 10 engine execution.
 
         Returns
         -------
@@ -803,6 +1520,94 @@ class AgentController:
             Structured result covering every pipeline stage.
         """
         t_start = time.perf_counter()
+        local = self._get_pipeline_local()
+        prev_thread_depth = int(getattr(local, "depth", 0) or 0)
+        prev_req_depth = int(getattr(request, "_pipeline_depth", 0) or 0)
+        meta_depth = (
+            int(request.metadata.get("_pipeline_depth", 0) or 0)
+            if isinstance(request.metadata, dict)
+            else 0
+        )
+        new_depth = max(prev_thread_depth, prev_req_depth, meta_depth) + 1
+        if new_depth > 1:
+            _log.error(
+                "[AGENT] Pipeline recursion guard triggered (depth=%d) for request %s",
+                new_depth,
+                getattr(request, "request_id", "")[:8],
+            )
+            raise RuntimeError(
+                f"AgentController.handle() re-entry blocked (pipeline_depth={new_depth} > 1)"
+            )
+
+        local.depth = new_depth
+        try:
+            request._pipeline_depth = new_depth
+        except Exception:
+            pass
+
+        try:
+            return self._handle_impl(request=request, runtime=runtime, t_start=t_start)
+        finally:
+            local.depth = prev_thread_depth
+            try:
+                request._pipeline_depth = prev_req_depth
+            except Exception:
+                pass
+
+    def _handle_impl(
+        self,
+        request:  "AgentRequest",
+        runtime:  Optional[Any],
+        t_start:  float,
+    ) -> "AgentResponse":
+        # DEV-1.4: guard non-dict metadata before any consumption (C-1)
+        if not isinstance(request.metadata, dict):
+            _log.warning(
+                "[AGENT] Request %s has non-dict metadata type=%s -- denied.",
+                request.request_id[:8], type(request.metadata).__name__,
+            )
+            return AgentResponse(
+                success=False,
+                response="Request denied: metadata must be a dictionary.",
+                duration=time.perf_counter() - t_start,
+                state=AgentState.FAILED,
+                request_id=request.request_id,
+                metadata={},
+            )
+
+        # Phase 26A: Emergency stop latch guard
+        estop = getattr(self, "_emergency_stop", None)
+        if estop is not None and estop.is_active():
+            _log.warning(
+                "[AGENT] Request %s blocked: Emergency stop is active (%s)",
+                getattr(request, "request_id", "")[:8],
+                estop.reason,
+            )
+            return AgentResponse(
+                success=False,
+                response=f"Request denied: emergency stop is active ({estop.reason}).",
+                duration=time.perf_counter() - t_start,
+                state=AgentState.FAILED,
+                request_id=getattr(request, "request_id", ""),
+                metadata={"emergency_stop": True, "reason": estop.reason},
+            )
+
+        # Phase 26A: Check cooperative cancellation token if supplied
+        _cancel_tok = getattr(request, "cancellation_token", None)
+        if _cancel_tok is not None and getattr(_cancel_tok, "is_cancelled", lambda: False)():
+            _log.info(
+                "[AGENT] Request %s cancelled before execution: %s",
+                getattr(request, "request_id", "")[:8],
+                getattr(_cancel_tok, "reason", "Cancelled"),
+            )
+            return AgentResponse(
+                success=False,
+                response=f"Request cancelled: {getattr(_cancel_tok, 'reason', '') or 'Operation was cancelled.'}",
+                duration=time.perf_counter() - t_start,
+                state=AgentState.CANCELLED,
+                request_id=getattr(request, "request_id", ""),
+                metadata={"cancelled": True, "reason": getattr(_cancel_tok, "reason", "")},
+            )
         self._set_state(AgentState.THINKING)
 
         _log.info(
@@ -990,7 +1795,16 @@ class AgentController:
         # supplies confirmed_intent matching the currently classified intent.
         # A bare confirmed=True with no intent binding is rejected so that
         # approving one destructive operation cannot authorise a different one.
-        if self._needs_confirmation(intent_result) and not self._is_confirmation_valid(
+        # Phase 27A: Consequential UIA intents defer to Stage 7.5 UIASkill so
+        # element-bound SHA-256 operation_fingerprint & DurableConfirmationStore
+        # tokens are enforced on both Turn 1 and Turn 2 (no Path B boolean bypass).
+        _defer_uia_to_stage75 = (
+            intent_result.intent in ("uia.invoke", "uia.invoke_element", "uia.set_value")
+            and self._skill_manager is not None
+            and runtime is not None
+            and self._skill_manager.registry.get("uia") is not None
+        )
+        if not _defer_uia_to_stage75 and self._needs_confirmation(intent_result, request) and not self._is_confirmation_valid(
             request, intent_result
         ):
             self._set_state(AgentState.WAITING_CONFIRMATION)
@@ -1044,9 +1858,11 @@ class AgentController:
         engine_result:     Dict[str, Any]  = {}
         execution_summary: Dict[str, Any] = {}
         success:           bool            = False
-        _skill_handled:    bool            = False
-        _skill_name_used:  str             = ""
-        _api_handled:      bool            = False
+        _skill_handled:            bool           = False
+        _skill_name_used:          str            = ""
+        _skill_needs_confirmation: bool           = False
+        _skill_confirmation_data:  Dict[str, Any] = {}
+        _api_handled:              bool           = False
         _api_op_used:      str             = ""
         _orch_handled:     bool            = False
 
@@ -1077,17 +1893,113 @@ class AgentController:
             # --- Phase B: execution (NOT safe to catch-and-fallback) -----------
             if _best is not None:
                 _skill, _score = _best
+                # DEV-1.4: Fail-closed development request classification.
+                #
+                # Category A (ordinary): skill does not require dev auth AND
+                #   no dev token is present → proceed normally, handle=None.
+                # Category B (dev-authorized): skill requires dev auth OR a
+                #   dev token is explicitly supplied → ALL authorization steps
+                #   must succeed.  Any failure denies immediately — no fallback.
+                # DEV-1.4 (rev): Unambiguous token classification.
+                # Sentinel distinguishes absent key from present-but-bad value.
+                _ABSENT = object()
+                _raw_token    = request.metadata.get("dev_task_token", _ABSENT)
+                _dev_required = getattr(_skill, "requires_dev_authorization", False) is True
+                _token_present = _raw_token is not _ABSENT
+                _work_scope  = None
+                _live_handle = None
+
+                # Malformed token: key present but value is bad (empty/whitespace/non-str).
+                # Must deny before any skill execution — do not silently treat as ordinary.
+                if _token_present and not (
+                    isinstance(_raw_token, str) and _raw_token.strip()
+                ):
+                    _log.warning(
+                        "[AGENT] Dev request %s denied: malformed dev_task_token (type=%s value=%r).",
+                        request.request_id[:8], type(_raw_token).__name__, _raw_token,
+                    )
+                    return self._error_response(
+                        request,
+                        "Development authorization denied: token is empty, whitespace-only, or not a string.",
+                        t_start,
+                    )
+
+                _dev_token    = _raw_token if _token_present else ""
+                _is_dev_request = (_token_present and bool(_dev_token)) or _dev_required
+
+                if _is_dev_request:
+                    # --- Fail-closed development authorization path ---
+                    # 1. Store must be available
+                    if self._dev_store is None:
+                        _log.warning(
+                            "[AGENT] Dev request %s denied: DevelopmentTaskStore not attached.",
+                            request.request_id[:8],
+                        )
+                        return self._error_response(
+                            request,
+                            "Development authorization is not available (store not configured).",
+                            t_start,
+                        )
+                    # 2. Token must be non-empty
+                    if not _dev_token:
+                        _log.warning(
+                            "[AGENT] Dev request %s denied: missing or empty dev_task_token.",
+                            request.request_id[:8],
+                        )
+                        return self._error_response(
+                            request,
+                            "Development authorization denied: missing task token.",
+                            t_start,
+                        )
+                    # 3. Resolve scope, issue context, create handle — fail-closed
+                    try:
+                        from core.development.live_auth_handle import (
+                            ScopeEnforcer as _ScopeEnforcer,
+                        )
+                        _work_scope = self._dev_store.resolve_scope(_dev_token)
+                        if _work_scope is None:
+                            raise ValueError(
+                                "Token unknown, expired, revoked, or scope inactive."
+                            )
+                        _dev_ctx = self._dev_store.issue_context(
+                            token      = _dev_token,
+                            agent_id   = getattr(self, "_agent_id", "default"),
+                            request_id = request.request_id,
+                        )
+                        _enforcer    = _ScopeEnforcer(_work_scope.project_scope)
+                        _live_handle = self._dev_store.create_live_handle(
+                            context  = _dev_ctx,
+                            enforcer = _enforcer,
+                        )
+                    except Exception as _live_exc:
+                        _log.warning(
+                            "[AGENT] Dev live-auth failed for request %s: %s — denying.",
+                            request.request_id[:8], _live_exc,
+                        )
+                        return self._error_response(
+                            request,
+                            "Development authorization could not be established.",
+                            t_start,
+                        )
+                # For Category A: _work_scope=None, _live_handle=None (ordinary)
                 _sk_ctx = _SkillCtx(
-                    runtime           = runtime,
-                    memory            = self._memory,
-                    execution_monitor = self._monitor,
-                    provider_manager  = self._pm,
-                    metrics           = self._metrics,
+                    runtime            = runtime,
+                    memory             = self._memory,
+                    execution_monitor  = self._monitor,
+                    provider_manager   = self._pm,
+                    metrics            = self._metrics,
+                    work_scope         = _work_scope,          # DEV-1
+                    live_auth_handle   = _live_handle,         # DEV-1.4
+                    cancellation_token = getattr(request, "cancellation_token", None), # Phase 26A
+                    emergency_stop     = self.emergency_stop,  # Phase 26I M1.5
+                    confirmation_store = self._durable_confirmation_store,  # Phase 27A
                 )
                 # Mark handled BEFORE execute() - prevents double-execution if
                 # execute() raises after a side effect has already occurred.
                 _skill_handled   = True
                 _skill_name_used = _skill.name
+                if not _sk_req.action:
+                    self._derive_skill_action(_sk_req, _skill)
                 _t_skill         = time.perf_counter()
                 try:
                     _sk_resp = _skill.execute(_sk_req, _sk_ctx)
@@ -1101,6 +2013,45 @@ class AgentController:
                         "elapsed_s":     engine_result.get("elapsed_s", 0.0),
                         "skill":         _skill.name,
                     }
+                    if not _sk_resp.success and isinstance(_sk_resp.data, dict) and _sk_resp.data.get("needs_confirmation"):
+                        _skill_needs_confirmation = True
+                        _skill_confirmation_data  = dict(_sk_resp.data)
+                        _op_fp = _skill_confirmation_data.get("operation_fingerprint")
+                        if _op_fp:
+                            if self._durable_confirmation_store is None:
+                                from core.durable_confirmation_store import DurableConfirmationStore as _DCS
+                                _dcs_dir = getattr(self._plan_store, "data_dir", None) if self._plan_store is not None else None
+                                self._durable_confirmation_store = _DCS(data_dir=_dcs_dir) if _dcs_dir is not None else _DCS()
+                            _bind_id = f"uia-conf-{uuid.uuid4().hex}"
+                            _plan_id = f"uia-plan-{uuid.uuid4().hex[:12]}"
+                            _step_id = "step-1"
+                            self._durable_confirmation_store.register(
+                                binding_id=_bind_id,
+                                plan_id=_plan_id,
+                                step_id=_step_id,
+                                operation_fingerprint=str(_op_fp),
+                                ttl_seconds=300.0,
+                            )
+                            _skill_confirmation_data["confirmation_token"] = _bind_id
+                            _skill_confirmation_data["binding_id"] = _bind_id
+                            _skill_confirmation_data["plan_id"] = _plan_id
+                            _skill_confirmation_data["step_id"] = _step_id
+                            execution_summary["confirmation_token"] = _bind_id
+                            execution_summary["binding_id"] = _bind_id
+                            execution_summary["plan_id"] = _plan_id
+                            execution_summary["step_id"] = _step_id
+                            execution_summary["operation_fingerprint"] = str(_op_fp)
+                        execution_summary["status"] = "needs_confirmation"
+                        execution_summary["needs_confirmation"] = True
+                        execution_summary["confirmation_prompt"] = (
+                            _sk_resp.data.get("confirmation_prompt") or _sk_resp.message
+                        )
+                    elif not _sk_resp.success:
+                        execution_summary["error"] = (
+                            (engine_result.get("error") if isinstance(engine_result, dict) else None)
+                            or _sk_resp.message
+                            or "Skill execution failed"
+                        )
                     success = _sk_resp.success
                     self._skill_manager.registry.record_use(
                         _skill.name, success, _sk_lat
@@ -1113,6 +2064,32 @@ class AgentController:
                             f"success={success}  "
                             f"{_sk_lat * 1000:.0f}ms"
                         )
+                except CancelledError as _canc_exc:
+                    _sk_lat = time.perf_counter() - _t_skill
+                    _log.info("[AGENT] Skill %r execute() cancelled: %s", _skill.name, _canc_exc)
+                    self._skill_manager.registry.record_use(
+                        _skill.name, False, _sk_lat
+                    )
+                    success           = False
+                    engine_result     = {"status": "cancelled", "reason": str(_canc_exc)}
+                    execution_summary = {
+                        "status": "cancelled",
+                        "error":  str(_canc_exc),
+                        "skill":  _skill.name,
+                    }
+                except StoppedError as _stop_exc:
+                    _sk_lat = time.perf_counter() - _t_skill
+                    _log.warning("[AGENT] Skill %r execute() emergency stopped: %s", _skill.name, _stop_exc)
+                    self._skill_manager.registry.record_use(
+                        _skill.name, False, _sk_lat
+                    )
+                    success           = False
+                    engine_result     = {"status": "stopped", "reason": str(_stop_exc)}
+                    execution_summary = {
+                        "status": "stopped",
+                        "error":  str(_stop_exc),
+                        "skill":  _skill.name,
+                    }
                 except Exception as _exec_exc:
                     _sk_lat = time.perf_counter() - _t_skill
                     _log.warning(
@@ -1903,6 +2880,17 @@ class AgentController:
                                     # Accept test/mock non-sha256 fingerprint
                                     curr_fp = reg_fp
 
+                        # Phase 25D-4A: Write approval intent BEFORE consuming
+                        if self._approval_state_store is not None:
+                            try:
+                                self._approval_state_store.write_pending(
+                                    plan_id=str(_pending_plan_id),
+                                    step_id=str(s.step_id if s else "unknown"),
+                                    binding_id=str(b_id),
+                                    operation_fingerprint=str(curr_fp),
+                                )
+                            except Exception as _asp_exc:
+                                _log.warning("[AGENT] ApprovalStateStore.write_pending failed: %s", _asp_exc)
                         _step_id_for_consume = s.step_id if s else "unknown"
                         _outcome = self._durable_confirmation_store.consume(
                             binding_id=b_id,
@@ -1963,6 +2951,15 @@ class AgentController:
                             return resp
                         else:
                             self._consumed_bindings.add(b_id)
+                            # Phase 25D-4A: Mark consumed in approval state store
+                            if self._approval_state_store is not None:
+                                try:
+                                    self._approval_state_store.mark_consumed(
+                                        plan_id=str(_pending_plan_id),
+                                        binding_id=str(b_id),
+                                    )
+                                except Exception as _asp_exc:
+                                    _log.warning("[AGENT] ApprovalStateStore.mark_consumed failed: %s", _asp_exc)
 
                     # Activate in in-memory store so OrchestrationEngine authorises step
                     if _conf_store is not None:
@@ -2017,7 +3014,40 @@ class AgentController:
                                     self._finalize(resp)
                                     return resp
                             except Exception as _pol_eval_exc:
-                                _log.warning("[AGENT] Policy evaluation error on resume: %s", _pol_eval_exc)
+                                _log.error(
+                                    "Policy re-evaluation raised for step %s: %s",
+                                    getattr(s, 'step_id', 'unknown'), _pol_eval_exc,
+                                )
+                                # FAIL CLOSED -- do not dispatch if policy cannot be evaluated
+                                self._set_state(AgentState.FAILED)
+                                _err_msg = f"Policy re-evaluation failed for step '{getattr(s, 'step_id', 'unknown')}': {_pol_eval_exc}"
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _err_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "policy_eval_error",
+                                        "error": _err_msg,
+                                        "step_id": getattr(s, 'step_id', 'unknown'),
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _err_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
 
                 # Persist plan update before dispatch (Test 20: persistence failure blocks dispatch)
                 if self._plan_store is not None:
@@ -2052,6 +3082,17 @@ class AgentController:
                         )
                         self._finalize(resp)
                         return resp
+
+                # Phase 25D-4A: mark_plan_updated after successful pre-dispatch plan persist
+                if self._approval_state_store is not None:
+                    for _b_id_completed, _s_completed in _bindings_to_process:
+                        try:
+                            self._approval_state_store.mark_plan_updated(
+                                plan_id=str(_pending_plan_id),
+                                binding_id=str(_b_id_completed),
+                            )
+                        except Exception as _asp_exc:
+                            _log.warning("[AGENT] ApprovalStateStore.mark_plan_updated failed: %s", _asp_exc)
 
                 # Validate DataBindings before dispatch on resumed plan (Phase 25C-4)
                 from core.orchestration_binding_validator import DataBindingValidator, BindingValidationError
@@ -2144,6 +3185,158 @@ class AgentController:
                     return resp
 
                 # Execute (resume)
+                # Phase 25D-4F: Fail closed if DispatchIntentEngine installation
+                # failed and the plan has steps requiring confirmation tracking.
+                if self._dispatch_intent_blocked:
+                    _binding_steps = [
+                        s for s in getattr(_resumed_plan, "steps", [])
+                        if getattr(s, "confirmation_binding_id", None)
+                    ]
+                    if _binding_steps:
+                        self._set_state(AgentState.FAILED)
+                        _err_msg = (
+                            f"Dispatch-intent tracking is unavailable (DispatchIntentEngine"
+                            f" failed to install: {self._dispatch_intent_block_reason})."
+                            f" Refusing to dispatch steps with confirmation_binding_id"
+                            f" to prevent untracked execution."
+                        )
+                        _log.error("[AGENT] Phase 25D-4F: %s", _err_msg)
+                        resp = AgentResponse(
+                            success             = False,
+                            response            = _err_msg,
+                            intent              = intent_result.intent,
+                            decision            = decision_result.engine,
+                            provider            = selected_provider,
+                            execution_summary   = {
+                                "status": "dispatch_intent_blocked",
+                                "error": _err_msg,
+                                "orchestration_executed": False,
+                            },
+                            confidence          = intent_result.confidence,
+                            duration            = time.perf_counter() - t_orch_start,
+                            state               = AgentState.FAILED,
+                            request_id          = request.request_id,
+                            memory_consulted    = memory_consulted,
+                            context_consulted   = context_consulted,
+                            cognitive_decision  = _cognitive_decision,
+                            metadata            = {
+                                **request.metadata,
+                                "orchestration_rejected": True,
+                                "reason": _err_msg,
+                            },
+                        )
+                        self._finalize(resp)
+                        return resp
+                # Phase 25D-4G Fix A: Block if recovery scan did not complete.
+                if not self._dispatch_recovery_ready:
+                    _rr_steps = [
+                        s for s in getattr(_resumed_plan, "steps", [])
+                        if getattr(s, "confirmation_binding_id", None)
+                    ]
+                    if _rr_steps:
+                        self._set_state(AgentState.FAILED)
+                        _rr_msg = (
+                            "Dispatch-intent recovery scan did not complete"
+                            f" ({self._dispatch_recovery_failure_reason or 'reason unknown'}).  Refusing to dispatch confirmation-tracked steps"
+                            " until recovery readiness is established."
+                        )
+                        _log.error("[AGENT] 25D-4G: %s", _rr_msg)
+                        resp = AgentResponse(
+                            success=False, response=_rr_msg,
+                            intent=intent_result.intent,
+                            decision=decision_result.engine,
+                            provider=selected_provider,
+                            execution_summary={
+                                "status": "dispatch_recovery_not_ready",
+                                "error": _rr_msg,
+                                "orchestration_executed": False,
+                            },
+                            confidence=intent_result.confidence,
+                            duration=time.perf_counter() - t_orch_start,
+                            state=AgentState.FAILED,
+                            request_id=request.request_id,
+                            memory_consulted=memory_consulted,
+                            context_consulted=context_consulted,
+                            cognitive_decision=_cognitive_decision,
+                            metadata={**request.metadata, "orchestration_rejected": True,
+                                      "reason": _rr_msg},
+                        )
+                        self._finalize(resp)
+                        return resp
+                # Phase 25D-4H Fix E: Block if approval-state recovery did not complete.
+                # Independent of _dispatch_recovery_ready.  Any plan step that carries
+                # a confirmation_binding_id cannot be safely dispatched until the
+                # _detect_stranded_approval_states() scan confirms no PENDING_CONSUME
+                # record is in an ambiguous state.
+                if not self._approval_recovery_ready:
+                    _ar_steps_r = [
+                        s for s in getattr(_resumed_plan, "steps", [])
+                        if getattr(s, "confirmation_binding_id", None)
+                    ]
+                    if _ar_steps_r:
+                        self._set_state(AgentState.FAILED)
+                        _ar_msg_r = (
+                            "Approval-state recovery scan did not complete"
+                            f" ({self._approval_recovery_failure_reason or 'reason unknown'})."
+                            " Refusing to dispatch confirmation-tracked steps"
+                            " until approval recovery readiness is established."
+                        )
+                        _log.error("[AGENT] 25D-4H: %s", _ar_msg_r)
+                        resp = AgentResponse(
+                            success=False, response=_ar_msg_r,
+                            intent=intent_result.intent,
+                            decision=decision_result.engine,
+                            provider=selected_provider,
+                            execution_summary={
+                                "status": "approval_recovery_not_ready",
+                                "error": _ar_msg_r,
+                                "orchestration_executed": False,
+                            },
+                            confidence=intent_result.confidence,
+                            duration=time.perf_counter() - t_orch_start,
+                            state=AgentState.FAILED,
+                            request_id=request.request_id,
+                            memory_consulted=memory_consulted,
+                            context_consulted=context_consulted,
+                            cognitive_decision=_cognitive_decision,
+                            metadata={**request.metadata, "orchestration_rejected": True,
+                                      "reason": _ar_msg_r},
+                        )
+                        self._finalize(resp)
+                        return resp
+                # Phase 25D-4G Fix C: Block stranded plans from resuming.
+                _resume_plan_id = str(getattr(_resumed_plan, "plan_id", ""))
+                if _resume_plan_id in self._stranded_plan_ids:
+                    self._set_state(AgentState.FAILED)
+                    _strand_msg = (
+                        f"Plan {_resume_plan_id!r} cannot resume automatically:"
+                        " a CONSUMED approval state was detected at startup but"
+                        " plan_store.update() did not complete. Consumed binding"
+                        " cannot be restored. Operator reconciliation required."
+                    )
+                    _log.error("[AGENT] 25D-4G: %s", _strand_msg)
+                    resp = AgentResponse(
+                        success=False, response=_strand_msg,
+                        intent=intent_result.intent,
+                        decision=decision_result.engine,
+                        provider=selected_provider,
+                        execution_summary={
+                            "status": "stranded_approval_blocked",
+                            "error": _strand_msg,
+                            "orchestration_executed": False,
+                        },
+                        confidence=intent_result.confidence,
+                        duration=time.perf_counter() - t_orch_start,
+                        state=AgentState.FAILED,
+                        request_id=request.request_id,
+                        memory_consulted=memory_consulted,
+                        context_consulted=context_consulted,
+                        cognitive_decision=_cognitive_decision,
+                        metadata={**request.metadata, "orchestration_rejected": True,
+                                  "reason": _strand_msg},
+                    )
+                    self._finalize(resp)
+                    return resp
                 self._set_state(AgentState.EXECUTING)
                 _orch_result = None
                 try:
@@ -2225,6 +3418,12 @@ class AgentController:
                         self._plan_store.delete(_pending_plan_id)
                     except Exception:
                         pass
+                    # Phase 25D-4A: Clean up approval state records on terminal completion
+                    if self._approval_state_store is not None:
+                        try:
+                            self._approval_state_store.delete_all_for_plan(str(_pending_plan_id))
+                        except Exception as _asp_exc:
+                            _log.warning("[AGENT] ApprovalStateStore.delete_all_for_plan failed: %s", _asp_exc)
                     _result_metadata = {}
 
                 if _orch_result.final_state == PlanState.COMPLETED:
@@ -2613,6 +3812,125 @@ class AgentController:
                                     return resp
                                 self._consumed_bindings.add(b_id)
 
+                    # Phase 25D-4F: Fail closed if DispatchIntentEngine installation
+                    # failed and the plan has steps requiring confirmation tracking.
+                    if self._dispatch_intent_blocked:
+                        _binding_steps_new = [
+                            s for s in getattr(_plan_result.plan, "steps", [])
+                            if getattr(s, "confirmation_binding_id", None)
+                        ]
+                        if _binding_steps_new:
+                            self._set_state(AgentState.FAILED)
+                            _err_msg = (
+                                f"Dispatch-intent tracking is unavailable (DispatchIntentEngine"
+                                f" failed to install: {self._dispatch_intent_block_reason})."
+                                f" Refusing to dispatch steps with confirmation_binding_id"
+                                f" to prevent untracked execution."
+                            )
+                            _log.error("[AGENT] Phase 25D-4F: %s", _err_msg)
+                            resp = AgentResponse(
+                                success             = False,
+                                response            = _err_msg,
+                                intent              = intent_result.intent,
+                                decision            = decision_result.engine,
+                                provider            = selected_provider,
+                                execution_summary   = {
+                                    "status": "dispatch_intent_blocked",
+                                    "error": _err_msg,
+                                    "orchestration_executed": False,
+                                },
+                                confidence          = intent_result.confidence,
+                                duration            = time.perf_counter() - t_orch_start,
+                                state               = AgentState.FAILED,
+                                request_id          = request.request_id,
+                                memory_consulted    = memory_consulted,
+                                context_consulted   = context_consulted,
+                                cognitive_decision  = _cognitive_decision,
+                                metadata            = {
+                                    **request.metadata,
+                                    "orchestration_rejected": True,
+                                    "reason": _err_msg,
+                                },
+                            )
+                            self._finalize(resp)
+                            return resp
+                    # Phase 25D-4G Fix A: Block if recovery scan did not complete.
+                    if not self._dispatch_recovery_ready:
+                        _rr_steps2 = [
+                            s for s in getattr(_plan_result.plan, "steps", [])
+                            if getattr(s, "confirmation_binding_id", None)
+                        ]
+                        if _rr_steps2:
+                            self._set_state(AgentState.FAILED)
+                            _rr_reason2 = self._dispatch_recovery_failure_reason or 'reason unknown'
+                            _rr_msg2 = (
+                                "Dispatch-intent recovery scan did not complete"
+                                f" ({_rr_reason2}).  Refusing to dispatch confirmation-tracked steps"
+                                " until recovery readiness is established."
+                            )
+                            _log.error("[AGENT] 25D-4G: %s", _rr_msg2)
+                            resp = AgentResponse(
+                                success=False, response=_rr_msg2,
+                                intent=intent_result.intent,
+                                decision=decision_result.engine,
+                                provider=selected_provider,
+                                execution_summary={
+                                    "status": "dispatch_recovery_not_ready",
+                                    "error": _rr_msg2,
+                                    "orchestration_executed": False,
+                                },
+                                confidence=intent_result.confidence,
+                                duration=time.perf_counter() - t_orch_start,
+                                state=AgentState.FAILED,
+                                request_id=request.request_id,
+                                memory_consulted=memory_consulted,
+                                context_consulted=context_consulted,
+                                cognitive_decision=_cognitive_decision,
+                                metadata={**request.metadata, "orchestration_rejected": True,
+                                          "reason": _rr_msg2},
+                            )
+                            self._finalize(resp)
+                            return resp
+                    # Phase 25D-4H Fix E: Block if approval-state recovery did not complete.
+                    # Independent of _dispatch_recovery_ready.  New plans with
+                    # confirmation_binding_id steps cannot be dispatched until the
+                    # approval-state recovery scan has completed successfully.
+                    if not self._approval_recovery_ready:
+                        _ar_steps_n = [
+                            s for s in getattr(_plan_result.plan, "steps", [])
+                            if getattr(s, "confirmation_binding_id", None)
+                        ]
+                        if _ar_steps_n:
+                            self._set_state(AgentState.FAILED)
+                            _ar_msg_n = (
+                                "Approval-state recovery scan did not complete"
+                                f" ({self._approval_recovery_failure_reason or 'reason unknown'})."
+                                " Refusing to dispatch confirmation-tracked steps"
+                                " until approval recovery readiness is established."
+                            )
+                            _log.error("[AGENT] 25D-4H: %s", _ar_msg_n)
+                            resp = AgentResponse(
+                                success=False, response=_ar_msg_n,
+                                intent=intent_result.intent,
+                                decision=decision_result.engine,
+                                provider=selected_provider,
+                                execution_summary={
+                                    "status": "approval_recovery_not_ready",
+                                    "error": _ar_msg_n,
+                                    "orchestration_executed": False,
+                                },
+                                confidence=intent_result.confidence,
+                                duration=time.perf_counter() - t_orch_start,
+                                state=AgentState.FAILED,
+                                request_id=request.request_id,
+                                memory_consulted=memory_consulted,
+                                context_consulted=context_consulted,
+                                cognitive_decision=_cognitive_decision,
+                                metadata={**request.metadata, "orchestration_rejected": True,
+                                          "reason": _ar_msg_n},
+                            )
+                            self._finalize(resp)
+                            return resp
                     self._set_state(AgentState.EXECUTING)
                     _orch_result = None
                     try:
@@ -2677,33 +3995,122 @@ class AgentController:
                         _orch_persist_meta["pending_plan_id"] = _plan_result.plan.plan_id
 
                         if self._plan_store is not None:
+                            # Phase 25D-4B: Register durable confirmation records BEFORE
+                            # plan_store.save() to close the crash window where the plan
+                            # is durable but confirmation records are absent.
+                            #
+                            # Ordering guarantee:
+                            #   1. Register all confirmation bindings durably.
+                            #   2. Only if ALL succeed -> persist the plan.
+                            #   3. If any registration fails -> cancel already-registered
+                            #      bindings, fail closed, do NOT persist plan.
+                            #   4. If plan_store.save() fails after registration ->
+                            #      cancel registered bindings, fail closed.
+                            #
+                            # Recovery: on restart, registered bindings whose plan was
+                            # never persisted are orphaned -> detected by
+                            # _detect_stranded_approval_states() and logged. They expire
+                            # naturally via their expires_at timestamp.
+                            _registered_b_ids_new_plan: list = []
+                            _registration_failed = False
+                            if self._durable_confirmation_store is not None:
+                                for s in _plan_result.plan.steps:
+                                    b_id = getattr(s, "confirmation_binding_id", None)
+                                    if b_id and not self._durable_confirmation_store.load(b_id):
+                                        try:
+                                            cb = _conf_store.get(b_id) if _conf_store else None
+                                            fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
+                                            if not fp:
+                                                from core.external_api.confirmation_binding import compute_request_fingerprint
+                                                fp = compute_request_fingerprint(
+                                                    method=getattr(s, "method", ""),
+                                                    path=getattr(s, "path", ""),
+                                                    params=getattr(s, "query_params", None),
+                                                    body=getattr(s, "body", None),
+                                                )
+                                            exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
+                                            self._durable_confirmation_store.register(
+                                                binding_id=b_id,
+                                                plan_id=_plan_result.plan.plan_id,
+                                                step_id=s.step_id,
+                                                operation_fingerprint=fp,
+                                                expires_at=exp,
+                                            )
+                                            _registered_b_ids_new_plan.append(b_id)
+                                        except Exception as _reg_exc:
+                                            _log.error(
+                                                "[AGENT] Phase 25D-4B: Failed to register confirmation"
+                                                " record %r -- aborting plan persistence: %s",
+                                                b_id, _reg_exc,
+                                            )
+                                            _registration_failed = True
+                                            break
+
+                            if _registration_failed:
+                                # Cleanup: cancel all bindings registered in this batch.
+                                for _cleanup_b_id in _registered_b_ids_new_plan:
+                                    try:
+                                        self._durable_confirmation_store.cancel(_cleanup_b_id)
+                                    except Exception as _cxc:
+                                        _log.warning(
+                                            "[AGENT] Cleanup cancel failed for %r: %s",
+                                            _cleanup_b_id, _cxc,
+                                        )
+                                self._set_state(AgentState.FAILED)
+                                _reg_fail_msg = (
+                                    "Failed to register durable confirmation records"
+                                    " -- plan aborted."
+                                )
+                                resp = AgentResponse(
+                                    success             = False,
+                                    response            = _reg_fail_msg,
+                                    intent              = intent_result.intent,
+                                    decision            = decision_result.engine,
+                                    provider            = selected_provider,
+                                    execution_summary   = {
+                                        "status": "confirmation_registration_failed",
+                                        "error": _reg_fail_msg,
+                                        "orchestration_executed": False,
+                                    },
+                                    confidence          = intent_result.confidence,
+                                    duration            = time.perf_counter() - t_orch_start,
+                                    state               = AgentState.FAILED,
+                                    request_id          = request.request_id,
+                                    memory_consulted    = memory_consulted,
+                                    context_consulted   = context_consulted,
+                                    cognitive_decision  = _cognitive_decision,
+                                    metadata            = {
+                                        **request.metadata,
+                                        "orchestration_rejected": True,
+                                        "reason": _reg_fail_msg,
+                                    },
+                                )
+                                self._finalize(resp)
+                                return resp
+
+                            # All confirmation records registered -- now persist the plan.
                             try:
                                 _stored_version = self._plan_store.save(
                                     _plan_result.plan, version_counter=0
                                 )
                                 _orch_persist_meta["plan_version"] = _stored_version
-                                if self._durable_confirmation_store is not None:
-                                    for s in _plan_result.plan.steps:
-                                        b_id = getattr(s, "confirmation_binding_id", None)
-                                        if b_id and not self._durable_confirmation_store.load(b_id):
-                                            try:
-                                                cb = _conf_store.get(b_id) if _conf_store else None
-                                                fp = cb.request_fingerprint if (cb and getattr(cb, "request_fingerprint", None)) else ""
-                                                exp = cb.expires_at if (cb and getattr(cb, "expires_at", None)) else (time.time() + 300.0)
-                                                self._durable_confirmation_store.register(
-                                                    binding_id=b_id,
-                                                    plan_id=_plan_result.plan.plan_id,
-                                                    step_id=s.step_id,
-                                                    operation_fingerprint=fp,
-                                                    expires_at=exp,
-                                                )
-                                            except Exception as _reg_exc:
-                                                _log.warning("[AGENT] Failed to register confirmation record: %s", _reg_exc)
                             except Exception as _save_exc:
-                                _log.warning(
-                                    "[AGENT] Failed to persist partially authorized plan: %s",
+                                _log.error(
+                                    "[AGENT] Phase 25D-4B: plan_store.save() failed after"
+                                    " confirmation registration -- cancelling registered"
+                                    " bindings: %s",
                                     _save_exc,
                                 )
+                                # Cleanup: cancel registered bindings so they cannot be
+                                # consumed for a plan that was never persisted.
+                                for _cleanup_b_id in _registered_b_ids_new_plan:
+                                    try:
+                                        self._durable_confirmation_store.cancel(_cleanup_b_id)
+                                    except Exception as _cxc:
+                                        _log.warning(
+                                            "[AGENT] Cleanup cancel after save failure for %r: %s",
+                                            _cleanup_b_id, _cxc,
+                                        )
 
                     if _orch_result.final_state != PlanState.PARTIALLY_AUTHORIZED:
                         for s in _plan_result.plan.steps:
@@ -2838,10 +4245,12 @@ class AgentController:
                     ):
                         from core.agent_loop import ExecutionContext as _ExCtx
                         _ctx = _ExCtx(
-                            runtime         = runtime,
-                            confirmation_fn = request.metadata.get("confirmation_fn"),
-                            progress_fn     = request.metadata.get("progress_fn"),
-                            metrics         = self._metrics,
+                            runtime            = runtime,
+                            confirmation_fn    = request.metadata.get("confirmation_fn"),
+                            progress_fn        = request.metadata.get("progress_fn"),
+                            metrics            = self._metrics,
+                            emergency_stop     = self.emergency_stop,
+                            cancellation_token = getattr(request, "cancellation_token", None),
                         )
                         loop_result = self._loop.run_goal(
                             goal = request.text,
@@ -2849,11 +4258,15 @@ class AgentController:
                             ctx  = _ctx,
                         )
                         if loop_result.get("status") == "fallback":
-                            engine_result = runtime.run(request.text)
+                            engine_result = self._execute_stage10_direct(
+                                runtime, request, context_text, intent_result, decision_result, plan
+                            )
                         else:
                             engine_result = loop_result
                     else:
-                        engine_result = runtime.run(request.text)
+                        engine_result = self._execute_stage10_direct(
+                            runtime, request, context_text, intent_result, decision_result, plan
+                        )
 
                     execution_summary = {
                         "status":         engine_result.get("status", "unknown"),
@@ -2875,6 +4288,16 @@ class AgentController:
                             latency_s     = latency_s,
                             task          = task_category,
                         )
+                except CancelledError as exc:
+                    _log.info("[AGENT] Execution cancelled: %s", exc)
+                    success           = False
+                    engine_result     = {"status": "cancelled", "reason": str(exc)}
+                    execution_summary = {"status": "cancelled", "error": str(exc)}
+                except StoppedError as exc:
+                    _log.warning("[AGENT] Execution stopped by EmergencyStop: %s", exc)
+                    success           = False
+                    engine_result     = {"status": "stopped", "reason": str(exc)}
+                    execution_summary = {"status": "stopped", "error": str(exc)}
                 except Exception as exc:
                     _log.error("[AGENT] Execution failed: %s", exc)
                     success           = False
@@ -2888,12 +4311,27 @@ class AgentController:
 
         # ── Stage 11: Finalise timing + response text ──────────────────────────
         duration = time.perf_counter() - t_start
-        final_state = AgentState.COMPLETED if success else AgentState.FAILED
+        _cancel_tok = getattr(request, "cancellation_token", None)
+        if (_cancel_tok is not None and getattr(_cancel_tok, "is_cancelled", lambda: False)()) or execution_summary.get("status") == "cancelled":
+            final_state = AgentState.CANCELLED
+            success = False
+        elif _skill_needs_confirmation:
+            final_state = AgentState.WAITING_CONFIRMATION
+            success = True
+        else:
+            final_state = AgentState.COMPLETED if success else AgentState.FAILED
 
-        response_text = self._build_response_text(
-            success, intent_result, execution_summary, plan,
-            response_data=execution_summary.get("response_data"),
-        )
+        if _skill_needs_confirmation:
+            response_text = str(
+                _skill_confirmation_data.get("confirmation_prompt")
+                or execution_summary.get("confirmation_prompt")
+                or "Confirmation required before executing this action."
+            )
+        else:
+            response_text = self._build_response_text(
+                success, intent_result, execution_summary, plan,
+                response_data=execution_summary.get("response_data"),
+            )
         confidence = self._composite_confidence(
             intent_result, decision_result, plan
         )
@@ -2932,6 +4370,19 @@ class AgentController:
                 _log.warning("[AGENT] ReflectionEngine failed (non-fatal): %s", exc)
 
         # ── Stage 12: Build AgentResponse ──────────────────────────────────────
+        _resp_metadata = dict(request.metadata)
+        if _skill_needs_confirmation:
+            _resp_metadata["needs_confirmation"] = True
+            _resp_metadata["requires_confirmation"] = True
+            _resp_metadata["pending_intent"] = intent_result.intent
+            if "action" in _skill_confirmation_data:
+                _resp_metadata["pending_action"] = _skill_confirmation_data["action"]
+            if _skill_confirmation_data.get("hwnd") is not None:
+                _resp_metadata["pending_hwnd"] = _skill_confirmation_data["hwnd"]
+            for _k in ("confirmation_token", "binding_id", "plan_id", "step_id", "operation_fingerprint"):
+                if _k in _skill_confirmation_data and _skill_confirmation_data[_k] is not None:
+                    _resp_metadata[_k] = _skill_confirmation_data[_k]
+
         resp = AgentResponse(
             success             = success,
             response            = response_text,
@@ -2943,6 +4394,7 @@ class AgentController:
             confidence          = confidence,
             duration            = duration,
             state               = final_state,
+            needs_confirmation  = _skill_needs_confirmation,
             request_id          = request.request_id,
             memory_consulted    = memory_consulted,
             context_consulted   = context_consulted,
@@ -2954,7 +4406,7 @@ class AgentController:
             knowledge_package   = _knowledge_package,
             cognitive_feedback  = _cognitive_feedback,
             reflection_report   = _reflection_report,
-            metadata            = dict(request.metadata),
+            metadata            = _resp_metadata,
             _full_engine_result = engine_result if runtime is not None else {},
         )
 
@@ -3049,13 +4501,26 @@ class AgentController:
         word_count = len(request.text.strip().split())
         return word_count <= 2
 
-    def _needs_confirmation(self, intent_result: "IntentResult") -> bool:
+    def _needs_confirmation(
+        self,
+        intent_result: "IntentResult",
+        request: Optional["AgentRequest"] = None,
+    ) -> bool:
         """
         Return True when the request requires explicit user confirmation.
 
         Destructive intents always require confirmation regardless of confidence.
+        Phase 26A: Generic 'filesystem' requests matching destructive keyword patterns
+        also require explicit confirmation.
         """
-        return intent_result.intent in self._confirm_intents
+        if intent_result.intent in self._confirm_intents:
+            return True
+        if intent_result.intent == "filesystem":
+            if request is not None and _DESTRUCTIVE_PATTERNS.search(request.text):
+                return True
+            if getattr(intent_result, "reason", None) and _DESTRUCTIVE_PATTERNS.search(intent_result.reason):
+                return True
+        return False
 
     def _is_confirmation_valid(
         self,
@@ -3171,6 +4636,7 @@ class AgentController:
         """Return a confirmation prompt for destructive intents."""
         _messages = {
             "system.control":    "This will affect your system (shutdown/restart). Confirm? (yes/no)",
+            "filesystem":        "This will modify or delete files. Confirm? (yes/no)",
             "filesystem.delete": "This will permanently delete files. Confirm? (yes/no)",
             "filesystem.format": "This will format a disk. This cannot be undone. Confirm? (yes/no)",
             "process.kill":      "This will kill one or more processes. Confirm? (yes/no)",

@@ -1107,19 +1107,79 @@ def test_23_invalid_binding_id_rejected(tmp_path: Path):
 
 
 def test_24_lock_cleanup_on_delete(tmp_path: Path):
-    """Verify delete preserves lock file during active operation and prunes on idle maintenance."""
+    """
+    Verify lock file behavior on delete and pruning during idle maintenance.
+
+    Phase 25D-4F Fix E: prune_lock_files() now requires maintenance_mode=True.
+    prune_lock_files() also requires a .retired tombstone that is old enough.
+
+    delete() DOES create a .retired tombstone (it records the final_state of the
+    binding durably so that re-registration is rejected after a process restart).
+    Therefore prune_lock_files(older_than_seconds=0, maintenance_mode=True) called
+    immediately after delete() WILL prune the lock file — the tombstone is fresh
+    but older_than_seconds=0 allows it.
+
+    cancel() also creates a .retired tombstone.
+
+    For pruning to work: the binding must have been deleted OR cancelled (both create
+    a .retired tombstone) AND the tombstone must be at least older_than_seconds old.
+    """
     store = DurableConfirmationStore(data_dir=tmp_path)
     b_id = "lock-clean-b"
     store.register(b_id, "p-1", "s-1", "fp-1")
     store.consume(b_id, "p-1", "s-1", "fp-1")
-    store.delete(b_id)
 
     lock_file = tmp_path / f"{b_id}.lock"
-    # Under Fix 3, lock files are intentionally retained during active operations
+    # Lock file is retained during active operations (Phase 25D-3 Fix 3)
     assert lock_file.exists()
-    # Pruned during idle maintenance
-    assert store.prune_lock_files(older_than_seconds=0) == 1
-    assert not lock_file.exists()
+
+    # Phase 25D-4F: prune_lock_files() without maintenance_mode raises RuntimeError
+    import pytest as _pytest
+    with _pytest.raises(RuntimeError, match="maintenance_mode=True"):
+        store.prune_lock_files(older_than_seconds=0)
+
+    # delete() removes .json AND creates a .retired tombstone.
+    # With older_than_seconds=0, the fresh tombstone qualifies immediately.
+    store.delete(b_id)
+    retired_path_b = tmp_path / f"{b_id}.retired"
+    assert retired_path_b.exists(), (
+        "delete() must create a .retired tombstone for durable replay-rejection"
+    )
+    pruned = store.prune_lock_files(older_than_seconds=0, maintenance_mode=True)
+    assert pruned == 1, (
+        "delete() creates a .retired tombstone; prune_lock_files with "
+        "older_than_seconds=0 must prune the lock file"
+    )
+    assert not lock_file.exists(), "Lock file must be pruned after delete() tombstone is eligible"
+
+    # With a non-zero older_than_seconds, a fresh tombstone is NOT yet eligible.
+    b_id_fresh = "lock-clean-fresh-b"
+    store.register(b_id_fresh, "p-fresh", "s-1", "fp-fresh")
+    store.delete(b_id_fresh)
+    lock_file_fresh = tmp_path / f"{b_id_fresh}.lock"
+    assert lock_file_fresh.exists()
+    pruned_fresh = store.prune_lock_files(older_than_seconds=3600, maintenance_mode=True)
+    assert pruned_fresh == 0, (
+        "Fresh tombstone must not be pruned before older_than_seconds threshold"
+    )
+    assert lock_file_fresh.exists(), "Lock file must remain when tombstone is too recent"
+
+    # To prune an old tombstone: back-date it past the threshold.
+    b_id2 = "lock-clean-cancel-b"
+    store.register(b_id2, "p-2", "s-1", "fp-2")
+    store.cancel(b_id2)
+    lock_file2 = tmp_path / f"{b_id2}.lock"
+    assert lock_file2.exists()
+
+    # Back-date the tombstone to simulate old enough record
+    retired_path = tmp_path / f"{b_id2}.retired"
+    import os, time
+    old_time = time.time() - 7200
+    os.utime(retired_path, (old_time, old_time))
+
+    pruned2 = store.prune_lock_files(older_than_seconds=3600, maintenance_mode=True)
+    assert pruned2 == 1
+    assert not lock_file2.exists()
 
 
 # ══════════════════════════════════════════════════════════════════════════════

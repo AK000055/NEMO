@@ -29,7 +29,36 @@ class VisionSkill(Skill):
         return self._intent_matches(request)
 
     def execute(self, request: SkillRequest, context: SkillContext) -> SkillResponse:
-        return self._execute_via_runtime(request, context, time.perf_counter())
+        es = getattr(context, "emergency_stop", None) if context else None
+        if es is not None and (es.is_active() if hasattr(es, "is_active") else bool(es.is_set())):
+            from core.cancellation import StoppedError
+            raise StoppedError("EmergencyStop active — vision skill execution blocked")
+
+        token = getattr(request, "cancellation_token", None) or (
+            getattr(context, "cancellation_token", None) if context else None
+        )
+        if token is not None and getattr(token, "is_cancelled", lambda: False)():
+            return SkillResponse(
+                success=False,
+                message=f"[{self.name}] Operation cancelled: {getattr(token, 'reason', '')}",
+                data={"status": "cancelled", "reason": getattr(token, "reason", "")},
+                skill_name=self.name,
+                latency_s=0.0,
+            )
+
+        return self.execute_native(request, context)
+
+    def execute_native(self, request: SkillRequest, context: SkillContext) -> SkillResponse:
+        return SkillResponse(
+            success=False,
+            message=(
+                "Vision skill native execution is not yet implemented. "
+                "Use the legacy interface or await Phase 27A vision integration."
+            ),
+            data={"status": "error", "error_code": "NOT_IMPLEMENTED"},
+            skill_name=self.name,
+            latency_s=0.0,
+        )
 
     def health_check(self) -> bool:
         try:

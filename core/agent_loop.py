@@ -70,10 +70,13 @@ MAX_STEPS_PER_GOAL = 30
 _DANGEROUS_ACTIONS: frozenset = frozenset({
     "delete_file",       "delete_folder",    "delete_directory",
     "format_disk",       "format_drive",     "wipe_disk",
+    "shutdown",          "restart",          "sleep",
     "shutdown_computer", "restart_computer", "reboot_computer",
     "power_off",         "kill_process",     "terminate_process",
     "overwrite_file",    "truncate_file",    "drop_database",
     "drop_table",        "purge_files",
+    "invoke_element",    "set_value",
+    "uia.invoke_element","uia.set_value",    "uia.invoke",
 })
 
 # Regex fallback -- only fires when action name does not signal danger
@@ -104,17 +107,23 @@ class ExecutionContext:
         ORBITRuntime instance. Execution delegated to runtime.run() in v1.
     confirmation_fn:
         f(description: str) -> bool. Called before dangerous steps.
-        If None, dangerous steps execute without confirmation.
+        If None, dangerous steps fail closed (denied).
     progress_fn:
         f(step_num, total, description, status). Called after each step.
         status: 'running' | 'done' | 'failed'.
     metrics:
         AgentMetrics instance to update with goal-level counters.
+    emergency_stop:
+        Shared EmergencyStop latch checked before each step.
+    cancellation_token:
+        Shared CancellationToken checked before each step.
     """
-    runtime:         Any
-    confirmation_fn: Optional[Callable[[str], bool]]               = None
-    progress_fn:     Optional[Callable[[int, int, str, str], None]] = None
-    metrics:         Optional[Any]                                  = None
+    runtime:            Any
+    confirmation_fn:    Optional[Callable[[str], bool]]               = None
+    progress_fn:        Optional[Callable[[int, int, str, str], None]] = None
+    metrics:            Optional[Any]                                  = None
+    emergency_stop:     Optional[Any]                                  = None
+    cancellation_token: Optional[Any]                                  = None
 
 
 # ==============================================================================
@@ -200,13 +209,15 @@ class AgentLoop:
 
     def __init__(
         self,
-        planner: Optional["AutonomousPlanner"] = None,
-        memory:  Optional["MemoryEngine"]      = None,
-        verbose: bool                          = False,
+        planner:        Optional["AutonomousPlanner"] = None,
+        memory:         Optional["MemoryEngine"]      = None,
+        verbose:        bool                          = False,
+        emergency_stop: Optional[Any]                 = None,
     ) -> None:
-        self._planner = planner
-        self._memory  = memory
-        self._verbose = verbose
+        self._planner        = planner
+        self._memory         = memory
+        self._verbose        = verbose
+        self._emergency_stop = emergency_stop
 
         self.enabled: bool = False
 
@@ -395,6 +406,21 @@ class AgentLoop:
                 }
                 break
 
+            _es = ctx.emergency_stop if ctx.emergency_stop is not None else self._emergency_stop
+            if _es is not None:
+                _es_active = (
+                    _es.is_active()
+                    if hasattr(_es, "is_active")
+                    else bool(_es.is_set())
+                )
+                if _es_active:
+                    from core.cancellation import StoppedError
+                    raise StoppedError("EmergencyStop triggered during AgentLoop step execution")
+
+            if ctx.cancellation_token is not None and getattr(ctx.cancellation_token, "is_cancelled", lambda: False)():
+                from core.cancellation import CancelledError
+                raise CancelledError("CancellationToken cancelled during AgentLoop step")
+
             if self._step_requires_confirmation(step):
                 confirmed = self._request_confirmation(step, ctx)
                 if not confirmed:
@@ -412,7 +438,9 @@ class AgentLoop:
             if self._verbose:
                 _log.info("[LOOP] Step %d/%d: %r", self._current_step, len(steps), step.description)
 
-            success, step_result, error_msg = self._execute_step_impl(step, ctx)
+            success, step_result, error_msg = self._execute_step_impl(
+                step, ctx, already_confirmed=True
+            )
             self._iterations_this_goal += 1
 
             if success:
@@ -462,21 +490,40 @@ class AgentLoop:
         self,
         step: "PlanStep",
         ctx:  ExecutionContext,
+        *,
+        already_confirmed: bool = False,
     ) -> Tuple[bool, Dict[str, Any], str]:
         """
         Execute a single PlanStep via the existing runtime pipeline.
 
-        V1: delegates to ctx.runtime.run(step.description).
-
-        V2 upgrade (only this method changes)::
-
-            if hasattr(ctx.runtime, 'execute_step'):
-                result = ctx.runtime.execute_step(step)
-            else:
-                result = ctx.runtime.run(command)
+        Enforces EmergencyStop, CancellationToken, and per-step risk
+        classification / confirmation before delegating to ctx.runtime.run().
 
         Returns (success, result_dict, error_message).
         """
+        _es = ctx.emergency_stop if ctx.emergency_stop is not None else self._emergency_stop
+        if _es is not None:
+            _es_active = (
+                _es.is_active()
+                if hasattr(_es, "is_active")
+                else bool(_es.is_set())
+            )
+            if _es_active:
+                from core.cancellation import StoppedError
+                raise StoppedError("EmergencyStop triggered before AgentLoop step execution")
+
+        if ctx.cancellation_token is not None and getattr(ctx.cancellation_token, "is_cancelled", lambda: False)():
+            from core.cancellation import CancelledError
+            raise CancelledError("CancellationToken cancelled before AgentLoop step execution")
+
+        if not already_confirmed and self._step_requires_confirmation(step):
+            if not self._request_confirmation(step, ctx):
+                return (
+                    False,
+                    {"status": "cancelled", "message": "Step confirmation denied"},
+                    "Step confirmation denied",
+                )
+
         command = step.description.strip()
         if not command:
             param_vals = " ".join(str(v) for v in step.parameters.values())
@@ -500,19 +547,36 @@ class AgentLoop:
         Priority (highest to lowest):
         1. step.parameters['requires_confirmation'] = True  (planner-set -- preferred)
         2. step.action in _DANGEROUS_ACTIONS  (known dangerous action names)
-        3. _DANGEROUS_PATTERNS regex on step.description  (last resort)
+        3. ToolRegistry risk level (DANGEROUS / CRITICAL when registered)
+        4. _DANGEROUS_PATTERNS regex on step.description  (last resort)
         """
         if step.parameters.get("requires_confirmation", False):
             return True
         if step.action in _DANGEROUS_ACTIONS:
             return True
+        try:
+            from core.tool_registry import ORBIT_REGISTRY, RiskLevel
+            tool = ORBIT_REGISTRY.get_tool(step.action or "")
+            if tool is None and step.action:
+                for t in ORBIT_REGISTRY._tools.values():
+                    if t.action == step.action:
+                        tool = t
+                        break
+            if tool is not None and tool.risk in (RiskLevel.DANGEROUS, RiskLevel.CRITICAL):
+                return True
+        except Exception:
+            pass
         return bool(_DANGEROUS_PATTERNS.search(step.description))
 
     def _request_confirmation(self, step: "PlanStep", ctx: ExecutionContext) -> bool:
-        """Call ctx.confirmation_fn.  Auto-approves if no fn provided."""
+        """Call ctx.confirmation_fn. Fails closed (returns False) if no fn provided."""
         if ctx.confirmation_fn is None:
-            _log.info("[LOOP] No confirmation_fn -- auto-approving step %d.", self._current_step)
-            return True
+            _log.warning(
+                "[LOOP] No confirmation_fn available -- denying step %d (%r) fail-closed.",
+                self._current_step,
+                getattr(step, "action", step.description),
+            )
+            return False
         total = len(self._active_plan.steps) if self._active_plan else 0
         desc  = f"Step {self._current_step}/{total}: {step.description}"
         try:

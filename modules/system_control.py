@@ -29,6 +29,8 @@ All functions return:
 """
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -189,14 +191,31 @@ def open_application(app_name: str) -> Result:
     )
 
 
+def _validate_safe_executable_path(path: str) -> bool:
+    """Returns True only if path is an absolute path to an existing executable with no shell metacharacters."""
+    if not path or not os.path.isabs(path):
+        return False
+    if re.search(r'[;&|`$()]', path):
+        return False
+    return os.path.isfile(path)
+
+
 def _launch_exe(path: str, display: str) -> Result:
     """Launch a .exe / .lnk by absolute path."""
+    if not _validate_safe_executable_path(path):
+        return _err(f"Refused to launch invalid or unsafe path for '{display}': {path}")
     try:
         subprocess.Popen([path], shell=False)
         print(f"[SYSTEM] Launched (exe): {display} → {path}")
         return _ok(f"Opened {display}.", path=path, type="exe")
     except Exception as exc:
-        # Fallback: try via shell (handles .lnk files too)
+        # Fallback: try os.startfile (Windows-native, handles .lnk files without shell)
+        if hasattr(os, "startfile"):
+            try:
+                os.startfile(path)  # type: ignore[attr-defined]
+                return _ok(f"Opened {display} (via startfile).", path=path)
+            except Exception:
+                pass
         try:
             subprocess.Popen(["explorer", path], shell=False)
             return _ok(f"Opened {display} (via explorer).", path=path)
@@ -205,18 +224,30 @@ def _launch_exe(path: str, display: str) -> Result:
 
 
 def _launch_by_name(cmd: str, display: str) -> Result:
-    """Launch by executable name (resolved from PATH by OS)."""
+    """Launch by executable name (resolved from PATH or Windows App Paths without a shell)."""
+    if not cmd or re.search(r'[;&|`$()]', cmd):
+        return _err(f"Refused to launch unsafe command name for '{display}': {cmd!r}")
     try:
         subprocess.Popen([cmd], shell=False)
         print(f"[SYSTEM] Launched (cmd): {display} → {cmd}")
         return _ok(f"Opened {display}.", command=cmd, type="exe")
-    except FileNotFoundError:
-        # Last attempt via shell=True
-        try:
-            subprocess.Popen(cmd, shell=True)
-            return _ok(f"Opened {display} (shell).", command=cmd)
-        except Exception as exc:
-            return _err(f"Command '{cmd}' not found on PATH: {exc}")
+    except FileNotFoundError as exc:
+        resolved = shutil.which(cmd)
+        if resolved and _validate_safe_executable_path(resolved):
+            try:
+                subprocess.Popen([resolved], shell=False)
+                print(f"[SYSTEM] Launched (resolved): {display} → {resolved}")
+                return _ok(f"Opened {display}.", command=cmd, path=resolved, type="exe")
+            except Exception:
+                pass
+        if hasattr(os, "startfile"):
+            try:
+                os.startfile(cmd)  # type: ignore[attr-defined]
+                print(f"[SYSTEM] Launched (startfile): {display} → {cmd}")
+                return _ok(f"Opened {display} (via startfile).", command=cmd)
+            except Exception as start_exc:
+                return _err(f"Command '{cmd}' not found on PATH: {start_exc}")
+        return _err(f"Command '{cmd}' not found on PATH: {exc}")
     except Exception as exc:
         return _err(f"Failed to launch '{display}': {exc}")
 

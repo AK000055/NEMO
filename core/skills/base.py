@@ -26,7 +26,11 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover
+    from core.development.work_scope import WorkScope
+    from core.development.live_auth_handle import LiveAuthHandle
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -114,14 +118,33 @@ class SkillContext:
         AgentMetrics instance for goal/step-level metric updates.
     configuration : dict
         Arbitrary configuration (API keys, paths, timeouts) from ORBIT.
+    cancellation_token : Any, optional
+        Phase 26A cooperative cancellation token.
+    emergency_stop : Any, optional
+        Phase 26I shared EmergencyStop latch instance.
+    confirmation_store : Any, optional
+        Phase 27A shared DurableConfirmationStore instance.
+    audit_log : Any, optional
+        Phase 27A persistent hash-chained AuditLog or UIAAuditLogger instance.
     """
-    runtime:           Any
-    memory:            Optional[Any]   = None
-    execution_monitor: Optional[Any]   = None
-    provider_manager:  Optional[Any]   = None
-    logger:            Optional[Any]   = None
-    metrics:           Optional[Any]   = None
-    configuration:     Dict[str, Any]  = field(default_factory=dict)
+    runtime:            Any
+    memory:             Optional[Any]   = None
+    execution_monitor:  Optional[Any]   = None
+    provider_manager:   Optional[Any]   = None
+    logger:             Optional[Any]   = None
+    metrics:            Optional[Any]   = None
+    configuration:      Dict[str, Any]  = field(default_factory=dict)
+    # DEV-1: optional development task scope (None = no dev scope active)
+    work_scope:         "Optional[WorkScope]" = None
+    # DEV-1.4: live authorization handle (None = no dev authorization active)
+    live_auth_handle:   "Optional[LiveAuthHandle]" = None
+    # Phase 26A: cooperative cancellation token
+    cancellation_token: Optional[Any] = None
+    # Phase 26I: shared EmergencyStop latch
+    emergency_stop:     Optional[Any] = None
+    # Phase 27A: shared DurableConfirmationStore & persistent AuditLog
+    confirmation_store: Optional[Any] = None
+    audit_log:          Optional[Any] = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -146,11 +169,33 @@ class SkillRequest:
         Intent classification confidence [0.0, 1.0].
     metadata : dict
         AgentRequest.metadata plus controller annotations (entities, engine …).
+    action : str, optional
+        Structured action name (e.g. ``"create_folder"``, ``"google_search"``).
+    action_args : dict, optional
+        Structured action arguments for native dispatch (None = legacy path).
+    cancellation_token : Any, optional
+        Phase 26A cooperative cancellation token.
     """
-    text:       str
-    intent:     str
-    confidence: float
-    metadata:   Dict[str, Any] = field(default_factory=dict)
+    text:               str
+    intent:             str
+    confidence:         float
+    metadata:           Dict[str, Any]           = field(default_factory=dict)
+    action:             Optional[str]            = None
+    action_args:        Optional[Dict[str, Any]] = None
+    cancellation_token: Optional[Any]            = None
+
+    def __post_init__(self) -> None:
+        if self.action is None and "action" in self.metadata:
+            self.action = str(self.metadata["action"])
+        if self.action_args is None:
+            if "action_args" in self.metadata and isinstance(self.metadata["action_args"], dict):
+                self.action_args = self.metadata["action_args"]
+            elif "args" in self.metadata and isinstance(self.metadata["args"], dict):
+                self.action_args = self.metadata["args"]
+            elif "parameters" in self.metadata and isinstance(self.metadata["parameters"], dict):
+                self.action_args = self.metadata["parameters"]
+        if self.cancellation_token is None and "cancellation_token" in self.metadata:
+            self.cancellation_token = self.metadata["cancellation_token"]
 
     @property
     def entities(self) -> List[str]:
@@ -283,6 +328,11 @@ class Skill(ABC):
     priority_group:    SkillPriorityGroup        = SkillPriorityGroup.BUILTIN
     supported_intents: List[str]                 = []
     capabilities:      FrozenSet[SkillCapability] = frozenset()
+    # DEV-1.4: When True, this skill REQUIRES a valid LiveAuthHandle in
+    # SkillContext. AgentController will deny the request if development
+    # authorization cannot be established — it will never fall back to an
+    # unprotected SkillContext. Set True in DevelopmentSkill subclasses.
+    requires_dev_authorization: bool             = False
 
     # ── Abstract interface ──────────────────────────────────────────────────
 
@@ -402,8 +452,27 @@ class Skill(ABC):
                 skill_name = self.name,
                 latency_s  = time.perf_counter() - t_start,
             )
+        # Phase 26A: check cancellation before dispatch
+        token = getattr(context, "cancellation_token", None)
+        if token is not None and getattr(token, "is_cancelled", lambda: False)():
+            return SkillResponse(
+                success    = False,
+                message    = f"[{self.name}] Operation cancelled: {getattr(token, 'reason', '')}",
+                data       = {"status": "cancelled", "reason": getattr(token, "reason", "")},
+                skill_name = self.name,
+                latency_s  = time.perf_counter() - t_start,
+            )
         try:
             result  = runtime.run(request.text)
+            # Phase 26A: check cancellation after execution
+            if token is not None and getattr(token, "is_cancelled", lambda: False)():
+                return SkillResponse(
+                    success    = False,
+                    message    = f"[{self.name}] Operation cancelled: {getattr(token, 'reason', '')}",
+                    data       = {"status": "cancelled", "reason": getattr(token, "reason", "")},
+                    skill_name = self.name,
+                    latency_s  = time.perf_counter() - t_start,
+                )
             success = result.get("status") in ("success", "partial")
             return SkillResponse(
                 success    = success,
@@ -413,6 +482,15 @@ class Skill(ABC):
                 latency_s  = time.perf_counter() - t_start,
             )
         except Exception as exc:
+            from core.cancellation import CancelledError
+            if isinstance(exc, CancelledError):
+                return SkillResponse(
+                    success    = False,
+                    message    = f"[{self.name}] Operation cancelled: {exc}",
+                    data       = {"status": "cancelled", "reason": str(exc)},
+                    skill_name = self.name,
+                    latency_s  = time.perf_counter() - t_start,
+                )
             return SkillResponse(
                 success    = False,
                 message    = f"[{self.name}] Runtime error: {exc}",
@@ -428,3 +506,47 @@ class Skill(ABC):
             f"group={self.priority_group.name}, "
             f"priority={self.priority})"
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DevelopmentSkill — base class for skills requiring development authorization
+# ══════════════════════════════════════════════════════════════════════════════
+
+class DevelopmentSkill(Skill):
+    """
+    Abstract base class for skills that require development authorization (DEV-1.4).
+
+    Subclasses of DevelopmentSkill set ``requires_dev_authorization = True``
+    unconditionally.  AgentController will:
+
+    1. Require a valid development task token in the request metadata.
+    2. Establish a LiveAuthHandle through DevelopmentTaskStore.
+    3. Deny the request entirely if any authorization step fails.
+    4. Never execute the skill with ``live_auth_handle=None``.
+
+    Usage::
+
+        class MyDevSkill(DevelopmentSkill):
+            name = "my_dev_skill"
+            supported_intents = ["dev.my_intent"]
+
+            def can_handle(self, request): ...
+            def execute(self, request, context):
+                # context.live_auth_handle is guaranteed non-None here
+                broker = DevIOBroker(live_handle=context.live_auth_handle)
+                ...
+
+    Security contract
+    -----------------
+    - ``requires_dev_authorization = True`` is enforced at the CONTROLLER level,
+      not inside execute().  Skills should NOT re-check this themselves.
+    - Subclasses must not override ``requires_dev_authorization = False``.
+      Doing so would be a security defect.
+    - Non-development requests are never routed to DevelopmentSkill instances
+      through the authorized path.  A DevelopmentSkill may still be selected
+      by the SkillRegistry if its ``can_handle()`` returns True; it will be
+      denied at authorization before ``execute()`` is reached.
+    """
+
+    # Unconditionally require development authorization. Do not override.
+    requires_dev_authorization: bool = True
