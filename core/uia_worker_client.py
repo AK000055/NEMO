@@ -481,6 +481,10 @@ class UIAWorkerClient:
         self._proc = None
         self.supervisor.detach_worker()
 
+        with self._pending_lock:
+            for q in self._pending_queues.values():
+                q.put({"type": "_PIPE_EOF", "payload": {}})
+
         if self._reader_thread is not None and self._reader_thread.is_alive():
             if threading.current_thread() is not self._reader_thread:
                 self._reader_thread.join(timeout=1.0)
@@ -938,7 +942,10 @@ class UIAWorkerClient:
             index=request.locator.index,
         )
         val_str = str(request.arguments.get("value", "")) if request.operation_type == "set_value" else None
-        req_id_for_fp = (request.arguments or {}).get("_fp_request_id") or request.request_id
+        if auth_context is not None and auth_context.fp_request_id is not None:
+            req_id_for_fp = auth_context.fp_request_id
+        else:
+            req_id_for_fp = (request.arguments or {}).get("_fp_request_id")
         fp = compute_uia_operation_fingerprint(
             action=request.operation_type,
             resolved_element=elem_obj,
@@ -975,7 +982,7 @@ class UIAWorkerClient:
                     audit_logger.log_auth_denied(
                         action=request.operation_type,
                         reason="fingerprint_mismatch_at_prepared",
-                        token_value=auth_context.confirmation_token,
+                        token_value=auth_context.confirmation_token or auth_context.binding_id,
                         fingerprint=fp,
                         process_id=elem_obj.process_id,
                         hwnd=elem_obj.hwnd,
@@ -991,7 +998,7 @@ class UIAWorkerClient:
 
         # Validate & consume durable confirmation token if confirmation_store provided
         if confirmation_store is not None:
-            tok = auth_context.confirmation_token
+            tok = auth_context.confirmation_token or auth_context.binding_id
             if not tok:
                 return (
                     False,
@@ -1001,14 +1008,55 @@ class UIAWorkerClient:
                 )
             consume_fn = getattr(confirmation_store, "consume", None)
             if callable(consume_fn):
-                consumed = consume_fn(tok, expected_fingerprint=fp) if "expected_fingerprint" in getattr(consume_fn, "__code__", type("", (), {"co_varnames": ()})()).co_varnames else consume_fn(tok)
-                if not consumed:
-                    return (
-                        False,
-                        UIAOperationStatus.CONFIRMATION_REQUIRED,
-                        "Durable confirmation token rejected or already consumed",
-                        fp,
+                from core.durable_confirmation_store import ConsumeOutcome
+
+                if auth_context.plan_id and auth_context.step_id:
+                    outcome = confirmation_store.consume(
+                        binding_id=str(tok),
+                        plan_id=str(auth_context.plan_id),
+                        step_id=str(auth_context.step_id),
+                        operation_fingerprint=fp,
                     )
+                    if outcome != ConsumeOutcome.CONSUMED:
+                        if audit_logger is not None:
+                            try:
+                                audit_logger.log_auth_denied(
+                                    action=request.operation_type,
+                                    reason=f"durable_confirmation_rejected:{outcome.value}",
+                                    token_value=str(tok),
+                                    fingerprint=fp,
+                                    process_id=elem_obj.process_id,
+                                    hwnd=elem_obj.hwnd,
+                                )
+                            except Exception:
+                                pass
+                        return (
+                            False,
+                            UIAOperationStatus.CONFIRMATION_REQUIRED,
+                            f"Durable confirmation rejected: {outcome.value}",
+                            fp,
+                        )
+                else:
+                    co_vars = getattr(getattr(consume_fn, "__code__", None), "co_varnames", ())
+                    if "binding_id" in co_vars and "operation_fingerprint" in co_vars:
+                        return (
+                            False,
+                            UIAOperationStatus.CONFIRMATION_REQUIRED,
+                            "Durable confirmation token missing plan_id or step_id",
+                            fp,
+                        )
+                    consumed = (
+                        consume_fn(tok, expected_fingerprint=fp)
+                        if "expected_fingerprint" in co_vars
+                        else consume_fn(tok)
+                    )
+                    if not consumed:
+                        return (
+                            False,
+                            UIAOperationStatus.CONFIRMATION_REQUIRED,
+                            "Durable confirmation token rejected or already consumed",
+                            fp,
+                        )
         if audit_logger is not None:
             try:
                 audit_logger.log_auth_granted(

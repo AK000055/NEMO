@@ -433,6 +433,9 @@ class AuthContext:
     risk_level: str = "DANGEROUS"
     authorized_by: str = "durable_confirmation_store"
     authorized_at: float = field(default_factory=time.time)
+    plan_id: Optional[str] = None
+    step_id: Optional[str] = None
+    fp_request_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:  # pragma: no cover - explicit poison pill
         raise UIAIPCSerializationError(

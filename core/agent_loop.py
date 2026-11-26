@@ -455,6 +455,36 @@ class AgentLoop:
                         pass
             else:
                 accumulated["failed"] += 1
+                is_indeterminate = bool(
+                    isinstance(step_result, dict)
+                    and (
+                        step_result.get("status") == "indeterminate"
+                        or step_result.get("may_have_mutated") is True
+                    )
+                )
+                if is_indeterminate:
+                    accumulated["results"].append({
+                        "step": step_idx + 1,
+                        "description": step.description,
+                        "status": "indeterminate",
+                        "error": error_msg,
+                        "may_have_mutated": True,
+                        "requires_reinspection": bool(
+                            step_result.get("requires_reinspection", True)
+                        ),
+                    })
+                    if ctx.progress_fn is not None:
+                        try:
+                            ctx.progress_fn(self._current_step, len(steps), step.description, "failed")
+                        except Exception:
+                            pass
+                    _log.error(
+                        "[LOOP] Step %d returned INDETERMINATE state -- aborting immediately without retry/replan.",
+                        self._current_step,
+                    )
+                    self._status = GoalStatus.FAILED
+                    break
+
                 accumulated["results"].append({
                     "step": step_idx + 1, "description": step.description,
                     "status": "failed", "error": error_msg,
@@ -531,10 +561,33 @@ class AgentLoop:
 
         try:
             result  = ctx.runtime.run(command)
+            if isinstance(result, dict) and (
+                result.get("status") == "indeterminate"
+                or result.get("may_have_mutated") is True
+            ):
+                err = result.get("message") or result.get("error") or "Operation state INDETERMINATE"
+                return False, {
+                    **result,
+                    "status": "indeterminate",
+                    "may_have_mutated": True,
+                    "requires_reinspection": bool(result.get("requires_reinspection", True)),
+                }, err
             success = result.get("status") in ("success", "partial")
             error   = "" if success else result.get("message", "Step failed")
             return success, result, error
         except Exception as exc:
+            try:
+                from core.uia_contracts import UIAIndeterminateError
+                if isinstance(exc, UIAIndeterminateError):
+                    _log.error("[LOOP] Step raised UIAIndeterminateError: %s", exc)
+                    return False, {
+                        "status": "indeterminate",
+                        "message": str(exc),
+                        "may_have_mutated": True,
+                        "requires_reinspection": True,
+                    }, str(exc)
+            except Exception:
+                pass
             _log.error("[LOOP] Step execution exception: %s", exc)
             return False, {"status": "error", "message": str(exc)}, str(exc)
 
@@ -635,8 +688,19 @@ class AgentLoop:
         results  = accumulated["results"]
         goal_id  = self._active_goal_id or str(uuid.uuid4())[:12]
 
+        has_indeterminate = any(
+            r.get("status") == "indeterminate" or r.get("may_have_mutated") is True
+            for r in results
+        )
+
         if self._status == GoalStatus.CANCELLED:
             overall, msg, final_status = "error", f"Goal cancelled: {goal}", GoalStatus.CANCELLED
+        elif has_indeterminate:
+            overall, msg, final_status = (
+                "indeterminate",
+                f"Goal halted in INDETERMINATE state (re-inspection required): {goal}",
+                GoalStatus.FAILED,
+            )
         elif self._status == GoalStatus.FAILED:
             overall, msg, final_status = "error", f"Goal failed: {goal}", GoalStatus.FAILED
         elif failed == 0 and passed > 0:
@@ -649,7 +713,7 @@ class AgentLoop:
             overall, msg, final_status = "error", f"Goal failed -- no steps succeeded: {goal}", GoalStatus.FAILED
 
         self._status = final_status
-        failures = [r["error"] for r in results if r.get("status") == "failed" and r.get("error")]
+        failures = [r["error"] for r in results if r.get("status") in ("failed", "indeterminate") and r.get("error")]
         record = GoalRecord(
             goal_id         = goal_id,
             goal            = goal,
@@ -686,6 +750,8 @@ class AgentLoop:
             "goal":          goal,
             "goal_id":       goal_id,
             "replans":       self._replans_this_goal,
+            "may_have_mutated": has_indeterminate,
+            "requires_reinspection": has_indeterminate,
         }
 
     # -- Persistence: MemoryEngine (not a second store) ------------------------

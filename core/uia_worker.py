@@ -55,6 +55,7 @@ from core.uia_contracts import (
     UIAOperationRequest,
     UIAOperationStatus,
     UIAPatternType,
+    select_unique_match,
 )
 from core.uia_worker_protocol import (
     MessageType,
@@ -719,15 +720,14 @@ class _MTACOMExecutor:
                 if p_child.value and p_child not in acquired:
                     acquired.append(p_child)
 
-            if not matches:
-                return None, None, (UIAOperationStatus.ELEMENT_NOT_FOUND, f"No element matched locator in hwnd={hwnd}")
+            chosen, err_status, err_msg = select_unique_match(matches, locator)
+            if err_status is not None or chosen is None:
+                return None, None, (
+                    err_status or UIAOperationStatus.ELEMENT_NOT_FOUND,
+                    err_msg or f"No element matched locator in hwnd={hwnd}",
+                )
 
-            try:
-                chosen_idx = locator.select_unique_match(len(matches))
-            except Exception as exc:
-                return None, None, (UIAOperationStatus.AMBIGUOUS_ELEMENT, str(exc))
-
-            chosen_elem, chosen_info = matches[chosen_idx]
+            chosen_elem, chosen_info = chosen
             return chosen_elem, chosen_info, None
         finally:
             for ptr in reversed(acquired):

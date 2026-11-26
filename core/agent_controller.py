@@ -2047,6 +2047,15 @@ class AgentController:
                             _sk_resp.data.get("confirmation_prompt") or _sk_resp.message
                         )
                     elif not _sk_resp.success:
+                        if isinstance(_sk_resp.data, dict) and (
+                            _sk_resp.data.get("status") == "indeterminate"
+                            or _sk_resp.data.get("may_have_mutated") is True
+                        ):
+                            execution_summary["status"] = "indeterminate"
+                            execution_summary["may_have_mutated"] = True
+                            execution_summary["requires_reinspection"] = bool(
+                                _sk_resp.data.get("requires_reinspection", True)
+                            )
                         execution_summary["error"] = (
                             (engine_result.get("error") if isinstance(engine_result, dict) else None)
                             or _sk_resp.message
@@ -2092,21 +2101,48 @@ class AgentController:
                     }
                 except Exception as _exec_exc:
                     _sk_lat = time.perf_counter() - _t_skill
-                    _log.warning(
-                        "[AGENT] Skill %r execute() raised "
-                        "(NO fallback - side effect possible): %s",
-                        _skill.name, _exec_exc,
-                    )
-                    self._skill_manager.registry.record_use(
-                        _skill.name, False, _sk_lat
-                    )
-                    success           = False
-                    engine_result     = {}
-                    execution_summary = {
-                        "status": "skill_error",
-                        "error":  str(_exec_exc),
-                        "skill":  _skill.name,
-                    }
+                    try:
+                        from core.uia_contracts import UIAIndeterminateError as _UIAIndetErr
+                    except Exception:
+                        _UIAIndetErr = ()  # type: ignore[assignment]
+                    if _UIAIndetErr and isinstance(_exec_exc, _UIAIndetErr):
+                        _log.error(
+                            "[AGENT] Skill %r execute() returned INDETERMINATE state: %s",
+                            _skill.name, _exec_exc,
+                        )
+                        self._skill_manager.registry.record_use(
+                            _skill.name, False, _sk_lat
+                        )
+                        success = False
+                        engine_result = {
+                            "status": "indeterminate",
+                            "may_have_mutated": True,
+                            "requires_reinspection": True,
+                            "reason": str(_exec_exc),
+                        }
+                        execution_summary = {
+                            "status": "indeterminate",
+                            "may_have_mutated": True,
+                            "requires_reinspection": True,
+                            "error": str(_exec_exc),
+                            "skill": _skill.name,
+                        }
+                    else:
+                        _log.warning(
+                            "[AGENT] Skill %r execute() raised "
+                            "(NO fallback - side effect possible): %s",
+                            _skill.name, _exec_exc,
+                        )
+                        self._skill_manager.registry.record_use(
+                            _skill.name, False, _sk_lat
+                        )
+                        success           = False
+                        engine_result     = {}
+                        execution_summary = {
+                            "status": "skill_error",
+                            "error":  str(_exec_exc),
+                            "skill":  _skill.name,
+                        }
 
         # ── Stage 7.6: External API Capabilities (Phase 23B) ──────────────────
         # If no Skill handled this request, check whether an external API capability
