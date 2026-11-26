@@ -1136,14 +1136,30 @@ def _build_registry() -> ToolRegistry:
         tags        = ["summarize", "describe", "screen", "vision", "what"],
     ))
 
-    # ── UIA tools (Phase 27A) ───────────────────────────────────────────────
+    # ── UIA tools (Phase 27A / Phase 27B.1 Worker Engine) ──────────────────
 
-    def _make_uia_adapter(kwargs: Dict[str, Any]):
+    def _make_uia_engine(kwargs: Dict[str, Any]):
         from core.uia_adapter import UIAAdapter
+        from core.uia_engine import UIAInteractionEngine
+
         estop = kwargs.get("emergency_stop") if kwargs.get("emergency_stop") is not None else r.emergency_stop
+        approved_apps = kwargs.get("approved_app_names")
         if "backend" in kwargs and kwargs["backend"] is not None:
-            return UIAAdapter(emergency_stop=estop, backend=kwargs["backend"])
-        return UIAAdapter(emergency_stop=estop)
+            adapter = UIAAdapter(
+                emergency_stop=estop,
+                backend=kwargs["backend"],
+                approved_app_names=approved_apps,
+            )
+            return UIAInteractionEngine(
+                adapter=adapter,
+                emergency_stop=estop,
+                approved_app_names=approved_apps,
+            )
+        return UIAInteractionEngine(
+            worker_client=kwargs.get("worker_client"),
+            emergency_stop=estop,
+            approved_app_names=approved_apps,
+        )
 
     def _require_uia_confirmation(
         action: str,
@@ -1195,84 +1211,147 @@ def _build_registry() -> ToolRegistry:
             )
         return str(token_val)
 
-    def _uia_discover_windows_handler(**kwargs):
-        adapter = _make_uia_adapter(kwargs)
+    def _run_uia_readonly(action: str, *, hwnd: Optional[int] = None, locator: Any = None, arguments: Optional[Dict[str, Any]] = None, **kwargs):
+        from core.uia_contracts import UIAOperationStatus
+        from core.uia_engine import ErrorMapper
+
+        engine = _make_uia_engine(kwargs)
         token = kwargs.get("cancellation_token")
-        return [w.__dict__ for w in adapter.discover_windows(cancellation_token=token)]
+        deadline_ms = int(kwargs.get("deadline_ms", 5000))
+        res = engine.execute_action(
+            action,
+            hwnd=hwnd,
+            locator=locator,
+            arguments=arguments,
+            deadline_ms=deadline_ms,
+            cancellation_token=token,
+        )
+        if res.status != UIAOperationStatus.SUCCESS:
+            ErrorMapper.raise_for_result(res, action)
+        return ErrorMapper.to_legacy_payload(res, action=action, hwnd=hwnd)
+
+    def _uia_discover_windows_handler(**kwargs):
+        return _run_uia_readonly("discover_windows", **kwargs)
 
     def _uia_inspect_window_handler(hwnd=None, max_depth=5, **kwargs):
         if hwnd is None:
             raise ValueError("hwnd required")
-        adapter = _make_uia_adapter(kwargs)
-        token = kwargs.get("cancellation_token")
-        return adapter.inspect_window(int(hwnd), max_depth=int(max_depth), cancellation_token=token)
+        return _run_uia_readonly(
+            "inspect_window",
+            hwnd=int(hwnd),
+            arguments={"max_depth": int(max_depth)},
+            **kwargs,
+        )
 
     def _uia_inspect_element_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
         from core.uia_adapter import UIALocator
         if hwnd is None:
             raise ValueError("hwnd required")
         loc = UIALocator(hwnd=int(hwnd), automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
-        adapter = _make_uia_adapter(kwargs)
-        token = kwargs.get("cancellation_token")
-        return adapter.inspect_element(int(hwnd), loc, cancellation_token=token)
+        return _run_uia_readonly("inspect_element", hwnd=int(hwnd), locator=loc, **kwargs)
 
     def _uia_set_focus_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
         from core.uia_adapter import UIALocator
         if hwnd is None:
             raise ValueError("hwnd required")
         loc = UIALocator(hwnd=int(hwnd), automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
-        adapter = _make_uia_adapter(kwargs)
+        return _run_uia_readonly("set_focus", hwnd=int(hwnd), locator=loc, **kwargs)
+
+    def _run_uia_consequential(
+        action: str,
+        *,
+        target_hwnd: int,
+        loc: Any,
+        value: Optional[str] = None,
+        kwargs: Dict[str, Any],
+    ):
+        from core.uia_adapter import (
+            UIAError,
+            UIASecurityError,
+            compute_uia_operation_fingerprint,
+        )
+        from core.uia_contracts import UIAOperationStatus
+        from core.uia_engine import ErrorMapper, legacy_element_from_dict
+
+        engine = _make_uia_engine(kwargs)
         token = kwargs.get("cancellation_token")
-        return adapter.set_focus(int(hwnd), loc, cancellation_token=token)
+        estop = kwargs.get("emergency_stop") if kwargs.get("emergency_stop") is not None else r.emergency_stop
+        deadline_ms = int(kwargs.get("deadline_ms", 5000))
+
+        # Fail closed before spawning/resolving if emergency stop, cancelled, or missing token
+        if estop is not None and getattr(estop, "is_stopped", False):
+            from core.uia_adapter import UIAEmergencyStopError
+            raise UIAEmergencyStopError(f"Emergency stop active — UIA operation '{action}' denied")
+        if token is not None and getattr(token, "is_cancelled", lambda: False)():
+            from core.uia_adapter import UIACancelledError
+            raise UIACancelledError(f"UIA operation '{action}' cancelled")
+        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
+            raise PermissionError(
+                f"UIA tool '{action}' requires a valid durable confirmation_token / binding_id"
+            )
+
+        gate_exc: Dict[str, Optional[Exception]] = {"exc": None}
+
+        def _confirm_at_prepared(elem_info: Dict[str, Any], _req: Any) -> Dict[str, Any]:
+            elem_obj = legacy_element_from_dict(elem_info, fallback_hwnd=target_hwnd)
+            if action == "set_value" and elem_obj.is_password:
+                gate_exc["exc"] = UIASecurityError("Cannot set value on password control")
+                return {
+                    "authorized": False,
+                    "status": UIAOperationStatus.ACCESS_DENIED.value,
+                    "reason": "Cannot set value on password control",
+                }
+            recomputed_fp = compute_uia_operation_fingerprint(
+                action=action,
+                resolved_element=elem_obj,
+                locator=loc,
+                value=value,
+                request_id=kwargs.get("request_id"),
+            )
+            try:
+                _require_uia_confirmation(action, target_hwnd, kwargs, recomputed_fp)
+                return {"authorized": True, "fingerprint": recomputed_fp}
+            except Exception as exc:
+                gate_exc["exc"] = exc
+                status = (
+                    UIAOperationStatus.ACCESS_DENIED.value
+                    if isinstance(exc, UIASecurityError)
+                    else UIAOperationStatus.CONFIRMATION_REQUIRED.value
+                )
+                return {"authorized": False, "status": status, "reason": str(exc)}
+
+        arguments = {"value": value} if action == "set_value" else {}
+        res = engine.execute_action(
+            action,
+            hwnd=target_hwnd,
+            locator=loc,
+            arguments=arguments,
+            deadline_ms=deadline_ms,
+            cancellation_token=token,
+            emergency_stop=estop,
+            confirmation_validator=_confirm_at_prepared,
+        )
+        if gate_exc["exc"] is not None:
+            raise gate_exc["exc"]
+        if res.status != UIAOperationStatus.SUCCESS:
+            ErrorMapper.raise_for_result(res, action)
+        return ErrorMapper.to_legacy_payload(res, action=action, hwnd=target_hwnd)
 
     def _uia_invoke_element_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
-        from core.uia_adapter import UIALocator, compute_uia_operation_fingerprint
+        from core.uia_adapter import UIALocator
         if hwnd is None:
             raise ValueError("hwnd required")
         target_hwnd = int(hwnd)
-        adapter = _make_uia_adapter(kwargs)
-        token = kwargs.get("cancellation_token")
-        adapter._check_emergency_stop("invoke_element")
-        adapter._check_cancellation(token, "invoke_element")
-        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
-            raise PermissionError(
-                "UIA tool 'invoke_element' requires a valid durable confirmation_token / binding_id"
-            )
         loc = UIALocator(hwnd=target_hwnd, automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
-        resolved = adapter.resolve_element(target_hwnd, loc, cancellation_token=token)
-        recomputed_fp = compute_uia_operation_fingerprint(
-            action="invoke_element",
-            resolved_element=resolved,
-            locator=loc,
-            request_id=kwargs.get("request_id"),
-        )
-        _require_uia_confirmation("invoke_element", target_hwnd, kwargs, recomputed_fp)
-        return adapter.invoke_element(target_hwnd, loc, cancellation_token=token)
+        return _run_uia_consequential("invoke_element", target_hwnd=target_hwnd, loc=loc, kwargs=kwargs)
 
     def _uia_set_value_handler(hwnd=None, value=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
-        from core.uia_adapter import UIALocator, compute_uia_operation_fingerprint
+        from core.uia_adapter import UIALocator
         if hwnd is None or value is None:
             raise ValueError("hwnd and value required")
         target_hwnd = int(hwnd)
-        adapter = _make_uia_adapter(kwargs)
-        token = kwargs.get("cancellation_token")
-        adapter._check_emergency_stop("set_value")
-        adapter._check_cancellation(token, "set_value")
-        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
-            raise PermissionError(
-                "UIA tool 'set_value' requires a valid durable confirmation_token / binding_id"
-            )
         loc = UIALocator(hwnd=target_hwnd, automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
-        resolved = adapter.resolve_element(target_hwnd, loc, cancellation_token=token)
-        recomputed_fp = compute_uia_operation_fingerprint(
-            action="set_value",
-            resolved_element=resolved,
-            locator=loc,
-            value=str(value),
-            request_id=kwargs.get("request_id"),
-        )
-        _require_uia_confirmation("set_value", target_hwnd, kwargs, recomputed_fp)
-        return adapter.set_value(target_hwnd, loc, str(value), cancellation_token=token)
+        return _run_uia_consequential("set_value", target_hwnd=target_hwnd, loc=loc, value=str(value), kwargs=kwargs)
 
     r.register_tool(ToolDefinition(
         name        = "uia::discover_windows",

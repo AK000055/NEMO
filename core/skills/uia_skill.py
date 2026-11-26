@@ -60,11 +60,14 @@ from core.uia_adapter import (
 )
 from core.uia_audit import UIAAuditLogger
 from core.uia_contracts import (
-    UIALocator as ContractUIALocator,
-    UIAOperationRequest,
     UIAOperationResult,
     UIAOperationStatus,
-    UIAPatternType,
+)
+from core.uia_engine import (
+    PHASE27B1_ALLOWED_OPERATIONS,
+    ErrorMapper,
+    UIAInteractionEngine,
+    legacy_element_from_dict,
 )
 from core.uia_worker_client import UIAWorkerClient
 
@@ -135,22 +138,29 @@ class UIASkill(Skill):
         backend = getattr(self._adapter, "_backend", None)
         return backend is None or isinstance(backend, _CtypesUIABackend)
 
-    def _get_worker_client(self, context: Optional[SkillContext]) -> UIAWorkerClient:
-        """Return or lazily create the persistent UIAWorkerClient."""
+    def _get_engine(self, context: Optional[SkillContext]) -> UIAInteractionEngine:
+        """Return a UIAInteractionEngine configured for worker or injected mock adapter."""
         estop = self._resolve_emergency_stop(context)
+        if estop is None and self._adapter is not None:
+            estop = getattr(self._adapter, "_emergency_stop", None)
         audit_logger = self._get_audit_logger(context)
-        if self._worker_client is None:
-            self._worker_client = UIAWorkerClient(
-                emergency_stop=estop,
-                audit_logger=audit_logger,
-            )
-            self._owns_worker_client = True
-        else:
-            if estop is not None and getattr(self._worker_client, "_emergency_stop", None) is None:
-                self._worker_client._emergency_stop = estop
-            if getattr(self._worker_client, "_audit_logger", None) is None:
-                self._worker_client._audit_logger = audit_logger
-        return self._worker_client
+        adapter = self._adapter
+        if adapter is None and sys.platform != "win32" and self._worker_client is None:
+            adapter = self._get_adapter(context)
+        return UIAInteractionEngine(
+            worker_client=self._worker_client,
+            adapter=adapter,
+            emergency_stop=estop,
+            audit_logger=audit_logger,
+        )
+
+    def _get_worker_client(self, context: Optional[SkillContext]) -> UIAWorkerClient:
+        """Return the active UIAWorkerClient (explicit or process-wide shared)."""
+        engine = self._get_engine(context)
+        return engine._resolve_worker_client(
+            self._resolve_emergency_stop(context),
+            self._get_audit_logger(context),
+        )
 
     def health_check(self) -> bool:
         """Check if UIA adapter is available."""
@@ -256,8 +266,9 @@ class UIASkill(Skill):
                 latency_s=time.perf_counter() - t_start,
             )
 
-        adapter = self._get_adapter(context)
-        estop = self._resolve_emergency_stop(context) or getattr(adapter, "_emergency_stop", None)
+        estop = self._resolve_emergency_stop(context) or (
+            getattr(self._adapter, "_emergency_stop", None) if self._adapter is not None else None
+        )
         if _is_emergency_stop_active(estop):
             reason = getattr(estop, "reason", "EmergencyStop active")
             log.warning("[UIA_SKILL] EmergencyStop active on entry: %s", reason)
@@ -275,12 +286,32 @@ class UIASkill(Skill):
 
         current_fp = ""
         resolved_pid: Optional[int] = None
+        engine = self._get_engine(context)
+        deadline_ms = int(args.get("deadline_ms", 5000))
 
         try:
-            # Dispatch actions
+            if norm_action not in PHASE27B1_ALLOWED_OPERATIONS:
+                return SkillResponse(
+                    success=False,
+                    message=f"Unknown UIA action: '{norm_action}'",
+                    data={"action": norm_action},
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
             if norm_action == "discover_windows":
                 audit.log_exec_start(action="discover_windows")
-                windows = adapter.discover_windows(cancellation_token=token)
+                result = engine.execute_action(
+                    "discover_windows",
+                    arguments={"max_count": int(args["max_count"])} if "max_count" in args else {},
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, "discover_windows")
+                windows = ErrorMapper.to_legacy_payload(result, action="discover_windows", hwnd=None)
                 audit.log_exec_success(
                     action="discover_windows",
                     outcome_summary=f"discovered:{len(windows)}",
@@ -289,7 +320,7 @@ class UIASkill(Skill):
                     success=True,
                     message=f"Discovered {len(windows)} eligible top-level windows",
                     data={
-                        "windows": [w.__dict__ for w in windows],
+                        "windows": windows,
                         "count": len(windows),
                         "is_untrusted": True,
                     },
@@ -308,9 +339,20 @@ class UIASkill(Skill):
                         latency_s=time.perf_counter() - t_start,
                     )
                 target_hwnd = int(hwnd)
-                max_depth = args.get("max_depth", 5)
+                max_depth = int(args.get("max_depth", 5))
                 audit.log_exec_start(action="inspect_window", hwnd=target_hwnd)
-                tree = adapter.inspect_window(target_hwnd, max_depth=int(max_depth), cancellation_token=token)
+                result = engine.execute_action(
+                    "inspect_window",
+                    hwnd=target_hwnd,
+                    arguments={"max_depth": max_depth},
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, "inspect_window")
+                tree = ErrorMapper.to_legacy_payload(result, action="inspect_window", hwnd=target_hwnd)
                 audit.log_exec_success(
                     action="inspect_window",
                     outcome_summary=f"elements:{tree.get('element_count', 0)}",
@@ -342,7 +384,18 @@ class UIASkill(Skill):
                     automation_id=str(locator.automation_id or ""),
                     control_type=str(locator.control_type or ""),
                 )
-                info = adapter.inspect_element(target_hwnd, locator, cancellation_token=token)
+                result = engine.execute_action(
+                    "inspect_element",
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, "inspect_element")
+                info = ErrorMapper.to_legacy_payload(result, action="inspect_element", hwnd=target_hwnd)
                 elem_data = info.get("element", {})
                 audit.log_exec_success(
                     action="inspect_element",
@@ -376,7 +429,18 @@ class UIASkill(Skill):
                     automation_id=str(locator.automation_id or ""),
                     control_type=str(locator.control_type or ""),
                 )
-                res = adapter.set_focus(target_hwnd, locator, cancellation_token=token)
+                result = engine.execute_action(
+                    "set_focus",
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, "set_focus")
+                res = ErrorMapper.to_legacy_payload(result, action="set_focus", hwnd=target_hwnd)
                 elem_data = res.get("element", {})
                 audit.log_exec_success(
                     action="set_focus",
@@ -415,135 +479,21 @@ class UIASkill(Skill):
                 val_to_set: Optional[str] = str(args["value"]) if norm_action == "set_value" else None
                 locator = self._parse_locator(args)
                 req_id = args.get("request_id") or meta.get("request_id")
-
-                if self._uses_worker():
-                    return self._execute_consequential_via_worker(
-                        norm_action=norm_action,
-                        target_hwnd=target_hwnd,
-                        locator=locator,
-                        val_to_set=val_to_set,
-                        req_id=req_id,
-                        args=args,
-                        meta=meta,
-                        context=context,
-                        audit=audit,
-                        token=token,
-                        estop=estop,
-                        t_start=t_start,
-                    )
-
-                # Mock-backend fallback (Phase 27A unit tests with injected _FakeBackend)
-                resolved_elem = adapter.resolve_element(target_hwnd, locator, cancellation_token=token)
-                resolved_pid = int(resolved_elem.process_id)
-                recomputed_fp = compute_uia_operation_fingerprint(
-                    action=norm_action,
-                    resolved_element=resolved_elem,
-                    locator=locator,
-                    value=val_to_set,
-                    request_id=str(req_id) if req_id else None,
-                )
-                current_fp = recomputed_fp
-
-                ok, reason, token_ref = self._validate_durable_confirmation(
-                    action=norm_action,
+                return self._execute_consequential_via_engine(
+                    engine=engine,
+                    norm_action=norm_action,
                     target_hwnd=target_hwnd,
-                    recomputed_fp=recomputed_fp,
+                    locator=locator,
+                    val_to_set=val_to_set,
+                    req_id=req_id,
                     args=args,
-                    metadata=meta,
+                    meta=meta,
                     context=context,
                     audit=audit,
-                    process_id=resolved_pid,
-                )
-                if not ok:
-                    if token_ref is None:
-                        audit.log_auth_request(
-                            action=norm_action,
-                            risk_level=UIA_OPERATION_RISK.get(norm_action, "consequential"),
-                            process_id=resolved_pid,
-                            hwnd=target_hwnd,
-                            fingerprint=recomputed_fp,
-                            request_id=str(req_id or ""),
-                        )
-                        if args.get("confirmed") is True or meta.get("confirmed") is True:
-                            audit.log_auth_denied(
-                                action=norm_action,
-                                reason="boolean_confirmation_disabled_durable_required",
-                                fingerprint=recomputed_fp,
-                                process_id=resolved_pid,
-                                hwnd=target_hwnd,
-                            )
-                    return SkillResponse(
-                        success=False,
-                        message=f"Action '{norm_action}' requires durable user confirmation before execution.",
-                        data={
-                            "needs_confirmation": True,
-                            "requires_confirmation": True,
-                            "action": norm_action,
-                            "hwnd": target_hwnd,
-                            "process_id": resolved_pid,
-                            "control_type": resolved_elem.control_type,
-                            "automation_id": locator.automation_id or resolved_elem.automation_id,
-                            "operation_fingerprint": recomputed_fp,
-                            "request_id": req_id,
-                            "reason": reason,
-                            "confirmation_prompt": (
-                                f"This will {norm_action} control ({resolved_elem.control_type or 'UI'}) "
-                                f"on window {target_hwnd} (pid {resolved_pid}). Confirm?"
-                            ),
-                        },
-                        skill_name=self.name,
-                        latency_s=time.perf_counter() - t_start,
-                    )
-
-                audit.log_exec_start(
-                    action=norm_action,
-                    hwnd=target_hwnd,
-                    process_id=resolved_pid,
-                    control_type=resolved_elem.control_type,
-                    automation_id=resolved_elem.automation_id,
-                    element_name=resolved_elem.name,
-                    fingerprint=recomputed_fp,
-                )
-                if norm_action == "invoke_element":
-                    res = adapter.invoke_element(target_hwnd, locator, cancellation_token=token)
-                    audit.log_exec_success(
-                        action="invoke_element",
-                        outcome_summary=f"invoked:{bool(res.get('success'))}",
-                        hwnd=target_hwnd,
-                        process_id=resolved_pid,
-                        fingerprint=recomputed_fp,
-                    )
-                    return SkillResponse(
-                        success=True,
-                        message=f"Invoked element in window {hwnd}",
-                        data=res,
-                        skill_name=self.name,
-                        latency_s=time.perf_counter() - t_start,
-                    )
-                else:
-                    res = adapter.set_value(target_hwnd, locator, val_to_set or "", cancellation_token=token)
-                    audit.log_exec_success(
-                        action="set_value",
-                        outcome_summary=f"value_set:{bool(res.get('success'))}",
-                        hwnd=target_hwnd,
-                        process_id=resolved_pid,
-                        fingerprint=recomputed_fp,
-                    )
-                    return SkillResponse(
-                        success=True,
-                        message=f"Set value on element in window {hwnd}",
-                        data=res,
-                        skill_name=self.name,
-                        latency_s=time.perf_counter() - t_start,
-                    )
-
-            else:
-                return SkillResponse(
-                    success=False,
-                    message=f"Unknown UIA action: '{norm_action}'",
-                    data={"action": norm_action},
-                    skill_name=self.name,
-                    latency_s=time.perf_counter() - t_start,
+                    token=token,
+                    estop=estop,
+                    deadline_ms=deadline_ms,
+                    t_start=t_start,
                 )
 
         except UIAEmergencyStopError as exc:
@@ -637,9 +587,10 @@ class UIASkill(Skill):
                 latency_s=time.perf_counter() - t_start,
             )
 
-    def _execute_consequential_via_worker(
+    def _execute_consequential_via_engine(
         self,
         *,
+        engine: UIAInteractionEngine,
         norm_action: str,
         target_hwnd: int,
         locator: UIALocator,
@@ -651,26 +602,14 @@ class UIASkill(Skill):
         audit: UIAAuditLogger,
         token: Optional[Any],
         estop: Optional[Any],
+        deadline_ms: int,
         t_start: float,
     ) -> SkillResponse:
         """
-        Execute invoke_element / set_value through UIAWorkerClient with strict
-        parent-side governance at PREPARED before sending MUTATION_PERMIT.
+        Execute invoke_element / set_value through UIAInteractionEngine with strict
+        parent-side governance at PREPARED before mutation.
         """
-        worker_client = self._get_worker_client(context)
-        pattern = UIAPatternType.INVOKE if norm_action == "invoke_element" else UIAPatternType.VALUE
-        req_args: Dict[str, Any] = {}
-        if norm_action == "set_value":
-            req_args["value"] = val_to_set or ""
-
-        op_req = UIAOperationRequest.create(
-            operation_type=norm_action,
-            control_pattern=pattern,
-            locator=ContractUIALocator.from_legacy(locator, hwnd_override=target_hwnd),
-            arguments=req_args,
-            deadline_ms=int(args.get("deadline_ms", 5000)),
-            verify_state_after=True,
-        )
+        op_args: Dict[str, Any] = {"value": val_to_set or ""} if norm_action == "set_value" else {}
 
         gate_state: Dict[str, Any] = {
             "needs_confirmation_data": None,
@@ -679,21 +618,8 @@ class UIASkill(Skill):
             "process_id": None,
         }
 
-        def _validate_at_prepared(elem_info: Dict[str, Any], _req: UIAOperationRequest) -> Dict[str, Any]:
-            elem_obj = UIAElementInfo(
-                control_type=str(elem_info.get("control_type") or ""),
-                name=str(elem_info.get("name") or ""),
-                automation_id=str(elem_info.get("automation_id") or ""),
-                class_name=str(elem_info.get("class_name") or ""),
-                is_enabled=bool(elem_info.get("is_enabled", True)),
-                is_offscreen=bool(elem_info.get("is_offscreen", False)),
-                is_password=bool(elem_info.get("is_password", False)),
-                supported_patterns=list(elem_info.get("supported_patterns") or []),
-                value=elem_info.get("value"),
-                hwnd=int(elem_info.get("hwnd") or target_hwnd),
-                process_id=int(elem_info.get("process_id") or 0),
-                depth=int(elem_info.get("depth") or 0),
-            )
+        def _validate_at_prepared(elem_info: Dict[str, Any], _req: Any) -> Dict[str, Any]:
+            elem_obj = legacy_element_from_dict(elem_info, fallback_hwnd=target_hwnd)
             pid = int(elem_obj.process_id)
             gate_state["process_id"] = pid
 
@@ -793,8 +719,12 @@ class UIASkill(Skill):
             )
             return {"authorized": True, "fingerprint": recomputed_fp}
 
-        result: UIAOperationResult = worker_client.execute(
-            op_req,
+        result: UIAOperationResult = engine.execute_action(
+            norm_action,
+            hwnd=target_hwnd,
+            locator=locator,
+            arguments=op_args,
+            deadline_ms=deadline_ms,
             cancellation_token=token,
             emergency_stop=estop,
             audit_logger=audit,
@@ -814,6 +744,14 @@ class UIASkill(Skill):
             )
 
         if result.status == UIAOperationStatus.INDETERMINATE:
+            audit.log_exec_failure(
+                action=norm_action,
+                error_type="UIAIndeterminateError",
+                reason=str(result.error_message or "INDETERMINATE"),
+                hwnd=target_hwnd,
+                process_id=gate_state["process_id"],
+                fingerprint=gate_state["fingerprint"],
+            )
             return SkillResponse(
                 success=False,
                 message=f"UIA operation '{norm_action}' is INDETERMINATE: {result.error_message}",
