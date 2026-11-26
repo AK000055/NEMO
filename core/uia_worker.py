@@ -1,0 +1,1546 @@
+"""
+core/uia_worker.py
+==================
+NEMO Phase 27B.1 (M2) — Dedicated, untrusted MTA COM Worker Process.
+
+Entrypoint:
+  python -m core.uia_worker --bootstrap-handle <int>
+
+Architecture & Security:
+  - Runs as a separate process under a Win32 Job Object (kill-on-close, 256 MB cap).
+  - Validates interactive session (>= 1), WinSta0\\Default desktop, and non-SYSTEM
+    integrity level BEFORE initializing COM or connecting to IPC (fails closed).
+  - Receives pipe name, EmergencyStop event name, parent PID, and 32-byte nonce via
+    an inherited anonymous pipe handle (never environment variables or CLI args).
+  - Opens EmergencyStop and per-op Cancellation Win32 Named Events READ-ONLY
+    (`EVENT_SYNCHRONIZE`) so it can observe signals without tampering.
+  - Dedicated MTA COM thread (`CoInitializeEx(None, COINIT_MULTITHREADED)`) owns
+    `IUIAutomation` and executes single-walk resolution, UIACapabilityProbe,
+    strict password bans, two-phase `PREPARED -> MUTATION_PERMIT` gating, and
+    post-operation state verification.
+  - Pipe/control thread stays decoupled from COM so `HEARTBEAT`, `CANCEL`, and
+    `SHUTDOWN` remain responsive even if a target application hangs COM.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_ulong, c_void_p, c_wchar_p, create_unicode_buffer, wintypes
+import hashlib
+import json
+import os
+import queue
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# Ensure repo root is importable when invoked as `python -m core.uia_worker`
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from core import uia_com_defs as com_defs
+from core.uia_adapter import (
+    MAX_ELEMENTS,
+    MAX_PROPERTY_LENGTH,
+    MAX_TREE_DEPTH,
+    MAX_WINDOWS_TO_DISCOVER,
+    UIA_CONTROL_TYPE_NAMES,
+)
+from core.uia_contracts import (
+    UIALocator,
+    UIAOperationRequest,
+    UIAOperationStatus,
+    UIAPatternType,
+)
+from core.uia_worker_protocol import (
+    MessageType,
+    ProtocolError,
+    read_pipe_frame,
+    write_pipe_frame,
+)
+
+# Exit codes for fail-closed environment checks
+EXIT_OK = 0
+EXIT_BOOTSTRAP_ERROR = 10
+EXIT_SESSION_ZERO_DENIED = 11
+EXIT_DESKTOP_DENIED = 12
+EXIT_SYSTEM_INTEGRITY_DENIED = 13
+EXIT_PIPE_AUTH_FAILED = 14
+EXIT_COM_INIT_FAILED = 15
+
+EVENT_SYNCHRONIZE = 0x00100000
+SECURITY_MANDATORY_SYSTEM_RID = 0x00004000
+TOKEN_QUERY = 0x0008
+TokenIntegrityLevel = 25
+
+
+# ---------------------------------------------------------------------------
+# Startup Environment Security Checks (Fail Closed)
+# ---------------------------------------------------------------------------
+
+def get_current_session_id() -> int:
+    """Return Windows Terminal Services session ID for the current process."""
+    if sys.platform != "win32":
+        return -1
+    sid = wintypes.DWORD(0)
+    ok = ctypes.windll.kernel32.ProcessIdToSessionId(
+        ctypes.windll.kernel32.GetCurrentProcessId(), byref(sid)
+    )
+    if not ok:
+        raise OSError(f"ProcessIdToSessionId failed: {ctypes.GetLastError()}")
+    return int(sid.value)
+
+
+def get_current_winsta_and_desktop() -> Tuple[str, str]:
+    """Return (window_station_name, desktop_name) for the current process/thread."""
+    if sys.platform != "win32":
+        return ("", "")
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetProcessWindowStation.restype = wintypes.HANDLE
+    user32.GetThreadDesktop.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE, c_int, c_void_p, wintypes.DWORD, POINTER(wintypes.DWORD)
+    ]
+    user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+    def _obj_name(handle: int) -> str:
+        if not handle:
+            return ""
+        buf = create_unicode_buffer(256)
+        needed = wintypes.DWORD(0)
+        # UOI_NAME = 2
+        if user32.GetUserObjectInformationW(handle, 2, buf, ctypes.sizeof(buf), byref(needed)):
+            return str(buf.value)
+        return ""
+
+    hwinsta = user32.GetProcessWindowStation()
+    hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+    return (_obj_name(hwinsta), _obj_name(hdesk))
+
+
+def get_current_integrity_rid() -> int:
+    """Return Windows mandatory integrity level RID (e.g. 0x2000 Medium, 0x3000 High, 0x4000 System)."""
+    if sys.platform != "win32":
+        return 0
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, c_int, c_void_p, wintypes.DWORD, POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, byref(h_token)):
+        raise OSError(f"OpenProcessToken failed: {ctypes.GetLastError()}")
+
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(h_token, TokenIntegrityLevel, None, 0, byref(needed))
+        if needed.value == 0:
+            raise OSError(f"GetTokenInformation size failed: {ctypes.GetLastError()}")
+
+        buf = (c_ubyte * needed.value)()
+        if not advapi32.GetTokenInformation(h_token, TokenIntegrityLevel, buf, needed.value, byref(needed)):
+            raise OSError(f"GetTokenInformation failed: {ctypes.GetLastError()}")
+
+        class _SID_AND_ATTRIBUTES(Structure):
+            _fields_ = [("Sid", c_void_p), ("Attributes", wintypes.DWORD)]
+
+        class _TOKEN_MANDATORY_LABEL(Structure):
+            _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+        tml = _TOKEN_MANDATORY_LABEL.from_buffer(buf)
+        advapi32.GetSidSubAuthorityCount.argtypes = [c_void_p]
+        advapi32.GetSidSubAuthorityCount.restype = POINTER(c_ubyte)
+        advapi32.GetSidSubAuthority.argtypes = [c_void_p, wintypes.DWORD]
+        advapi32.GetSidSubAuthority.restype = POINTER(wintypes.DWORD)
+
+        count_ptr = advapi32.GetSidSubAuthorityCount(tml.Label.Sid)
+        count = int(count_ptr.contents.value)
+        if count <= 0:
+            return 0
+        rid_ptr = advapi32.GetSidSubAuthority(tml.Label.Sid, count - 1)
+        return int(rid_ptr.contents.value)
+    finally:
+        kernel32.CloseHandle(h_token)
+
+
+_DENIED_DESKTOPS = frozenset({"", "winlogon", "screen-saver", "disconnect"})
+
+
+def validate_worker_environment(
+    *,
+    session_id: Optional[int] = None,
+    winsta_desktop: Optional[Tuple[str, str]] = None,
+    integrity_rid: Optional[int] = None,
+    expected_desktop: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validate worker process environment and fail closed on unsafe context.
+    Raises RuntimeError with exit_code attribute if validation fails.
+    """
+    sid = get_current_session_id() if session_id is None else int(session_id)
+    if sid < 1:
+        err = RuntimeError(f"Session 0 / non-interactive session denied (session_id={sid})")
+        setattr(err, "exit_code", EXIT_SESSION_ZERO_DENIED)
+        raise err
+
+    winsta, desktop = get_current_winsta_and_desktop() if winsta_desktop is None else winsta_desktop
+    d_low = desktop.lower()
+    if winsta.lower() != "winsta0" or d_low in _DENIED_DESKTOPS:
+        err = RuntimeError(
+            f"Unsupported WindowStation/Desktop '{winsta}\\{desktop}'; denied interactive/secure boundary"
+        )
+        setattr(err, "exit_code", EXIT_DESKTOP_DENIED)
+        raise err
+
+    allowed_desktops = {"default"}
+    if expected_desktop:
+        allowed_desktops.add(expected_desktop.lower())
+    if d_low not in allowed_desktops:
+        err = RuntimeError(
+            f"Unsupported WindowStation/Desktop '{winsta}\\{desktop}'; expected {sorted(allowed_desktops)}"
+        )
+        setattr(err, "exit_code", EXIT_DESKTOP_DENIED)
+        raise err
+
+    rid = get_current_integrity_rid() if integrity_rid is None else int(integrity_rid)
+    if rid >= SECURITY_MANDATORY_SYSTEM_RID:
+        err = RuntimeError(f"SYSTEM integrity level denied (rid={hex(rid)})")
+        setattr(err, "exit_code", EXIT_SYSTEM_INTEGRITY_DENIED)
+        raise err
+
+    return {
+        "session_id": sid,
+        "window_station": winsta,
+        "desktop": desktop,
+        "integrity_rid": rid,
+    }
+
+
+def _is_secure_desktop_window(hwnd: int, title: str, class_name: str, process_name: str) -> bool:
+    """Reject secure desktop / UAC / Winlogon / lock screen targets."""
+    low_title = (title or "").lower()
+    low_cls = (class_name or "").lower()
+    low_proc = (process_name or "").lower()
+    if any(t in low_proc for t in ("consent.exe", "winlogon.exe", "logonui.exe")):
+        return True
+    if any(t in low_cls for t in ("credential dialog", "uac")):
+        return True
+    if "user account control" in low_title:
+        return True
+    return False
+
+
+def _is_password_element(
+    control_type_str: str,
+    name: str,
+    class_name: str,
+    automation_id: str,
+    is_password_flag: bool,
+) -> bool:
+    if is_password_flag:
+        return True
+    if control_type_str == "PasswordEdit":
+        return True
+    combined = f"{name} {class_name} {automation_id}".lower()
+    return any(term in combined for term in ("password", "passwd", "pin"))
+
+
+# ---------------------------------------------------------------------------
+# Worker COM Executor (MTA thread only)
+# ---------------------------------------------------------------------------
+
+class _MTACOMExecutor:
+    """Executes single-walk UIA resolution, probing, pattern execution, and verification on MTA."""
+
+    def __init__(self, estop_event_handle: Optional[int] = None) -> None:
+        self._estop_handle = estop_event_handle
+        self._p_uia: Optional[c_void_p] = None
+        self._probe = com_defs.UIACapabilityProbe()
+
+    def init_com(self) -> None:
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx.restype = c_long
+        hr = ole32.CoInitializeEx(None, com_defs.COINIT_MULTITHREADED)
+        if hr not in (0, 1, com_defs.RPC_E_CHANGED_MODE, -2147417850):
+            raise RuntimeError(f"CoInitializeEx(MTA) failed: hr={hex(hr & 0xFFFFFFFF)}")
+
+        p_uia = c_void_p()
+        ole32.CoCreateInstance.restype = c_long
+        hr = ole32.CoCreateInstance(
+            byref(com_defs.CLSID_CUIAutomation),
+            None,
+            com_defs.CLSCTX_INPROC_SERVER,
+            byref(com_defs.IID_IUIAutomation),
+            byref(p_uia),
+        )
+        if com_defs.hr_failed(hr) or not p_uia.value:
+            raise RuntimeError(f"CoCreateInstance(CUIAutomation) failed: hr={hex(hr & 0xFFFFFFFF)}")
+        self._p_uia = p_uia
+
+    def uninit_com(self) -> None:
+        if self._p_uia is not None:
+            com_defs.release_com(self._p_uia)
+            self._p_uia = None
+        try:
+            ctypes.windll.ole32.CoUninitialize()
+        except Exception:
+            pass
+
+    @staticmethod
+    def is_event_signalled(handle: Optional[int]) -> bool:
+        if not handle:
+            return False
+        rc = ctypes.windll.kernel32.WaitForSingleObject(wintypes.HANDLE(int(handle)), 0)
+        return rc == 0  # WAIT_OBJECT_0
+
+    def check_abort(self, cancel_handle: Optional[int], cancel_flag: Optional[threading.Event]) -> Optional[Tuple[UIAOperationStatus, str]]:
+        if self.is_event_signalled(self._estop_handle):
+            return (UIAOperationStatus.EMERGENCY_STOP, "EmergencyStop named event signalled")
+        if self.is_event_signalled(cancel_handle) or (cancel_flag is not None and cancel_flag.is_set()):
+            return (UIAOperationStatus.CANCELLED, "Cancellation signalled")
+        return None
+
+    def get_process_name(self, hwnd: int) -> str:
+        try:
+            import win32process
+            import psutil
+
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid == 0:
+                return "System"
+            return psutil.Process(pid).name()
+        except Exception:
+            return "unknown"
+
+    def discover_windows(
+        self,
+        max_count: int = MAX_WINDOWS_TO_DISCOVER,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Tuple[UIAOperationStatus, str]]]:
+        abort = self.check_abort(cancel_handle, cancel_flag)
+        if abort:
+            return None, abort
+
+        import win32gui
+        import win32process
+
+        windows: List[Dict[str, Any]] = []
+        seen = set()
+
+        def _enum_cb(hwnd: int, _: Any) -> bool:
+            if self.check_abort(cancel_handle, cancel_flag) is not None:
+                return False
+            if len(windows) >= max_count:
+                return False
+            if hwnd in seen:
+                return True
+            seen.add(hwnd)
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid == 0:
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "")[:MAX_PROPERTY_LENGTH]
+                cls_name = (win32gui.GetClassName(hwnd) or "")[:MAX_PROPERTY_LENGTH]
+                proc_name = self.get_process_name(hwnd)
+                if _is_secure_desktop_window(hwnd, title, cls_name, proc_name):
+                    return True
+                if not title.strip() and cls_name in ("Default", "Progman"):
+                    return True
+                windows.append({
+                    "hwnd": int(hwnd),
+                    "process_id": int(pid),
+                    "process_name": proc_name,
+                    "window_title": title,
+                    "class_name": cls_name,
+                    "is_visible": True,
+                    "is_enabled": bool(win32gui.IsWindowEnabled(hwnd)),
+                    "automation_id": "",
+                    "provenance": {"source": "uia_worker", "is_untrusted": True, "hwnd": int(hwnd)},
+                })
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(_enum_cb, None)
+        except Exception:
+            pass
+
+        abort = self.check_abort(cancel_handle, cancel_flag)
+        if abort:
+            return None, abort
+        return windows[:max_count], None
+
+    def _read_element_info_and_runtime_id(
+        self,
+        p_elem: c_void_p,
+        hwnd: int,
+        depth: int,
+    ) -> Dict[str, Any]:
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        get_pid = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentProcessId]
+        )
+        get_ctype = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentControlType]
+        )
+        get_name = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentName]
+        )
+        get_enabled = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentIsEnabled]
+        )
+        get_autoid = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentAutomationId]
+        )
+        get_cls = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentClassName]
+        )
+        get_ispwd = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentIsPassword]
+        )
+        get_offscreen = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentIsOffscreen]
+        )
+        get_has_focus = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentHasKeyboardFocus]
+        )
+        get_runtime_id = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.GetRuntimeId]
+        )
+
+        pid = c_int(0)
+        hr_pid = get_pid(p_elem, byref(pid))
+        if com_defs.is_stale_hresult(hr_pid):
+            raise RuntimeError(f"STALE:{hex(hr_pid & 0xFFFFFFFF)}")
+
+        ctype = c_int(0)
+        get_ctype(p_elem, byref(ctype))
+        ctype_str = UIA_CONTROL_TYPE_NAMES.get(ctype.value, f"Custom_{ctype.value}")
+
+        name = com_defs.read_bstr_call(get_name, p_elem)[:MAX_PROPERTY_LENGTH]
+        auto_id = com_defs.read_bstr_call(get_autoid, p_elem)[:MAX_PROPERTY_LENGTH]
+        cls_name = com_defs.read_bstr_call(get_cls, p_elem)[:MAX_PROPERTY_LENGTH]
+
+        is_enabled = c_int(1)
+        get_enabled(p_elem, byref(is_enabled))
+        is_offscreen = c_int(0)
+        get_offscreen(p_elem, byref(is_offscreen))
+        is_pwd = c_int(0)
+        get_ispwd(p_elem, byref(is_pwd))
+        has_focus = c_int(0)
+        get_has_focus(p_elem, byref(has_focus))
+
+        is_password_val = _is_password_element(
+            ctype_str, name, cls_name, auto_id, bool(is_pwd.value)
+        )
+
+        psa_rid = c_void_p()
+        runtime_id: List[int] = []
+        hr_rid = get_runtime_id(p_elem, byref(psa_rid))
+        if not com_defs.hr_failed(hr_rid) and psa_rid.value:
+            runtime_id = com_defs.read_safearray_int32(psa_rid, destroy=True)
+
+        probed = self._probe.probe_patterns(
+            p_elem,
+            [
+                UIAPatternType.INVOKE,
+                UIAPatternType.VALUE,
+                UIAPatternType.EXPAND_COLLAPSE,
+            ],
+            verify_qi=False,
+        )
+        patterns: List[str] = []
+        if probed.get(UIAPatternType.INVOKE):
+            patterns.append("InvokePattern")
+        if probed.get(UIAPatternType.VALUE):
+            patterns.append("ValuePattern")
+        if probed.get(UIAPatternType.EXPAND_COLLAPSE):
+            patterns.append("ExpandCollapsePattern")
+
+        val_str: Optional[str] = None
+        if probed.get(UIAPatternType.VALUE) and not is_password_val:
+            val_raw = self._probe.probe_property(p_elem, com_defs.UIA_ValueValuePropertyId)
+            if val_raw is not None:
+                val_str = str(val_raw)[:MAX_PROPERTY_LENGTH]
+
+        return {
+            "control_type": ctype_str,
+            "control_type_id": int(ctype.value),
+            "name": name,
+            "automation_id": auto_id,
+            "class_name": cls_name,
+            "is_enabled": bool(is_enabled.value),
+            "is_offscreen": bool(is_offscreen.value),
+            "has_keyboard_focus": bool(has_focus.value),
+            "is_password": is_password_val,
+            "supported_patterns": patterns,
+            "value": None if is_password_val else val_str,
+            "hwnd": int(hwnd),
+            "process_id": int(pid.value),
+            "depth": int(depth),
+            "runtime_id": runtime_id,
+            "is_stale": False,
+            "is_untrusted": True,
+        }
+
+    @staticmethod
+    def _matches_locator(elem: Dict[str, Any], locator: UIALocator) -> bool:
+        if locator.automation_id is not None and elem["automation_id"] != locator.automation_id:
+            return False
+        if locator.element_name is not None and elem["name"] != locator.element_name:
+            return False
+        if locator.control_type is not None:
+            if isinstance(locator.control_type, int):
+                if elem.get("control_type_id") != locator.control_type:
+                    return False
+            else:
+                if elem["control_type"].lower() != str(locator.control_type).lower():
+                    return False
+        if locator.class_name is not None and elem["class_name"] != locator.class_name:
+            return False
+        if locator.pid is not None and elem["process_id"] != locator.pid:
+            return False
+        if locator.runtime_id is not None and elem.get("runtime_id") != list(locator.runtime_id):
+            return False
+        return True
+
+    def inspect_window(
+        self,
+        hwnd: int,
+        max_depth: int = MAX_TREE_DEPTH,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[UIAOperationStatus, str]]]:
+        import win32gui
+
+        if not win32gui.IsWindow(hwnd):
+            return None, (UIAOperationStatus.TARGET_UNAVAILABLE, f"Window HWND {hwnd} does not exist")
+
+        proc_name = self.get_process_name(hwnd)
+        title = win32gui.GetWindowText(hwnd) or ""
+        cls = win32gui.GetClassName(hwnd) or ""
+        if _is_secure_desktop_window(hwnd, title, cls, proc_name):
+            return None, (UIAOperationStatus.ACCESS_DENIED, "Target is a protected/secure desktop window")
+
+        effective_depth = min(max(1, int(max_depth)), MAX_TREE_DEPTH)
+        uia_vtbl = ctypes.cast(self._p_uia, POINTER(POINTER(c_void_p))).contents
+        elem_from_hwnd = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.ElementFromHandle]
+        )
+        get_walker = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.get_ControlViewWalker]
+        )
+
+        p_walker = c_void_p()
+        acquired: List[c_void_p] = []
+        try:
+            p_root = c_void_p()
+            hr = elem_from_hwnd(self._p_uia, c_void_p(hwnd), byref(p_root))
+            if com_defs.hr_failed(hr) or not p_root.value:
+                return None, (UIAOperationStatus.TARGET_UNAVAILABLE, f"ElementFromHandle failed hr={hex(hr & 0xFFFFFFFF)}")
+            acquired.append(p_root)
+
+            hr_w = get_walker(self._p_uia, byref(p_walker))
+            if com_defs.hr_failed(hr_w) or not p_walker.value:
+                return None, (UIAOperationStatus.FAILED, f"get_ControlViewWalker failed hr={hex(hr_w & 0xFFFFFFFF)}")
+
+            w_vtbl = ctypes.cast(p_walker, POINTER(POINTER(c_void_p))).contents
+            first_child = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+                w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetFirstChildElement]
+            )
+            next_sibling = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+                w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetNextSiblingElement]
+            )
+
+            elements: List[Dict[str, Any]] = []
+            try:
+                elements.append(self._read_element_info_and_runtime_id(p_root, hwnd, 0))
+            except Exception:
+                pass
+
+            bfs: List[Tuple[c_void_p, int]] = [(p_root, 0)]
+            while bfs and len(elements) < MAX_ELEMENTS:
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return None, abort
+                curr, depth = bfs.pop(0)
+                if depth >= effective_depth:
+                    continue
+                p_child = c_void_p()
+                hr_c = first_child(p_walker, curr, byref(p_child))
+                while not com_defs.hr_failed(hr_c) and p_child.value and len(elements) < MAX_ELEMENTS:
+                    abort = self.check_abort(cancel_handle, cancel_flag)
+                    if abort:
+                        acquired.append(p_child)
+                        return None, abort
+                    acquired.append(p_child)
+                    try:
+                        elements.append(self._read_element_info_and_runtime_id(p_child, hwnd, depth + 1))
+                        bfs.append((p_child, depth + 1))
+                    except Exception:
+                        pass
+                    p_next = c_void_p()
+                    hr_c = next_sibling(p_walker, p_child, byref(p_next))
+                    p_child = p_next
+                if p_child.value and p_child not in acquired:
+                    acquired.append(p_child)
+
+            return {
+                "hwnd": int(hwnd),
+                "process_name": proc_name,
+                "element_count": len(elements),
+                "elements": elements[:MAX_ELEMENTS],
+                "is_untrusted": True,
+                "provenance": {
+                    "source": "uia_worker",
+                    "hwnd": int(hwnd),
+                    "process_name": proc_name,
+                    "is_untrusted": True,
+                    "timestamp": time.time(),
+                },
+            }, None
+        finally:
+            for ptr in reversed(acquired):
+                com_defs.release_com(ptr)
+            if p_walker.value:
+                com_defs.release_com(p_walker)
+
+    def resolve_element_once(
+        self,
+        hwnd: int,
+        locator: UIALocator,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[c_void_p], Optional[Dict[str, Any]], Optional[Tuple[UIAOperationStatus, str]]]:
+        """Single BFS walk resolving exactly one element. Caller owns returned p_elem."""
+        import win32gui
+
+        if not win32gui.IsWindow(hwnd):
+            return None, None, (UIAOperationStatus.TARGET_UNAVAILABLE, f"Window HWND {hwnd} does not exist")
+        if locator.hwnd is not None and locator.hwnd != hwnd:
+            return None, None, (UIAOperationStatus.ACCESS_DENIED, "Cross-window locator hwnd mismatch")
+
+        proc_name = self.get_process_name(hwnd)
+        title = win32gui.GetWindowText(hwnd) or ""
+        cls = win32gui.GetClassName(hwnd) or ""
+        if _is_secure_desktop_window(hwnd, title, cls, proc_name):
+            return None, None, (UIAOperationStatus.ACCESS_DENIED, "Target is a protected/secure desktop window")
+
+        if locator.expected_window_title and locator.expected_window_title not in title:
+            return None, None, (
+                UIAOperationStatus.TARGET_UNAVAILABLE,
+                "Window title changed; expected_window_title mismatch",
+            )
+
+        uia_vtbl = ctypes.cast(self._p_uia, POINTER(POINTER(c_void_p))).contents
+        elem_from_hwnd = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.ElementFromHandle]
+        )
+        get_walker = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.get_ControlViewWalker]
+        )
+
+        p_walker = c_void_p()
+        acquired: List[c_void_p] = []
+        chosen_elem: Optional[c_void_p] = None
+        try:
+            p_root = c_void_p()
+            hr = elem_from_hwnd(self._p_uia, c_void_p(hwnd), byref(p_root))
+            if com_defs.hr_failed(hr) or not p_root.value:
+                return None, None, (UIAOperationStatus.TARGET_UNAVAILABLE, f"ElementFromHandle failed hr={hex(hr & 0xFFFFFFFF)}")
+            acquired.append(p_root)
+
+            hr_w = get_walker(self._p_uia, byref(p_walker))
+            if com_defs.hr_failed(hr_w) or not p_walker.value:
+                return None, None, (UIAOperationStatus.FAILED, f"get_ControlViewWalker failed hr={hex(hr_w & 0xFFFFFFFF)}")
+
+            w_vtbl = ctypes.cast(p_walker, POINTER(POINTER(c_void_p))).contents
+            first_child = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+                w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetFirstChildElement]
+            )
+            next_sibling = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+                w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetNextSiblingElement]
+            )
+
+            matches: List[Tuple[c_void_p, Dict[str, Any]]] = []
+            visited = 0
+
+            try:
+                root_info = self._read_element_info_and_runtime_id(p_root, hwnd, 0)
+                visited += 1
+                if self._matches_locator(root_info, locator):
+                    matches.append((p_root, root_info))
+            except Exception:
+                pass
+
+            bfs: List[Tuple[c_void_p, int]] = [(p_root, 0)]
+            while bfs and visited < MAX_ELEMENTS:
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return None, None, abort
+                curr, depth = bfs.pop(0)
+                if depth >= MAX_TREE_DEPTH:
+                    continue
+                p_child = c_void_p()
+                hr_c = first_child(p_walker, curr, byref(p_child))
+                while not com_defs.hr_failed(hr_c) and p_child.value and visited < MAX_ELEMENTS:
+                    abort = self.check_abort(cancel_handle, cancel_flag)
+                    if abort:
+                        acquired.append(p_child)
+                        return None, None, abort
+                    acquired.append(p_child)
+                    visited += 1
+                    try:
+                        info = self._read_element_info_and_runtime_id(p_child, hwnd, depth + 1)
+                        if self._matches_locator(info, locator):
+                            matches.append((p_child, info))
+                        bfs.append((p_child, depth + 1))
+                    except Exception:
+                        pass
+                    p_next = c_void_p()
+                    hr_c = next_sibling(p_walker, p_child, byref(p_next))
+                    p_child = p_next
+                if p_child.value and p_child not in acquired:
+                    acquired.append(p_child)
+
+            if not matches:
+                return None, None, (UIAOperationStatus.ELEMENT_NOT_FOUND, f"No element matched locator in hwnd={hwnd}")
+
+            try:
+                chosen_idx = locator.select_unique_match(len(matches))
+            except Exception as exc:
+                return None, None, (UIAOperationStatus.AMBIGUOUS_ELEMENT, str(exc))
+
+            chosen_elem, chosen_info = matches[chosen_idx]
+            return chosen_elem, chosen_info, None
+        finally:
+            for ptr in reversed(acquired):
+                if chosen_elem is not None and ptr is chosen_elem:
+                    continue
+                com_defs.release_com(ptr)
+            if p_walker.value:
+                com_defs.release_com(p_walker)
+
+    def execute_set_focus(self, p_elem: c_void_p, elem_info: Dict[str, Any]) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        set_focus = ctypes.WINFUNCTYPE(c_long, c_void_p)(vtbl[com_defs.IUIAutomationElementVtbl.SetFocus])
+        hr = set_focus(p_elem)
+        if com_defs.hr_failed(hr):
+            status = (
+                UIAOperationStatus.STALE_ELEMENT
+                if com_defs.is_stale_hresult(hr)
+                else UIAOperationStatus.FAILED
+            )
+            return status, hr, f"SetFocus failed: hr={hex(hr & 0xFFFFFFFF)}", None
+
+        # Post-op state verification
+        has_focus = self._probe.probe_property(p_elem, com_defs.UIA_HasKeyboardFocusPropertyId)
+        verified = {
+            "operation": "set_focus",
+            "has_keyboard_focus": bool(has_focus) if has_focus is not None else True,
+            "runtime_id": elem_info.get("runtime_id", []),
+        }
+        return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+
+    def execute_invoke(self, p_elem: c_void_p, elem_info: Dict[str, Any]) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        get_pat = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.GetCurrentPattern]
+        )
+        p_pat = c_void_p()
+        try:
+            hr = get_pat(p_elem, com_defs.UIA_InvokePatternId, byref(p_pat))
+            if com_defs.hr_failed(hr) or not p_pat.value:
+                if com_defs.is_stale_hresult(hr):
+                    return UIAOperationStatus.STALE_ELEMENT, hr, f"Element stale: hr={hex(hr & 0xFFFFFFFF)}", None
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, hr, "InvokePattern not supported", None
+
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            invoke_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationInvokePatternVtbl.Invoke]
+            )
+            hr_inv = invoke_fn(p_pat)
+            if com_defs.hr_failed(hr_inv):
+                u_hr = com_defs.hr_to_uint32(hr_inv)
+                if com_defs.is_stale_hresult(hr_inv):
+                    status = UIAOperationStatus.STALE_ELEMENT
+                elif u_hr == com_defs.E_ACCESSDENIED:
+                    status = UIAOperationStatus.ACCESS_DENIED
+                else:
+                    status = UIAOperationStatus.FAILED
+                return status, hr_inv, f"Invoke failed: hr={hex(u_hr)}", None
+
+            # Post-op check (element may disappear after closing dialog/button — handle gracefully)
+            still_enabled = self._probe.probe_property(p_elem, com_defs.UIA_IsEnabledPropertyId)
+            verified = {
+                "operation": "invoke_element",
+                "invoked": True,
+                "post_is_enabled": still_enabled,
+                "runtime_id": elem_info.get("runtime_id", []),
+            }
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            if p_pat.value:
+                com_defs.release_com(p_pat)
+
+    def execute_set_value(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        value: str,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        if elem_info.get("is_password"):
+            return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Cannot set value on password control", None
+
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        get_pat = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.GetCurrentPattern]
+        )
+        oleaut32 = ctypes.windll.oleaut32
+        oleaut32.SysAllocString.argtypes = [c_wchar_p]
+        oleaut32.SysAllocString.restype = c_void_p
+        oleaut32.SysFreeString.argtypes = [c_void_p]
+
+        p_pat = c_void_p()
+        bstr_val = None
+        try:
+            hr = get_pat(p_elem, com_defs.UIA_ValuePatternId, byref(p_pat))
+            if com_defs.hr_failed(hr) or not p_pat.value:
+                if com_defs.is_stale_hresult(hr):
+                    return UIAOperationStatus.STALE_ELEMENT, hr, f"Element stale: hr={hex(hr & 0xFFFFFFFF)}", None
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, hr, "ValuePattern not supported", None
+
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            is_ro_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                pat_vtbl[com_defs.IUIAutomationValuePatternVtbl.get_CurrentIsReadOnly]
+            )
+            ro_flag = c_int(0)
+            if not com_defs.hr_failed(is_ro_fn(p_pat, byref(ro_flag))) and ro_flag.value:
+                return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Target element ValuePattern is read-only", None
+
+            bstr_val = oleaut32.SysAllocString(str(value))
+            if not bstr_val:
+                return UIAOperationStatus.FAILED, com_defs.E_FAIL, "SysAllocString returned NULL", None
+
+            set_val_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationValuePatternVtbl.SetValue]
+            )
+            hr_set = set_val_fn(p_pat, c_void_p(bstr_val))
+            if com_defs.hr_failed(hr_set):
+                u_hr = com_defs.hr_to_uint32(hr_set)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_set) else UIAOperationStatus.FAILED
+                return status, hr_set, f"SetValue failed: hr={hex(u_hr)}", None
+
+            # Post-op state verification via ValuePattern::get_CurrentValue
+            get_val_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+                pat_vtbl[com_defs.IUIAutomationValuePatternVtbl.get_CurrentValue]
+            )
+            readback = com_defs.read_bstr_call(get_val_fn, p_pat)
+            expected = str(value)
+            matched = readback == expected
+            verified = {
+                "operation": "set_value",
+                "value_matched": matched,
+                "readback_sha256": hashlib.sha256(readback.encode("utf-8")).hexdigest()[:16],
+                "readback_len": len(readback),
+                "expected_len": len(expected),
+                "runtime_id": elem_info.get("runtime_id", []),
+            }
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            if bstr_val:
+                oleaut32.SysFreeString(c_void_p(bstr_val))
+            if p_pat.value:
+                com_defs.release_com(p_pat)
+
+
+# ---------------------------------------------------------------------------
+# UIAWorkerProcess
+# ---------------------------------------------------------------------------
+
+class UIAWorkerProcess:
+    """Dedicated MTA UIA Worker Process controller."""
+
+    def __init__(
+        self,
+        *,
+        pipe_name: str,
+        estop_event_name: str,
+        nonce: str,
+        parent_pid: int,
+        expected_desktop: Optional[str] = None,
+    ) -> None:
+        self._pipe_name = pipe_name
+        self._estop_event_name = estop_event_name
+        self._nonce = nonce
+        self._parent_pid = int(parent_pid)
+        self._expected_desktop = expected_desktop
+
+        self._pipe_handle: Optional[int] = None
+        self._estop_handle: Optional[int] = None
+        self._send_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
+        self._abort_io_event: Optional[int] = None
+
+        self._request_queue: queue.Queue[Optional[Tuple[str, Dict[str, Any]]]] = queue.Queue(maxsize=10)
+        self._op_lock = threading.Lock()
+        self._cancel_flags: Dict[str, threading.Event] = {}
+        self._permit_events: Dict[str, Tuple[threading.Event, Dict[str, bool]]] = {}
+
+        self._com_executor: Optional[_MTACOMExecutor] = None
+        self._com_ready = threading.Event()
+        self._com_init_error: Optional[str] = None
+        self._env_info: Dict[str, Any] = {}
+
+    def _send(self, msg_type: MessageType, payload: Dict[str, Any], msg_id: Optional[str] = None) -> None:
+        if self._pipe_handle is None:
+            return
+        with self._send_lock:
+            write_pipe_frame(self._pipe_handle, msg_type, payload, msg_id=msg_id)
+
+    def _open_event_readonly(self, event_name: str) -> Optional[int]:
+        if not event_name:
+            return None
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, c_wchar_p]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        h = kernel32.OpenEventW(EVENT_SYNCHRONIZE, False, event_name)
+        return int(h) if h else None
+
+    def _close_win_handle(self, h: Optional[int]) -> None:
+        if h:
+            try:
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(int(h)))
+            except Exception:
+                pass
+
+    def _connect_and_handshake(self) -> None:
+        import win32con
+        import win32event
+        import win32file
+
+        self._abort_io_event = int(win32event.CreateEvent(None, True, False, None).Detach())
+        self._estop_handle = self._open_event_readonly(self._estop_event_name)
+        if not self._estop_handle:
+            raise RuntimeError(f"Failed to open EmergencyStop event read-only: {self._estop_event_name}")
+
+        handle = win32file.CreateFile(
+            self._pipe_name,
+            win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+            0,
+            None,
+            win32con.OPEN_EXISTING,
+            win32con.FILE_FLAG_OVERLAPPED,
+            None,
+        )
+        self._pipe_handle = int(handle.Detach())
+
+        # Verify authoritative server PID via Win32 GetNamedPipeServerProcessId
+        server_pid = wintypes.ULONG(0)
+        ok = ctypes.windll.kernel32.GetNamedPipeServerProcessId(
+            wintypes.HANDLE(self._pipe_handle), byref(server_pid)
+        )
+        if not ok or int(server_pid.value) != self._parent_pid:
+            raise RuntimeError(
+                f"Pipe server PID mismatch: got {server_pid.value}, expected {self._parent_pid}"
+            )
+
+        self._send(
+            MessageType.HANDSHAKE,
+            {
+                "nonce": self._nonce,
+                "worker_pid": os.getpid(),
+                "session_id": self._env_info["session_id"],
+                "desktop": f"{self._env_info['window_station']}\\{self._env_info['desktop']}",
+                "integrity_rid": self._env_info["integrity_rid"],
+            },
+        )
+
+        ack = read_pipe_frame(self._pipe_handle, timeout_ms=5000, abort_event=self._abort_io_event)
+        if ack["type"] != MessageType.HANDSHAKE_ACK.value or not ack["payload"].get("accepted"):
+            raise RuntimeError(f"Parent rejected worker handshake: {ack}")
+
+    def _com_thread_main(self) -> None:
+        executor = _MTACOMExecutor(estop_event_handle=self._estop_handle)
+        self._com_executor = executor
+        try:
+            executor.init_com()
+        except Exception as exc:
+            self._com_init_error = str(exc)
+            self._com_ready.set()
+            return
+        self._com_ready.set()
+
+        try:
+            while not self._shutdown_event.is_set():
+                try:
+                    item = self._request_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                msg_id, req_payload = item
+                self._execute_single_request(executor, msg_id, req_payload)
+        finally:
+            executor.uninit_com()
+
+    def _send_result(
+        self,
+        *,
+        request_id: str,
+        operation_id: str,
+        status: UIAOperationStatus,
+        may_have_mutated: bool,
+        requires_reinspection: bool = False,
+        element_info: Optional[Dict[str, Any]] = None,
+        error_code: Optional[int] = None,
+        error_message: Optional[str] = None,
+        last_known_state: Optional[str] = None,
+        verified_state: Optional[Dict[str, Any]] = None,
+        execution_ms: float = 0.0,
+    ) -> None:
+        if element_info is not None:
+            element_info = dict(element_info)
+            element_info["is_untrusted"] = True
+        payload = {
+            "request_id": request_id,
+            "operation_id": operation_id,
+            "status": status.value,
+            "may_have_mutated": bool(may_have_mutated),
+            "requires_reinspection": bool(requires_reinspection),
+            "element_info": element_info,
+            "error_code": error_code,
+            "error_message": error_message,
+            "last_known_state": last_known_state,
+            "verified_state": verified_state,
+            "execution_ms": round(execution_ms, 3),
+        }
+        try:
+            self._send(MessageType.RESULT, payload)
+        except Exception:
+            pass
+
+    def _execute_single_request(
+        self,
+        executor: _MTACOMExecutor,
+        msg_id: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        t0 = time.perf_counter()
+        req_dict = payload.get("request", {})
+        requires_permit = bool(payload.get("requires_permit", False))
+        cancel_event_name = str(payload.get("cancel_event_name") or "")
+
+        try:
+            req = UIAOperationRequest.from_dict(req_dict)
+        except Exception as exc:
+            self._send_result(
+                request_id=str(req_dict.get("request_id", "unknown")),
+                operation_id=str(req_dict.get("operation_id", "unknown")),
+                status=UIAOperationStatus.FAILED,
+                may_have_mutated=False,
+                error_message=f"Invalid request schema: {exc}",
+                last_known_state="RECEIVED",
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            return
+
+        cancel_handle = self._open_event_readonly(cancel_event_name) if cancel_event_name else None
+        with self._op_lock:
+            cancel_flag = self._cancel_flags.setdefault(req.request_id, threading.Event())
+            permit_event = threading.Event()
+            permit_box: Dict[str, bool] = {"granted": False}
+            self._permit_events[req.request_id] = (permit_event, permit_box)
+
+        p_elem: Optional[c_void_p] = None
+        try:
+            abort = executor.check_abort(cancel_handle, cancel_flag)
+            if abort:
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=abort[0],
+                    may_have_mutated=False,
+                    error_message=abort[1],
+                    last_known_state="RECEIVED",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            op = req.operation_type
+            args = dict(req.arguments or {})
+
+            if op == "discover_windows":
+                max_count = min(int(args.get("max_count", MAX_WINDOWS_TO_DISCOVER)), MAX_WINDOWS_TO_DISCOVER)
+                windows, abort_err = executor.discover_windows(
+                    max_count=max_count,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if abort_err:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=abort_err[0],
+                        may_have_mutated=False,
+                        error_message=abort_err[1],
+                        last_known_state="RECEIVED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=UIAOperationStatus.SUCCESS,
+                    may_have_mutated=False,
+                    verified_state={"operation": "discover_windows", "windows": windows or [], "count": len(windows or [])},
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            target_hwnd = req.locator.hwnd
+            if target_hwnd is None:
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=UIAOperationStatus.FAILED,
+                    may_have_mutated=False,
+                    error_message=f"Operation '{op}' requires locator.hwnd",
+                    last_known_state="RECEIVED",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "inspect_window":
+                max_depth = int(args.get("max_depth", 5))
+                tree, err = executor.inspect_window(
+                    target_hwnd,
+                    max_depth=max_depth,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if err:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=err[0],
+                        may_have_mutated=False,
+                        error_message=err[1],
+                        last_known_state="RECEIVED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=UIAOperationStatus.SUCCESS,
+                    may_have_mutated=False,
+                    verified_state={"operation": "inspect_window", "tree": tree},
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            # Single-walk resolution for inspect_element / set_focus / invoke_element / set_value
+            p_elem, elem_info, err = executor.resolve_element_once(
+                target_hwnd,
+                req.locator,
+                cancel_handle=cancel_handle,
+                cancel_flag=cancel_flag,
+            )
+            if err or p_elem is None or elem_info is None:
+                status, msg = err if err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "Element not found")
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    error_message=msg,
+                    last_known_state="RECEIVED",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "inspect_element":
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=UIAOperationStatus.SUCCESS,
+                    may_have_mutated=False,
+                    element_info=elem_info,
+                    verified_state={"operation": "inspect_element", "inspected": True},
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "set_focus":
+                abort = executor.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=abort[0],
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_message=abort[1],
+                        last_known_state="PREPARED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                status, hres, emsg, verified = executor.execute_set_focus(p_elem, elem_info)
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op in ("invoke_element", "set_value"):
+                # Pre-check password and pattern support BEFORE PREPARED
+                if op == "set_value" and elem_info.get("is_password"):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.ACCESS_DENIED,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_ACCESSDENIED,
+                        error_message="Cannot set value on password control",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                required_pat = "InvokePattern" if op == "invoke_element" else "ValuePattern"
+                if required_pat not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message=f"Element does not support {required_pat}",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                if requires_permit:
+                    # Two-phase handshake: report PREPARED and wait for MUTATION_PERMIT
+                    self._send(
+                        MessageType.PREPARED,
+                        {
+                            "request_id": req.request_id,
+                            "operation_id": req.operation_id,
+                            "element_info": elem_info,
+                        },
+                    )
+                    deadline_s = max(0.05, float(req.deadline_ms) / 1000.0)
+                    while not permit_event.is_set():
+                        abort = executor.check_abort(cancel_handle, cancel_flag)
+                        if abort:
+                            self._send_result(
+                                request_id=req.request_id,
+                                operation_id=req.operation_id,
+                                status=abort[0],
+                                may_have_mutated=False,
+                                element_info=elem_info,
+                                error_message=abort[1],
+                                last_known_state="PREPARED",
+                                execution_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            return
+                        if self._shutdown_event.is_set():
+                            self._send_result(
+                                request_id=req.request_id,
+                                operation_id=req.operation_id,
+                                status=UIAOperationStatus.CANCELLED,
+                                may_have_mutated=False,
+                                element_info=elem_info,
+                                error_message="Worker shutting down before permit",
+                                last_known_state="PREPARED",
+                                execution_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            return
+                        if (time.perf_counter() - t0) > deadline_s:
+                            self._send_result(
+                                request_id=req.request_id,
+                                operation_id=req.operation_id,
+                                status=UIAOperationStatus.TIMEOUT,
+                                may_have_mutated=False,
+                                element_info=elem_info,
+                                error_message="Timed out waiting for MUTATION_PERMIT",
+                                last_known_state="PREPARED",
+                                execution_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            return
+                        permit_event.wait(timeout=0.01)
+
+                    if not permit_box.get("granted"):
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=UIAOperationStatus.CANCELLED,
+                            may_have_mutated=False,
+                            element_info=elem_info,
+                            error_message="Mutation permit denied by parent",
+                            last_known_state="PREPARED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+
+                # Final pre-COM abort check (still guaranteed pre-mutation)
+                abort = executor.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=abort[0],
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_message=abort[1],
+                        last_known_state="MUTATION_DISPATCH_ARMED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                if op == "invoke_element":
+                    status, hres, emsg, verified = executor.execute_invoke(p_elem, elem_info)
+                else:
+                    val = str(args.get("value", ""))
+                    status, hres, emsg, verified = executor.execute_set_value(p_elem, elem_info, val)
+
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "COM_RETURNED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            self._send_result(
+                request_id=req.request_id,
+                operation_id=req.operation_id,
+                status=UIAOperationStatus.FAILED,
+                may_have_mutated=False,
+                error_message=f"Unsupported Phase 27B.1 operation '{op}'",
+                last_known_state="VALIDATED",
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except Exception as exc:
+            self._send_result(
+                request_id=req.request_id,
+                operation_id=req.operation_id,
+                status=UIAOperationStatus.FAILED,
+                may_have_mutated=False,
+                error_message=f"Worker COM execution error: {exc}",
+                last_known_state="FAILED",
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        finally:
+            if p_elem is not None:
+                com_defs.release_com(p_elem)
+            self._close_win_handle(cancel_handle)
+            with self._op_lock:
+                self._cancel_flags.pop(req.request_id, None)
+                self._permit_events.pop(req.request_id, None)
+
+    def _sample_self_resources(self) -> Dict[str, Any]:
+        try:
+            import psutil
+
+            proc = psutil.Process(os.getpid())
+            return {
+                "pid": os.getpid(),
+                "memory_mb": round(proc.memory_info().rss / (1024.0 * 1024.0), 2),
+                "handle_count": int(proc.num_handles()) if hasattr(proc, "num_handles") else 0,
+                "ts": time.time(),
+            }
+        except Exception:
+            return {"pid": os.getpid(), "memory_mb": 0.0, "handle_count": 0, "ts": time.time()}
+
+    def run(self) -> int:
+        try:
+            self._env_info = validate_worker_environment(
+                expected_desktop=self._expected_desktop
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[uia_worker] environment check failed: {exc}\n")
+            return int(getattr(exc, "exit_code", EXIT_BOOTSTRAP_ERROR))
+
+        try:
+            self._connect_and_handshake()
+        except Exception as exc:
+            sys.stderr.write(f"[uia_worker] pipe/handshake failed: {exc}\n")
+            return EXIT_PIPE_AUTH_FAILED
+
+        com_thread = threading.Thread(target=self._com_thread_main, name="uia_worker_mta", daemon=True)
+        com_thread.start()
+        self._com_ready.wait(timeout=5.0)
+        if self._com_init_error:
+            try:
+                self._send(MessageType.ERROR, {"error": self._com_init_error})
+            except Exception:
+                pass
+            return EXIT_COM_INIT_FAILED
+
+        try:
+            while not self._shutdown_event.is_set():
+                try:
+                    msg = read_pipe_frame(self._pipe_handle, timeout_ms=None, abort_event=self._abort_io_event)
+                except (EOFError, InterruptedError, OSError):
+                    break
+                except ProtocolError as exc:
+                    try:
+                        self._send(MessageType.ERROR, {"error": str(exc)})
+                    except Exception:
+                        break
+                    continue
+
+                mtype = msg["type"]
+                payload = msg["payload"]
+                msg_id = msg["msg_id"]
+
+                if mtype == MessageType.HEARTBEAT.value:
+                    self._send(MessageType.HEARTBEAT_ACK, self._sample_self_resources(), msg_id=msg_id)
+
+                elif mtype == MessageType.SHUTDOWN.value:
+                    self._shutdown_event.set()
+                    with self._op_lock:
+                        for ev, box in self._permit_events.values():
+                            box["granted"] = False
+                            ev.set()
+                    try:
+                        self._request_queue.put_nowait(None)
+                    except queue.Full:
+                        pass
+                    break
+
+                elif mtype == MessageType.CANCEL.value:
+                    rid = str(payload.get("request_id") or "")
+                    with self._op_lock:
+                        flag = self._cancel_flags.setdefault(rid, threading.Event())
+                        flag.set()
+                        if rid in self._permit_events:
+                            ev, box = self._permit_events[rid]
+                            box["granted"] = False
+                            ev.set()
+
+                elif mtype == MessageType.MUTATION_PERMIT.value:
+                    rid = str(payload.get("request_id") or "")
+                    granted = bool(payload.get("granted", False))
+                    with self._op_lock:
+                        entry = self._permit_events.get(rid)
+                        if entry is not None:
+                            ev, box = entry
+                            box["granted"] = granted
+                            ev.set()
+
+                elif mtype == MessageType.EXECUTE.value:
+                    try:
+                        self._request_queue.put_nowait((msg_id, payload))
+                    except queue.Full:
+                        req = payload.get("request", {})
+                        self._send_result(
+                            request_id=str(req.get("request_id", "unknown")),
+                            operation_id=str(req.get("operation_id", "unknown")),
+                            status=UIAOperationStatus.FAILED,
+                            may_have_mutated=False,
+                            error_message="Worker request_queue full (maxsize=10)",
+                            last_known_state="RECEIVED",
+                        )
+        finally:
+            self._shutdown_event.set()
+            try:
+                self._request_queue.put_nowait(None)
+            except Exception:
+                pass
+            com_thread.join(timeout=2.0)
+            self._close_win_handle(self._pipe_handle)
+            self._close_win_handle(self._estop_handle)
+            self._close_win_handle(self._abort_io_event)
+
+        return EXIT_OK
+
+
+def _read_bootstrap_from_handle(handle_int: int) -> Dict[str, Any]:
+    """Read bootstrap config JSON from inherited anonymous pipe handle and close it."""
+    import struct
+    import win32api
+    import win32file
+
+    try:
+        _, len_bytes = win32file.ReadFile(handle_int, 4)
+        if len(len_bytes) != 4:
+            raise RuntimeError("Incomplete bootstrap length header")
+        (nbytes,) = struct.unpack(">I", bytes(len_bytes))
+        if nbytes <= 0 or nbytes > 65536:
+            raise RuntimeError(f"Invalid bootstrap payload length {nbytes}")
+        chunks = bytearray()
+        while len(chunks) < nbytes:
+            _, part = win32file.ReadFile(handle_int, nbytes - len(chunks))
+            if not part:
+                break
+            chunks.extend(part)
+        if len(chunks) != nbytes:
+            raise RuntimeError("Truncated bootstrap payload")
+        return json.loads(bytes(chunks).decode("utf-8"))
+    finally:
+        try:
+            win32api.CloseHandle(handle_int)
+        except Exception:
+            pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="NEMO Phase 27B.1 MTA UIA Worker")
+    parser.add_argument("--bootstrap-handle", type=int, required=True)
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = _read_bootstrap_from_handle(args.bootstrap_handle)
+        worker = UIAWorkerProcess(
+            pipe_name=str(cfg["pipe_name"]),
+            estop_event_name=str(cfg["estop_event_name"]),
+            nonce=str(cfg["nonce"]),
+            parent_pid=int(cfg["parent_pid"]),
+            expected_desktop=cfg.get("expected_desktop"),
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[uia_worker] bootstrap failed: {exc}\n")
+        return EXIT_BOOTSTRAP_ERROR
+
+    return worker.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
