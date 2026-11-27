@@ -67,7 +67,7 @@ from core.uia_worker_supervisor import (
 log = logging.getLogger("nemo.uia_worker_client")
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
-_CONSEQUENTIAL_OPS = frozenset({"invoke_element", "set_value"})
+_CONSEQUENTIAL_OPS = frozenset({"invoke_element", "set_value", "toggle", "set_toggle_state"})
 
 
 def build_current_user_security_attributes(*, inherit: bool = False):
@@ -946,13 +946,37 @@ class UIAWorkerClient:
             req_id_for_fp = auth_context.fp_request_id
         else:
             req_id_for_fp = (request.arguments or {}).get("_fp_request_id")
-        fp = compute_uia_operation_fingerprint(
-            action=request.operation_type,
-            resolved_element=elem_obj,
-            locator=legacy_loc,
-            value=val_str,
-            request_id=str(req_id_for_fp) if req_id_for_fp else None,
-        )
+
+        if request.operation_type in ("toggle", "set_toggle_state"):
+            from core.uia_engine import TogglePatternHandler, parse_toggle_state
+
+            cur_state_raw = element_info.get("toggle_state")
+            if cur_state_raw is None:
+                return (
+                    False,
+                    UIAOperationStatus.FAILED,
+                    "Resolved element missing toggle_state at PREPARED gate",
+                    "",
+                )
+            cur_state = int(cur_state_raw)
+            if request.operation_type == "set_toggle_state":
+                desired_state = parse_toggle_state(request.arguments.get("desired_state"))
+            else:
+                desired_state = 1 if cur_state == 0 else 0
+            fp_elem_info = dict(element_info)
+            if not fp_elem_info.get("process_name"):
+                fp_elem_info["process_name"] = request.locator.process_name or ""
+            fp = TogglePatternHandler.build_confirmation_fingerprint(
+                request, cur_state, desired_state, element_info=fp_elem_info
+            )
+        else:
+            fp = compute_uia_operation_fingerprint(
+                action=request.operation_type,
+                resolved_element=elem_obj,
+                locator=legacy_loc,
+                value=val_str,
+                request_id=str(req_id_for_fp) if req_id_for_fp else None,
+            )
 
         # Custom validator hook (used by UIASkill for legacy + request-id bound fingerprints)
         if confirmation_validator is not None:
