@@ -65,9 +65,12 @@ from core.uia_contracts import (
 )
 from core.uia_engine import (
     PHASE27B1_ALLOWED_OPERATIONS,
+    PHASE27B2_ALLOWED_OPERATIONS,
     ErrorMapper,
+    TogglePatternHandler,
     UIAInteractionEngine,
     legacy_element_from_dict,
+    parse_toggle_state,
 )
 from core.uia_worker_client import UIAWorkerClient
 
@@ -224,7 +227,7 @@ class UIASkill(Skill):
         action = request.action or ""
         if action.startswith("uia::") or action.startswith("uia."):
             return True
-        if action in ("discover_windows", "inspect_window", "inspect_element", "set_focus", "invoke_element", "set_value"):
+        if action in PHASE27B2_ALLOWED_OPERATIONS:
             return True
         return False
 
@@ -290,7 +293,7 @@ class UIASkill(Skill):
         deadline_ms = int(args.get("deadline_ms", 5000))
 
         try:
-            if norm_action not in PHASE27B1_ALLOWED_OPERATIONS:
+            if norm_action not in PHASE27B2_ALLOWED_OPERATIONS:
                 return SkillResponse(
                     success=False,
                     message=f"Unknown UIA action: '{norm_action}'",
@@ -456,7 +459,169 @@ class UIASkill(Skill):
                     latency_s=time.perf_counter() - t_start,
                 )
 
-            elif norm_action in ("invoke_element", "set_value"):
+            elif norm_action in (
+                "scroll_vertical",
+                "scroll_horizontal",
+                "set_scroll_percent",
+                "scroll_into_view",
+                "get_scroll_state",
+            ):
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message=f"{norm_action} requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                op_args: Dict[str, Any] = {}
+                if norm_action in ("scroll_vertical", "scroll_horizontal"):
+                    if "amount" in args:
+                        op_args["amount"] = args["amount"]
+                    elif "direction" in args:
+                        op_args["amount"] = args["direction"]
+                    if "steps" in args:
+                        op_args["steps"] = args["steps"]
+                elif norm_action == "set_scroll_percent":
+                    if "horizontal_percent" in args:
+                        op_args["horizontal_percent"] = args["horizontal_percent"]
+                    if "vertical_percent" in args:
+                        op_args["vertical_percent"] = args["vertical_percent"]
+                audit.log_exec_start(
+                    action=norm_action,
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    norm_action,
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    arguments=op_args,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, norm_action)
+                res = ErrorMapper.to_legacy_payload(result, action=norm_action, hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                audit.log_exec_success(
+                    action=norm_action,
+                    outcome_summary=f"{norm_action}:True",
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Executed {norm_action} in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
+            elif norm_action in ("expand", "collapse", "toggle_expand", "get_expand_state"):
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message=f"{norm_action} requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                audit.log_exec_start(
+                    action=norm_action,
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    norm_action,
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, norm_action)
+                res = ErrorMapper.to_legacy_payload(result, action=norm_action, hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                vs = res.get("verified_state") or {}
+                summary = (
+                    f"{norm_action}_noop:{vs.get('expand_collapse_state')}"
+                    if vs.get("noop")
+                    else f"{norm_action}:{vs.get('expand_collapse_state')}"
+                )
+                audit.log_exec_success(
+                    action=norm_action,
+                    outcome_summary=summary,
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Executed {norm_action} in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
+            elif norm_action == "get_toggle_state":
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message="get_toggle_state requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                audit.log_exec_start(
+                    action="get_toggle_state",
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    "get_toggle_state",
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, "get_toggle_state")
+                res = ErrorMapper.to_legacy_payload(result, action="get_toggle_state", hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                vs = res.get("verified_state") or {}
+                audit.log_exec_success(
+                    action="get_toggle_state",
+                    outcome_summary=f"toggle_state:{vs.get('toggle_state')}",
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Read toggle state in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
+            elif norm_action in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
                 hwnd = args.get("hwnd")
                 if hwnd is None:
                     return SkillResponse(
@@ -471,6 +636,14 @@ class UIASkill(Skill):
                         success=False,
                         message="set_value requires 'value' parameter",
                         data={"error": "missing_value"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                if norm_action == "set_toggle_state" and "desired_state" not in args and "state" not in args:
+                    return SkillResponse(
+                        success=False,
+                        message="set_toggle_state requires 'desired_state' parameter",
+                        data={"error": "missing_desired_state"},
                         skill_name=self.name,
                         latency_s=time.perf_counter() - t_start,
                     )
@@ -606,16 +779,26 @@ class UIASkill(Skill):
         t_start: float,
     ) -> SkillResponse:
         """
-        Execute invoke_element / set_value through UIAInteractionEngine with strict
-        parent-side governance at PREPARED before mutation.
+        Execute consequential UIA actions (invoke_element / set_value / toggle /
+        set_toggle_state) through UIAInteractionEngine with strict parent-side
+        governance at PREPARED before mutation.
         """
-        op_args: Dict[str, Any] = {"value": val_to_set or ""} if norm_action == "set_value" else {}
+        if norm_action == "set_value":
+            op_args: Dict[str, Any] = {"value": val_to_set or ""}
+        elif norm_action == "set_toggle_state":
+            op_args = {
+                "desired_state": args.get("desired_state") if "desired_state" in args else args.get("state")
+            }
+        else:
+            op_args = {}
 
         gate_state: Dict[str, Any] = {
             "needs_confirmation_data": None,
             "security_error": None,
             "fingerprint": "",
             "process_id": None,
+            "current_state": None,
+            "desired_state": None,
         }
 
         def _validate_at_prepared(elem_info: Dict[str, Any], _req: Any) -> Dict[str, Any]:
@@ -638,13 +821,39 @@ class UIASkill(Skill):
                     "reason": "Cannot set value on password control",
                 }
 
-            recomputed_fp = compute_uia_operation_fingerprint(
-                action=norm_action,
-                resolved_element=elem_obj,
-                locator=locator,
-                value=val_to_set,
-                request_id=str(req_id) if req_id else None,
-            )
+            if norm_action in ("toggle", "set_toggle_state"):
+                cur_raw = elem_info.get("toggle_state")
+                if cur_raw is None:
+                    return {
+                        "authorized": False,
+                        "status": UIAOperationStatus.FAILED.value,
+                        "reason": "Resolved element missing toggle_state at PREPARED gate",
+                    }
+                cur_state = int(cur_raw)
+                if norm_action == "set_toggle_state":
+                    desired_state = parse_toggle_state(op_args.get("desired_state"))
+                else:
+                    desired_state = 1 if cur_state == 0 else 0
+                gate_state["current_state"] = cur_state
+                gate_state["desired_state"] = desired_state
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    req_loc = getattr(_req, "locator", None)
+                    fp_elem["process_name"] = getattr(req_loc, "process_name", None) or ""
+                recomputed_fp = TogglePatternHandler.build_confirmation_fingerprint(
+                    _req,
+                    cur_state,
+                    desired_state,
+                    element_info=fp_elem,
+                )
+            else:
+                recomputed_fp = compute_uia_operation_fingerprint(
+                    action=norm_action,
+                    resolved_element=elem_obj,
+                    locator=locator,
+                    value=val_to_set,
+                    request_id=str(req_id) if req_id else None,
+                )
             gate_state["fingerprint"] = recomputed_fp
 
             try:
@@ -685,7 +894,7 @@ class UIASkill(Skill):
                             process_id=pid,
                             hwnd=target_hwnd,
                         )
-                gate_state["needs_confirmation_data"] = {
+                conf_data: Dict[str, Any] = {
                     "needs_confirmation": True,
                     "requires_confirmation": True,
                     "action": norm_action,
@@ -701,6 +910,10 @@ class UIASkill(Skill):
                         f"on window {target_hwnd} (pid {pid}). Confirm?"
                     ),
                 }
+                if gate_state["current_state"] is not None:
+                    conf_data["current_state"] = gate_state["current_state"]
+                    conf_data["desired_state"] = gate_state["desired_state"]
+                gate_state["needs_confirmation_data"] = conf_data
                 return {
                     "authorized": False,
                     "status": UIAOperationStatus.CONFIRMATION_REQUIRED.value,
@@ -802,7 +1015,17 @@ class UIASkill(Skill):
         if result.status == UIAOperationStatus.SUCCESS:
             pid = gate_state["process_id"] or (result.element_info or {}).get("process_id")
             fp = gate_state["fingerprint"]
-            summary_prefix = "invoked" if norm_action == "invoke_element" else "value_set"
+            vs = result.verified_state or {}
+            if norm_action == "invoke_element":
+                summary_prefix, verb = "invoked", "Invoked element"
+            elif norm_action == "set_value":
+                summary_prefix, verb = "value_set", "Set value on element"
+            elif norm_action == "set_toggle_state" and vs.get("noop"):
+                summary_prefix, verb = "set_toggle_state_noop", "Toggle already in desired state on element"
+            elif norm_action == "set_toggle_state":
+                summary_prefix, verb = "toggle_state_set", "Set toggle state on element"
+            else:
+                summary_prefix, verb = "toggled", "Toggled element"
             audit.log_exec_success(
                 action=norm_action,
                 outcome_summary=f"{summary_prefix}:True",
@@ -810,7 +1033,6 @@ class UIASkill(Skill):
                 process_id=pid,
                 fingerprint=fp,
             )
-            verb = "Invoked element" if norm_action == "invoke_element" else "Set value on element"
             return SkillResponse(
                 success=True,
                 message=f"{verb} in window {target_hwnd}",

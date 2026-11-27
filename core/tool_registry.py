@@ -1263,6 +1263,7 @@ def _build_registry() -> ToolRegistry:
         target_hwnd: int,
         loc: Any,
         value: Optional[str] = None,
+        arguments: Optional[Dict[str, Any]] = None,
         kwargs: Dict[str, Any],
     ):
         from core.uia_adapter import (
@@ -1270,8 +1271,13 @@ def _build_registry() -> ToolRegistry:
             UIASecurityError,
             compute_uia_operation_fingerprint,
         )
-        from core.uia_contracts import UIAOperationStatus
-        from core.uia_engine import ErrorMapper, legacy_element_from_dict
+        from core.uia_contracts import UIAOperationRequest, UIAOperationStatus
+        from core.uia_engine import (
+            ErrorMapper,
+            TogglePatternHandler,
+            legacy_element_from_dict,
+            parse_toggle_state,
+        )
 
         engine = _make_uia_engine(kwargs)
         token = kwargs.get("cancellation_token")
@@ -1285,14 +1291,14 @@ def _build_registry() -> ToolRegistry:
         if token is not None and getattr(token, "is_cancelled", lambda: False)():
             from core.uia_adapter import UIACancelledError
             raise UIACancelledError(f"UIA operation '{action}' cancelled")
-        if not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
+        if action != "set_toggle_state" and not (kwargs.get("confirmation_token") or kwargs.get("binding_id")):
             raise PermissionError(
                 f"UIA tool '{action}' requires a valid durable confirmation_token / binding_id"
             )
 
         gate_exc: Dict[str, Optional[Exception]] = {"exc": None}
 
-        def _confirm_at_prepared(elem_info: Dict[str, Any], _req: Any) -> Dict[str, Any]:
+        def _confirm_at_prepared(elem_info: Dict[str, Any], req_obj: Any) -> Dict[str, Any]:
             elem_obj = legacy_element_from_dict(elem_info, fallback_hwnd=target_hwnd)
             if action == "set_value" and elem_obj.is_password:
                 gate_exc["exc"] = UIASecurityError("Cannot set value on password control")
@@ -1301,13 +1307,38 @@ def _build_registry() -> ToolRegistry:
                     "status": UIAOperationStatus.ACCESS_DENIED.value,
                     "reason": "Cannot set value on password control",
                 }
-            recomputed_fp = compute_uia_operation_fingerprint(
-                action=action,
-                resolved_element=elem_obj,
-                locator=loc,
-                value=value,
-                request_id=kwargs.get("request_id"),
-            )
+            if action in ("toggle", "set_toggle_state"):
+                cur_raw = elem_info.get("toggle_state")
+                if cur_raw is None:
+                    gate_exc["exc"] = UIAError("Resolved element missing toggle_state")
+                    return {
+                        "authorized": False,
+                        "status": UIAOperationStatus.FAILED.value,
+                        "reason": "Resolved element missing toggle_state",
+                    }
+                cur_state = int(cur_raw)
+                if action == "set_toggle_state":
+                    raw_d = (arguments or {}).get("desired_state")
+                    desired_state = parse_toggle_state(raw_d)
+                else:
+                    desired_state = 1 if cur_state == 0 else 0
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    fp_elem["process_name"] = getattr(loc, "process_name", None) or ""
+                recomputed_fp = TogglePatternHandler.build_confirmation_fingerprint(
+                    req_obj,
+                    cur_state,
+                    desired_state,
+                    element_info=fp_elem,
+                )
+            else:
+                recomputed_fp = compute_uia_operation_fingerprint(
+                    action=action,
+                    resolved_element=elem_obj,
+                    locator=loc,
+                    value=value,
+                    request_id=kwargs.get("request_id"),
+                )
             try:
                 _require_uia_confirmation(action, target_hwnd, kwargs, recomputed_fp)
                 return {"authorized": True, "fingerprint": recomputed_fp}
@@ -1320,12 +1351,12 @@ def _build_registry() -> ToolRegistry:
                 )
                 return {"authorized": False, "status": status, "reason": str(exc)}
 
-        arguments = {"value": value} if action == "set_value" else {}
+        call_args = dict(arguments) if arguments is not None else ({"value": value} if action == "set_value" else {})
         res = engine.execute_action(
             action,
             hwnd=target_hwnd,
             locator=loc,
-            arguments=arguments,
+            arguments=call_args,
             deadline_ms=deadline_ms,
             cancellation_token=token,
             emergency_stop=estop,
@@ -1352,6 +1383,95 @@ def _build_registry() -> ToolRegistry:
         target_hwnd = int(hwnd)
         loc = UIALocator(hwnd=target_hwnd, automation_id=automation_id, name=name, control_type=control_type, class_name=class_name, index=index)
         return _run_uia_consequential("set_value", target_hwnd=target_hwnd, loc=loc, value=str(value), kwargs=kwargs)
+
+    def _make_locator_from_args(hwnd, automation_id=None, name=None, control_type=None, class_name=None, index=None):
+        from core.uia_adapter import UIALocator
+        if hwnd is None:
+            raise ValueError("hwnd required")
+        target_hwnd = int(hwnd)
+        return target_hwnd, UIALocator(
+            hwnd=target_hwnd,
+            automation_id=automation_id,
+            name=name,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+        )
+
+    def _uia_scroll_vertical_handler(hwnd=None, amount="small_increment", steps=1, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly(
+            "scroll_vertical",
+            hwnd=target_hwnd,
+            locator=loc,
+            arguments={"amount": amount, "steps": int(steps)},
+            **kwargs,
+        )
+
+    def _uia_scroll_horizontal_handler(hwnd=None, amount="small_increment", steps=1, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly(
+            "scroll_horizontal",
+            hwnd=target_hwnd,
+            locator=loc,
+            arguments={"amount": amount, "steps": int(steps)},
+            **kwargs,
+        )
+
+    def _uia_set_scroll_percent_handler(hwnd=None, horizontal_percent=-1.0, vertical_percent=-1.0, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly(
+            "set_scroll_percent",
+            hwnd=target_hwnd,
+            locator=loc,
+            arguments={"horizontal_percent": horizontal_percent, "vertical_percent": vertical_percent},
+            **kwargs,
+        )
+
+    def _uia_scroll_into_view_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("scroll_into_view", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_get_scroll_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("get_scroll_state", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_expand_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("expand", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_collapse_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("collapse", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_toggle_expand_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("toggle_expand", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_get_expand_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("get_expand_state", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_get_toggle_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("get_toggle_state", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _uia_toggle_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_consequential("toggle", target_hwnd=target_hwnd, loc=loc, arguments={}, kwargs=kwargs)
+
+    def _uia_set_toggle_state_handler(hwnd=None, desired_state=None, state=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_val = desired_state if desired_state is not None else state
+        if target_val is None:
+            raise ValueError("desired_state is required for set_toggle_state")
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_consequential(
+            "set_toggle_state",
+            target_hwnd=target_hwnd,
+            loc=loc,
+            arguments={"desired_state": target_val},
+            kwargs=kwargs,
+        )
 
     r.register_tool(ToolDefinition(
         name        = "uia::discover_windows",
@@ -1450,6 +1570,219 @@ def _build_registry() -> ToolRegistry:
         aliases     = ["set uia value", "uia type", "uia edit"],
         tags        = ["uia", "value", "edit", "control"],
         handler     = _uia_set_value_handler,
+    ))
+
+    # ── Phase 27B.2 UIA tools (Scroll, ExpandCollapse, Toggle) ───────────────
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::scroll_vertical",
+        module      = "uia",
+        action      = "scroll_vertical",
+        description = "Scroll a scrollable container vertically by a UIA ScrollAmount.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("amount", "str", required=False, default="small_increment", description="ScrollAmount (large_decrement/small_decrement/no_amount/large_increment/small_increment)"),
+            ParamSpec("steps", "int", required=False, default=1, description="Number of scroll steps (1-50)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["scroll vertical", "scroll down", "scroll up", "uia scroll vertical"],
+        tags        = ["uia", "scroll", "vertical", "navigation"],
+        handler     = _uia_scroll_vertical_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::scroll_horizontal",
+        module      = "uia",
+        action      = "scroll_horizontal",
+        description = "Scroll a scrollable container horizontally by a UIA ScrollAmount.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("amount", "str", required=False, default="small_increment", description="ScrollAmount"),
+            ParamSpec("steps", "int", required=False, default=1, description="Number of scroll steps (1-50)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["scroll horizontal", "scroll left", "scroll right", "uia scroll horizontal"],
+        tags        = ["uia", "scroll", "horizontal", "navigation"],
+        handler     = _uia_scroll_horizontal_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::set_scroll_percent",
+        module      = "uia",
+        action      = "set_scroll_percent",
+        description = "Set absolute horizontal/vertical scroll percentage (0-100 or -1 for NoScroll).",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("horizontal_percent", "float", required=False, default=-1.0, description="Horizontal percent (0-100 or -1)"),
+            ParamSpec("vertical_percent", "float", required=False, default=-1.0, description="Vertical percent (0-100 or -1)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["set scroll percent", "scroll to percent", "uia set scroll percent"],
+        tags        = ["uia", "scroll", "percent", "navigation"],
+        handler     = _uia_set_scroll_percent_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::scroll_into_view",
+        module      = "uia",
+        action      = "scroll_into_view",
+        description = "Scroll an item into its container viewport via UIA ScrollItemPattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["scroll into view", "reveal element", "uia scroll into view"],
+        tags        = ["uia", "scroll", "scroll_item", "viewport"],
+        handler     = _uia_scroll_into_view_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::get_scroll_state",
+        module      = "uia",
+        action      = "get_scroll_state",
+        description = "Read scroll percentages, view sizes, and axis scrollability via UIA ScrollPattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["get scroll state", "scroll state", "uia get scroll state"],
+        tags        = ["uia", "scroll", "read", "state"],
+        handler     = _uia_get_scroll_state_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::expand",
+        module      = "uia",
+        action      = "expand",
+        description = "Expand a collapsible UI control via UIA ExpandCollapsePattern (idempotent).",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["expand control", "uia expand", "open node"],
+        tags        = ["uia", "expand", "tree", "dropdown"],
+        handler     = _uia_expand_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::collapse",
+        module      = "uia",
+        action      = "collapse",
+        description = "Collapse an expandable UI control via UIA ExpandCollapsePattern (idempotent).",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["collapse control", "uia collapse", "close node"],
+        tags        = ["uia", "collapse", "tree", "dropdown"],
+        handler     = _uia_collapse_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::toggle_expand",
+        module      = "uia",
+        action      = "toggle_expand",
+        description = "Toggle expand/collapse state on a UI control via UIA ExpandCollapsePattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["toggle expand", "uia toggle expand"],
+        tags        = ["uia", "expand", "collapse", "toggle"],
+        handler     = _uia_toggle_expand_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::get_expand_state",
+        module      = "uia",
+        action      = "get_expand_state",
+        description = "Read ExpandCollapseState (Collapsed/Expanded/PartiallyExpanded/LeafNode).",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["get expand state", "expand state", "uia get expand state"],
+        tags        = ["uia", "expand", "state", "read"],
+        handler     = _uia_get_expand_state_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::get_toggle_state",
+        module      = "uia",
+        action      = "get_toggle_state",
+        description = "Read ToggleState (Off/On/Indeterminate) via UIA TogglePattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["get toggle state", "checkbox state", "uia get toggle state"],
+        tags        = ["uia", "toggle", "state", "read"],
+        handler     = _uia_get_toggle_state_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::toggle",
+        module      = "uia",
+        action      = "toggle",
+        description = "Toggle a UI control (e.g. checkbox) via UIA TogglePattern. Requires durable confirmation.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["toggle control", "uia toggle", "flip checkbox"],
+        tags        = ["uia", "toggle", "checkbox", "control"],
+        handler     = _uia_toggle_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::set_toggle_state",
+        module      = "uia",
+        action      = "set_toggle_state",
+        description = "Transition a toggleable UI control to desired_state (0=Off, 1=On, 2=Indeterminate). Requires durable confirmation when mutating.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("desired_state", "int", required=True, description="Desired ToggleState (0=Off, 1=On, 2=Indeterminate)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["set toggle state", "set checkbox state", "uia set toggle state"],
+        tags        = ["uia", "toggle", "checkbox", "state"],
+        handler     = _uia_set_toggle_state_handler,
     ))
 
     return r
