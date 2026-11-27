@@ -38,6 +38,58 @@ _FORBIDDEN_IPC_KEYS = frozenset({
     "skill_context",
 })
 
+PHASE27B1_IPC_OPERATIONS = frozenset({
+    "discover_windows",
+    "inspect_window",
+    "inspect_element",
+    "set_focus",
+    "invoke_element",
+    "set_value",
+})
+
+SCROLL_IPC_OPERATIONS = frozenset({
+    "scroll_vertical",
+    "scroll_horizontal",
+    "set_scroll_percent",
+    "scroll_into_view",
+    "get_scroll_state",
+})
+
+EXPAND_COLLAPSE_IPC_OPERATIONS = frozenset({
+    "expand",
+    "collapse",
+    "toggle_expand",
+    "get_expand_state",
+})
+
+TOGGLE_IPC_OPERATIONS = frozenset({
+    "set_toggle_state",
+    "toggle",
+    "get_toggle_state",
+})
+
+ALLOWED_IPC_OPERATIONS = (
+    PHASE27B1_IPC_OPERATIONS
+    | SCROLL_IPC_OPERATIONS
+    | EXPAND_COLLAPSE_IPC_OPERATIONS
+    | TOGGLE_IPC_OPERATIONS
+)
+
+_VALID_SCROLL_AMOUNT_NAMES = frozenset({
+    "large_decrement",
+    "small_decrement",
+    "no_amount",
+    "no_change",
+    "large_increment",
+    "small_increment",
+    "largedecrement",
+    "smalldecrement",
+    "noamount",
+    "nochange",
+    "largeincrement",
+    "smallincrement",
+})
+
 
 class ProtocolError(ValueError):
     """Raised when an IPC frame violates framing, size, or schema constraints."""
@@ -55,6 +107,72 @@ class MessageType(str, Enum):
     CANCEL = "CANCEL"
     SHUTDOWN = "SHUTDOWN"
     ERROR = "ERROR"
+
+
+def _validate_scroll_percent_arg(val: Any, name: str) -> None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ProtocolError(f"Invalid {name} type: {type(val).__name__}")
+    fval = float(val)
+    if fval != -1.0 and not (0.0 <= fval <= 100.0):
+        raise ProtocolError(f"Invalid {name}={fval}: must be 0.0..100.0 or -1.0 (NoScroll)")
+
+
+def validate_execute_payload(payload: Dict[str, Any]) -> None:
+    """Validate EXECUTE frame schema for Phase 27B.1 and 27B.2 operations."""
+    req = payload.get("request")
+    if req is None:
+        return
+    if not isinstance(req, dict):
+        raise ProtocolError("EXECUTE payload 'request' must be a JSON object")
+    if "operation_type" not in req:
+        return
+
+    op = req.get("operation_type")
+    if not isinstance(op, str) or op not in ALLOWED_IPC_OPERATIONS:
+        raise ProtocolError(f"Operation {op!r} is not in ALLOWED_IPC_OPERATIONS")
+
+    args = req.get("arguments")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ProtocolError("EXECUTE request 'arguments' must be a JSON object")
+
+    if op == "set_scroll_percent":
+        if "horizontal_percent" in args and args["horizontal_percent"] is not None:
+            _validate_scroll_percent_arg(args["horizontal_percent"], "horizontal_percent")
+        if "vertical_percent" in args and args["vertical_percent"] is not None:
+            _validate_scroll_percent_arg(args["vertical_percent"], "vertical_percent")
+    elif op in ("scroll_vertical", "scroll_horizontal"):
+        if "amount" in args and args["amount"] is not None:
+            amt = args["amount"]
+            if isinstance(amt, bool):
+                raise ProtocolError("scroll amount cannot be bool")
+            if isinstance(amt, int):
+                if amt not in (0, 1, 2, 3, 4):
+                    raise ProtocolError(f"Invalid ScrollAmount int: {amt}")
+            elif isinstance(amt, str):
+                if amt.strip().lower() not in _VALID_SCROLL_AMOUNT_NAMES:
+                    raise ProtocolError(f"Invalid ScrollAmount name: {amt!r}")
+            else:
+                raise ProtocolError(f"Invalid ScrollAmount type: {type(amt).__name__}")
+        if "steps" in args and args["steps"] is not None:
+            st = args["steps"]
+            if isinstance(st, bool) or not isinstance(st, int) or not (1 <= st <= 20):
+                raise ProtocolError(f"Invalid scroll steps: {st!r} (must be 1..20)")
+    elif op == "set_toggle_state":
+        if "desired_state" not in args:
+            raise ProtocolError("set_toggle_state requires 'desired_state' in arguments")
+        ds = args["desired_state"]
+        if isinstance(ds, bool):
+            raise ProtocolError("desired_state cannot be bool; use ToggleState int 0/1/2")
+        if isinstance(ds, int):
+            if ds not in (0, 1, 2):
+                raise ProtocolError(f"Invalid desired_state {ds}; expected 0, 1, or 2")
+        elif isinstance(ds, str):
+            if ds.strip().lower() not in ("off", "on", "indeterminate"):
+                raise ProtocolError(f"Invalid desired_state {ds!r}")
+        else:
+            raise ProtocolError(f"Invalid desired_state type: {type(ds).__name__}")
 
 
 def _assert_no_forbidden_keys(obj: Any, path: str = "") -> None:
@@ -81,6 +199,8 @@ def build_message(
         msg_type = MessageType(str(msg_type))
     body = dict(payload or {})
     _assert_no_forbidden_keys(body)
+    if msg_type == MessageType.EXECUTE:
+        validate_execute_payload(body)
     return {
         "protocol_version": PROTOCOL_VERSION,
         "type": msg_type.value,
@@ -139,6 +259,8 @@ def decode_frame(raw_payload: bytes) -> Dict[str, Any]:
         raise ProtocolError("IPC frame payload must be a JSON object")
 
     _assert_no_forbidden_keys(payload)
+    if MessageType(str(raw_type)) == MessageType.EXECUTE:
+        validate_execute_payload(payload)
     return obj
 
 

@@ -16,7 +16,8 @@ Prohibition:
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_ulong, c_void_p, wintypes
+from ctypes import POINTER, Structure, byref, c_double, c_int, c_long, c_ubyte, c_ulong, c_void_p, wintypes
+from enum import IntEnum
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from core.uia_adapter import UIA_CONTROL_TYPE_NAMES, UIA_PATTERN_NAMES
@@ -198,6 +199,76 @@ UIA_NativeWindowHandlePropertyId = 30020
 UIA_IsOffscreenPropertyId = 30022
 UIA_ValueValuePropertyId = 30045
 UIA_ValueIsReadOnlyPropertyId = 30046
+UIA_ExpandCollapseExpandCollapseStatePropertyId = 30070
+UIA_ToggleToggleStatePropertyId = 30086
+# Verified directly against UIAutomationCore.dll TypeLib (UIA_PropertyIds enum)
+UIA_ScrollHorizontalScrollPercentPropertyId = 30053
+UIA_ScrollHorizontalViewSizePropertyId = 30054
+UIA_ScrollVerticalScrollPercentPropertyId = 30055
+UIA_ScrollVerticalViewSizePropertyId = 30056
+UIA_ScrollHorizontallyScrollablePropertyId = 30057
+UIA_ScrollVerticallyScrollablePropertyId = 30058
+
+# ScrollPattern sentinel when an axis is not scrolled (UIAutomationClient.h)
+UIA_ScrollPatternNoScroll = -1.0
+
+
+# ---------------------------------------------------------------------------
+# UIA Pattern Enums (verified against UIAutomationClient TypeLib v1.0)
+# ---------------------------------------------------------------------------
+
+class ScrollAmount(IntEnum):
+    """
+    Windows UIA ScrollAmount enum.
+    Source: UIAutomationCore.dll / UIAutomationClient TypeLib v1.0
+    ({944DE083-8FB8-45CF-BCB7-C477ACB2F897}).
+    Note: NoScroll (-1) is the sentinel used by SetScrollPercent / NEMO args.
+    """
+
+    NoScroll = -1
+    NO_SCROLL = -1
+    LargeDecrement = 0
+    LARGE_DECREMENT = 0
+    SmallDecrement = 1
+    SMALL_DECREMENT = 1
+    NoAmount = 2
+    NoChange = 2
+    NO_AMOUNT = 2
+    NO_CHANGE = 2
+    LargeIncrement = 3
+    LARGE_INCREMENT = 3
+    SmallIncrement = 4
+    SMALL_INCREMENT = 4
+
+
+class ExpandCollapseState(IntEnum):
+    """
+    Windows UIA ExpandCollapseState enum.
+    Source: UIAutomationCore.dll / UIAutomationClient TypeLib v1.0.
+    """
+
+    Collapsed = 0
+    COLLAPSED = 0
+    Expanded = 1
+    EXPANDED = 1
+    PartiallyExpanded = 2
+    PARTIALLY_EXPANDED = 2
+    LeafNode = 3
+    LEAF_NODE = 3
+
+
+class ToggleState(IntEnum):
+    """
+    Windows UIA ToggleState enum.
+    Source: UIAutomationCore.dll / UIAutomationClient TypeLib v1.0.
+    """
+
+    Off = 0
+    OFF = 0
+    On = 1
+    ON = 1
+    Indeterminate = 2
+    INDETERMINATE = 2
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +398,11 @@ class IUIAutomationElementVtbl:
     get_CurrentNativeWindowHandle = 36
     get_CurrentItemType = 37
     get_CurrentIsOffscreen = 38
+    get_CurrentOrientation = 39
+    get_CurrentFrameworkId = 40
+    get_CurrentIsRequiredForForm = 41
+    get_CurrentItemStatus = 42
+    get_CurrentBoundingRectangle = 43
 
 
 class IUIAutomationInvokePatternVtbl:
@@ -339,6 +415,71 @@ class IUIAutomationValuePatternVtbl:
     get_CurrentIsReadOnly = 5
     get_CachedValue = 6
     get_CachedIsReadOnly = 7
+
+
+class IUIAutomationScrollPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationScrollPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {88F4D42A-E881-459D-A77C-73BBBB7E02DC}, inherits IUnknown 0..2).
+    """
+
+    Scroll = 3
+    SetScrollPercent = 4
+    get_CurrentHorizontalScrollPercent = 5
+    get_CurrentVerticalScrollPercent = 6
+    get_CurrentHorizontalViewSize = 7
+    get_CurrentVerticalViewSize = 8
+    get_CurrentHorizontallyScrollable = 9
+    get_CurrentVerticallyScrollable = 10
+    get_CachedHorizontalScrollPercent = 11
+    get_CachedVerticalScrollPercent = 12
+    get_CachedHorizontalViewSize = 13
+    get_CachedVerticalViewSize = 14
+    get_CachedHorizontallyScrollable = 15
+    get_CachedVerticallyScrollable = 16
+    # SDK convenience aliases matching spec names
+    get_HorizontalScrollPercent = 5
+    get_VerticalScrollPercent = 6
+    get_HorizontalViewSize = 7
+    get_VerticalViewSize = 8
+    get_HorizontallyScrollable = 9
+    get_VerticallyScrollable = 10
+
+
+class IUIAutomationScrollItemPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationScrollItemPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {B488300F-D015-4F19-9C29-BB595E3645EF}, inherits IUnknown 0..2).
+    """
+
+    ScrollIntoView = 3
+
+
+class IUIAutomationExpandCollapsePatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationExpandCollapsePattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {619BE086-1F4E-4EE4-BAFA-210128738730}, inherits IUnknown 0..2).
+    """
+
+    Expand = 3
+    Collapse = 4
+    get_CurrentExpandCollapseState = 5
+    get_CachedExpandCollapseState = 6
+
+
+class IUIAutomationTogglePatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationTogglePattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70}, inherits IUnknown 0..2).
+    """
+
+    Toggle = 3
+    get_CurrentToggleState = 4
+    get_CachedToggleState = 5
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +603,43 @@ def read_safearray_int32(psa: c_void_p, destroy: bool = True) -> List[int]:
                 pass
 
 
+def read_safearray_double(psa: c_void_p, destroy: bool = True) -> List[float]:
+    """Read a 1-D COM SAFEARRAY of VT_R8 values (e.g. BoundingRectangle) into list[float]."""
+    if not psa or not getattr(psa, "value", None):
+        return []
+    oleaut32 = ctypes.windll.oleaut32
+    oleaut32.SafeArrayGetLBound.argtypes = [c_void_p, ctypes.c_uint, POINTER(c_long)]
+    oleaut32.SafeArrayGetLBound.restype = c_long
+    oleaut32.SafeArrayGetUBound.argtypes = [c_void_p, ctypes.c_uint, POINTER(c_long)]
+    oleaut32.SafeArrayGetUBound.restype = c_long
+    oleaut32.SafeArrayGetElement.argtypes = [c_void_p, POINTER(c_long), c_void_p]
+    oleaut32.SafeArrayGetElement.restype = c_long
+    oleaut32.SafeArrayDestroy.argtypes = [c_void_p]
+    oleaut32.SafeArrayDestroy.restype = c_long
+
+    out: List[float] = []
+    try:
+        lb = c_long(0)
+        ub = c_long(-1)
+        if hr_failed(oleaut32.SafeArrayGetLBound(psa, 1, byref(lb))):
+            return []
+        if hr_failed(oleaut32.SafeArrayGetUBound(psa, 1, byref(ub))):
+            return []
+        for idx in range(lb.value, ub.value + 1):
+            c_idx = c_long(idx)
+            val = c_double(0.0)
+            hr = oleaut32.SafeArrayGetElement(psa, byref(c_idx), byref(val))
+            if not hr_failed(hr):
+                out.append(float(val.value))
+        return out
+    finally:
+        if destroy and getattr(psa, "value", None):
+            try:
+                oleaut32.SafeArrayDestroy(psa)
+            except Exception:
+                pass
+
+
 def variant_to_python(var: VARIANT) -> Any:
     """Decode common UIA VARIANT types into JSON-safe Python primitives."""
     vt = int(var.vt)
@@ -486,6 +664,10 @@ def variant_to_python(var: VARIANT) -> Any:
     if vt == (VT_ARRAY | VT_I4) or vt == (VT_ARRAY | VT_INT):
         if var.payload.parray:
             return read_safearray_int32(c_void_p(var.payload.parray), destroy=False)
+        return []
+    if vt == (VT_ARRAY | VT_R8):
+        if var.payload.parray:
+            return read_safearray_double(c_void_p(var.payload.parray), destroy=False)
         return []
     return None
 
@@ -656,3 +838,80 @@ class UIACapabilityProbe:
                 oleaut32.VariantClear(byref(var))
             except Exception:
                 pass
+
+    def probe_scroll_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe ScrollPattern / ScrollItemPattern support and current scroll metrics."""
+        pats = self.probe_patterns(
+            element_ptr,
+            [UIAPatternType.SCROLL, UIAPatternType.SCROLL_ITEM],
+            verify_qi=True,
+        )
+        supported = bool(pats.get(UIAPatternType.SCROLL, False))
+        scroll_item_supported = bool(pats.get(UIAPatternType.SCROLL_ITEM, False))
+        if not supported:
+            return {
+                "supported": False,
+                "scroll_item_supported": scroll_item_supported,
+                "horizontally_scrollable": False,
+                "vertically_scrollable": False,
+                "horizontal_scroll_percent": None,
+                "vertical_scroll_percent": None,
+                "horizontal_view_size": None,
+                "vertical_view_size": None,
+            }
+        return {
+            "supported": True,
+            "scroll_item_supported": scroll_item_supported,
+            "horizontally_scrollable": bool(
+                self.probe_property(element_ptr, UIA_ScrollHorizontallyScrollablePropertyId) or False
+            ),
+            "vertically_scrollable": bool(
+                self.probe_property(element_ptr, UIA_ScrollVerticallyScrollablePropertyId) or False
+            ),
+            "horizontal_scroll_percent": self.probe_property(
+                element_ptr, UIA_ScrollHorizontalScrollPercentPropertyId
+            ),
+            "vertical_scroll_percent": self.probe_property(
+                element_ptr, UIA_ScrollVerticalScrollPercentPropertyId
+            ),
+            "horizontal_view_size": self.probe_property(
+                element_ptr, UIA_ScrollHorizontalViewSizePropertyId
+            ),
+            "vertical_view_size": self.probe_property(
+                element_ptr, UIA_ScrollVerticalViewSizePropertyId
+            ),
+        }
+
+    def probe_scroll_item_pattern(self, element_ptr: Any) -> bool:
+        """Probe whether `element_ptr` supports ScrollItemPattern."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.SCROLL_ITEM], verify_qi=True)
+        return bool(pats.get(UIAPatternType.SCROLL_ITEM, False))
+
+    def probe_expand_collapse_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe ExpandCollapsePattern support and current ExpandCollapseState."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.EXPAND_COLLAPSE], verify_qi=True)
+        supported = bool(pats.get(UIAPatternType.EXPAND_COLLAPSE, False))
+        state = (
+            self.probe_property(element_ptr, UIA_ExpandCollapseExpandCollapseStatePropertyId)
+            if supported
+            else None
+        )
+        return {
+            "supported": supported,
+            "expand_collapse_state": int(state) if state is not None else None,
+            "is_leaf_node": state == int(ExpandCollapseState.LeafNode),
+        }
+
+    def probe_toggle_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe TogglePattern support and current ToggleState."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.TOGGLE], verify_qi=True)
+        supported = bool(pats.get(UIAPatternType.TOGGLE, False))
+        state = (
+            self.probe_property(element_ptr, UIA_ToggleToggleStatePropertyId)
+            if supported
+            else None
+        )
+        return {
+            "supported": supported,
+            "toggle_state": int(state) if state is not None else None,
+        }

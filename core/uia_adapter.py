@@ -50,14 +50,26 @@ OPERATION_TIMEOUT_MS: int = 5000  # Expected max time per operation for responsi
 
 # Operation Risk Classification
 UIA_OPERATION_RISK: Dict[str, str] = {
-    "discover_windows": "read_only",
-    "inspect_window":   "read_only",
-    "inspect_element":  "read_only",
-    "set_focus":        "low_risk",
-    "expand_collapse":  "low_risk",
-    "select_item":      "medium_risk",
-    "invoke_element":   "consequential",   # requires confirmation
-    "set_value":        "consequential",   # requires confirmation
+    "discover_windows":   "read_only",
+    "inspect_window":     "read_only",
+    "inspect_element":    "read_only",
+    "get_scroll_state":   "read_only",
+    "get_expand_state":   "read_only",
+    "get_toggle_state":   "read_only",
+    "set_focus":          "low_risk",
+    "scroll_vertical":    "low_risk",
+    "scroll_horizontal":  "low_risk",
+    "set_scroll_percent": "low_risk",
+    "scroll_into_view":   "low_risk",
+    "expand":             "low_risk",
+    "collapse":           "low_risk",
+    "toggle_expand":      "low_risk",
+    "expand_collapse":    "low_risk",
+    "select_item":        "medium_risk",
+    "invoke_element":     "consequential",   # requires confirmation
+    "set_value":          "consequential",   # requires confirmation
+    "toggle":             "consequential",   # requires confirmation
+    "set_toggle_state":   "consequential",   # requires confirmation
 }
 
 # Control Type IDs (UIA standard) -> String names
@@ -1458,7 +1470,7 @@ class UIAAdapter:
         val = None if is_pwd else (
             element.value[:MAX_PROPERTY_LENGTH] if element.value is not None else None
         )
-        return UIAElementInfo(
+        sanitized = UIAElementInfo(
             control_type=element.control_type[:MAX_PROPERTY_LENGTH],
             name=element.name[:MAX_PROPERTY_LENGTH],
             automation_id=element.automation_id[:MAX_PROPERTY_LENGTH],
@@ -1473,6 +1485,18 @@ class UIAAdapter:
             depth=element.depth,
             is_stale=getattr(element, "is_stale", False),
         )
+        for extra_attr in (
+            "horizontally_scrollable",
+            "vertically_scrollable",
+            "horizontal_scroll_percent",
+            "vertical_scroll_percent",
+            "expand_collapse_state",
+            "toggle_state",
+            "process_name",
+        ):
+            if extra_attr in getattr(element, "__dict__", {}):
+                object.__setattr__(sanitized, extra_attr, element.__dict__[extra_attr])
+        return sanitized
 
     def _filter_elements(self, elements: list[UIAElementInfo], locator: UIALocator) -> list[UIAElementInfo]:
         """Filter element list strictly by locator criteria."""

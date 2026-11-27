@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_ulong, c_void_p, c_wchar_p, create_unicode_buffer, wintypes
+from ctypes import POINTER, Structure, byref, c_double, c_int, c_long, c_ubyte, c_ulong, c_void_p, c_wchar_p, create_unicode_buffer, wintypes
 import hashlib
 import json
 import os
@@ -387,6 +387,66 @@ class _MTACOMExecutor:
             return None, abort
         return windows[:max_count], None
 
+    def _read_locator_probe_info(
+        self,
+        p_elem: c_void_p,
+        hwnd: int,
+        depth: int,
+        *,
+        read_runtime_id: bool = False,
+    ) -> Dict[str, Any]:
+        """Lightweight locator-only COM read used during BFS before full pattern enrichment."""
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        get_pid = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentProcessId]
+        )
+        get_ctype = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentControlType]
+        )
+        get_name = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentName]
+        )
+        get_autoid = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentAutomationId]
+        )
+        get_cls = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.get_CurrentClassName]
+        )
+
+        pid = c_int(0)
+        hr_pid = get_pid(p_elem, byref(pid))
+        if com_defs.is_stale_hresult(hr_pid):
+            raise RuntimeError(f"STALE:{hex(hr_pid & 0xFFFFFFFF)}")
+
+        ctype = c_int(0)
+        get_ctype(p_elem, byref(ctype))
+        ctype_str = UIA_CONTROL_TYPE_NAMES.get(ctype.value, f"Custom_{ctype.value}")
+        name = com_defs.read_bstr_call(get_name, p_elem)[:MAX_PROPERTY_LENGTH]
+        auto_id = com_defs.read_bstr_call(get_autoid, p_elem)[:MAX_PROPERTY_LENGTH]
+        cls_name = com_defs.read_bstr_call(get_cls, p_elem)[:MAX_PROPERTY_LENGTH]
+
+        runtime_id: List[int] = []
+        if read_runtime_id:
+            get_runtime_id = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+                vtbl[com_defs.IUIAutomationElementVtbl.GetRuntimeId]
+            )
+            psa_rid = c_void_p()
+            hr_rid = get_runtime_id(p_elem, byref(psa_rid))
+            if not com_defs.hr_failed(hr_rid) and psa_rid.value:
+                runtime_id = com_defs.read_safearray_int32(psa_rid, destroy=True)
+
+        return {
+            "control_type": ctype_str,
+            "control_type_id": int(ctype.value),
+            "name": name,
+            "automation_id": auto_id,
+            "class_name": cls_name,
+            "hwnd": int(hwnd),
+            "process_id": int(pid.value),
+            "depth": int(depth),
+            "runtime_id": runtime_id,
+        }
+
     def _read_element_info_and_runtime_id(
         self,
         p_elem: c_void_p,
@@ -462,7 +522,10 @@ class _MTACOMExecutor:
             [
                 UIAPatternType.INVOKE,
                 UIAPatternType.VALUE,
+                UIAPatternType.SCROLL,
+                UIAPatternType.SCROLL_ITEM,
                 UIAPatternType.EXPAND_COLLAPSE,
+                UIAPatternType.TOGGLE,
             ],
             verify_qi=False,
         )
@@ -471,8 +534,14 @@ class _MTACOMExecutor:
             patterns.append("InvokePattern")
         if probed.get(UIAPatternType.VALUE):
             patterns.append("ValuePattern")
+        if probed.get(UIAPatternType.SCROLL):
+            patterns.append("ScrollPattern")
+        if probed.get(UIAPatternType.SCROLL_ITEM):
+            patterns.append("ScrollItemPattern")
         if probed.get(UIAPatternType.EXPAND_COLLAPSE):
             patterns.append("ExpandCollapsePattern")
+        if probed.get(UIAPatternType.TOGGLE):
+            patterns.append("TogglePattern")
 
         val_str: Optional[str] = None
         if probed.get(UIAPatternType.VALUE) and not is_password_val:
@@ -480,7 +549,34 @@ class _MTACOMExecutor:
             if val_raw is not None:
                 val_str = str(val_raw)[:MAX_PROPERTY_LENGTH]
 
-        return {
+        extra: Dict[str, Any] = {}
+        if probed.get(UIAPatternType.EXPAND_COLLAPSE):
+            ec_state = self._probe.probe_property(
+                p_elem, com_defs.UIA_ExpandCollapseExpandCollapseStatePropertyId
+            )
+            if ec_state is not None:
+                extra["expand_collapse_state"] = int(ec_state)
+        if probed.get(UIAPatternType.TOGGLE):
+            tog_state = self._probe.probe_property(
+                p_elem, com_defs.UIA_ToggleToggleStatePropertyId
+            )
+            if tog_state is not None:
+                extra["toggle_state"] = int(tog_state)
+        if probed.get(UIAPatternType.SCROLL):
+            h_sc = self._probe.probe_property(p_elem, com_defs.UIA_ScrollHorizontallyScrollablePropertyId)
+            v_sc = self._probe.probe_property(p_elem, com_defs.UIA_ScrollVerticallyScrollablePropertyId)
+            h_pct = self._probe.probe_property(p_elem, com_defs.UIA_ScrollHorizontalScrollPercentPropertyId)
+            v_pct = self._probe.probe_property(p_elem, com_defs.UIA_ScrollVerticalScrollPercentPropertyId)
+            if isinstance(h_sc, (bool, int)):
+                extra["horizontally_scrollable"] = bool(h_sc)
+            if isinstance(v_sc, (bool, int)):
+                extra["vertically_scrollable"] = bool(v_sc)
+            if isinstance(h_pct, (int, float)) and not isinstance(h_pct, bool):
+                extra["horizontal_scroll_percent"] = float(h_pct)
+            if isinstance(v_pct, (int, float)) and not isinstance(v_pct, bool):
+                extra["vertical_scroll_percent"] = float(v_pct)
+
+        info_dict: Dict[str, Any] = {
             "control_type": ctype_str,
             "control_type_id": int(ctype.value),
             "name": name,
@@ -499,6 +595,8 @@ class _MTACOMExecutor:
             "is_stale": False,
             "is_untrusted": True,
         }
+        info_dict.update(extra)
+        return info_dict
 
     @staticmethod
     def _matches_locator(elem: Dict[str, Any], locator: UIALocator) -> bool:
@@ -682,10 +780,12 @@ class _MTACOMExecutor:
             matches: List[Tuple[c_void_p, Dict[str, Any]]] = []
             visited = 0
 
+            need_rid = locator.runtime_id is not None
             try:
-                root_info = self._read_element_info_and_runtime_id(p_root, hwnd, 0)
+                root_basic = self._read_locator_probe_info(p_root, hwnd, 0, read_runtime_id=need_rid)
                 visited += 1
-                if self._matches_locator(root_info, locator):
+                if self._matches_locator(root_basic, locator):
+                    root_info = self._read_element_info_and_runtime_id(p_root, hwnd, 0)
                     matches.append((p_root, root_info))
             except Exception:
                 pass
@@ -708,8 +808,11 @@ class _MTACOMExecutor:
                     acquired.append(p_child)
                     visited += 1
                     try:
-                        info = self._read_element_info_and_runtime_id(p_child, hwnd, depth + 1)
-                        if self._matches_locator(info, locator):
+                        basic = self._read_locator_probe_info(
+                            p_child, hwnd, depth + 1, read_runtime_id=need_rid
+                        )
+                        if self._matches_locator(basic, locator):
+                            info = self._read_element_info_and_runtime_id(p_child, hwnd, depth + 1)
                             matches.append((p_child, info))
                         bfs.append((p_child, depth + 1))
                     except Exception:
@@ -728,6 +831,7 @@ class _MTACOMExecutor:
                 )
 
             chosen_elem, chosen_info = chosen
+            chosen_info["process_name"] = proc_name
             return chosen_elem, chosen_info, None
         finally:
             for ptr in reversed(acquired):
@@ -868,6 +972,448 @@ class _MTACOMExecutor:
                 oleaut32.SysFreeString(c_void_p(bstr_val))
             if p_pat.value:
                 com_defs.release_com(p_pat)
+
+    def _get_pattern(
+        self,
+        p_elem: c_void_p,
+        pattern_id: int,
+        pattern_name: str,
+    ) -> Tuple[Optional[c_void_p], Optional[Tuple[UIAOperationStatus, Optional[int], str]]]:
+        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        get_pat = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, POINTER(c_void_p))(
+            vtbl[com_defs.IUIAutomationElementVtbl.GetCurrentPattern]
+        )
+        p_pat = c_void_p()
+        hr = get_pat(p_elem, c_int(pattern_id), byref(p_pat))
+        if com_defs.hr_failed(hr) or not p_pat.value:
+            if p_pat.value:
+                com_defs.release_com(p_pat)
+            if com_defs.is_stale_hresult(hr):
+                return None, (UIAOperationStatus.STALE_ELEMENT, hr, f"Element stale: hr={hex(hr & 0xFFFFFFFF)}")
+            return None, (UIAOperationStatus.UNSUPPORTED_PATTERN, hr, f"{pattern_name} not supported")
+        return p_pat, None
+
+    @staticmethod
+    def _read_scroll_metrics(p_pat: c_void_p) -> Dict[str, Any]:
+        pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+        get_h_pct = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_double))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentHorizontalScrollPercent]
+        )
+        get_v_pct = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_double))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentVerticalScrollPercent]
+        )
+        get_h_view = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_double))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentHorizontalViewSize]
+        )
+        get_v_view = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_double))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentVerticalViewSize]
+        )
+        get_h_sc = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentHorizontallyScrollable]
+        )
+        get_v_sc = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+            pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.get_CurrentVerticallyScrollable]
+        )
+
+        h_pct, v_pct = c_double(com_defs.UIA_ScrollPatternNoScroll), c_double(com_defs.UIA_ScrollPatternNoScroll)
+        h_view, v_view = c_double(100.0), c_double(100.0)
+        h_sc, v_sc = c_int(0), c_int(0)
+        get_h_pct(p_pat, byref(h_pct))
+        get_v_pct(p_pat, byref(v_pct))
+        get_h_view(p_pat, byref(h_view))
+        get_v_view(p_pat, byref(v_view))
+        get_h_sc(p_pat, byref(h_sc))
+        get_v_sc(p_pat, byref(v_sc))
+        return {
+            "horizontal_scroll_percent": round(float(h_pct.value), 4),
+            "vertical_scroll_percent": round(float(v_pct.value), 4),
+            "horizontal_view_size": round(float(h_view.value), 4),
+            "vertical_view_size": round(float(v_view.value), 4),
+            "horizontally_scrollable": bool(h_sc.value),
+            "vertically_scrollable": bool(v_sc.value),
+        }
+
+    def execute_get_scroll_state(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_ScrollPatternId, "ScrollPattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            metrics = self._read_scroll_metrics(p_pat)
+            metrics["operation"] = "get_scroll_state"
+            metrics["runtime_id"] = elem_info.get("runtime_id", [])
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, metrics
+        finally:
+            com_defs.release_com(p_pat)
+
+    def execute_scroll(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        *,
+        op: str,
+        horizontal_amount: int,
+        vertical_amount: int,
+        steps: int = 1,
+        require_horizontal: bool = False,
+        require_vertical: bool = False,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_ScrollPatternId, "ScrollPattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            pre = self._read_scroll_metrics(p_pat)
+            if require_vertical and not pre["vertically_scrollable"]:
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "Element is not vertically scrollable", None
+            if require_horizontal and not pre["horizontally_scrollable"]:
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "Element is not horizontally scrollable", None
+
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            scroll_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, c_int)(
+                pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.Scroll]
+            )
+            step_count = max(1, min(int(steps), 50))
+            for _ in range(step_count):
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return abort[0], None, abort[1], None
+                hr = scroll_fn(p_pat, c_int(horizontal_amount), c_int(vertical_amount))
+                if com_defs.hr_failed(hr):
+                    u_hr = com_defs.hr_to_uint32(hr)
+                    status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr) else UIAOperationStatus.FAILED
+                    return status, hr, f"Scroll failed: hr={hex(u_hr)}", None
+
+            post = self._read_scroll_metrics(p_pat)
+            verified = dict(post)
+            verified.update({
+                "operation": op,
+                "pre_horizontal_percent": pre["horizontal_scroll_percent"],
+                "pre_vertical_percent": pre["vertical_scroll_percent"],
+                "scrolled": True,
+                "steps": step_count,
+                "runtime_id": elem_info.get("runtime_id", []),
+            })
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_pat)
+
+    def execute_set_scroll_percent(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        *,
+        horizontal_percent: float,
+        vertical_percent: float,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_ScrollPatternId, "ScrollPattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            pre = self._read_scroll_metrics(p_pat)
+            if horizontal_percent != com_defs.UIA_ScrollPatternNoScroll and not pre["horizontally_scrollable"]:
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "Element is not horizontally scrollable", None
+            if vertical_percent != com_defs.UIA_ScrollPatternNoScroll and not pre["vertically_scrollable"]:
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "Element is not vertically scrollable", None
+
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            set_pct_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, c_double, c_double)(
+                pat_vtbl[com_defs.IUIAutomationScrollPatternVtbl.SetScrollPercent]
+            )
+            hr = set_pct_fn(p_pat, c_double(horizontal_percent), c_double(vertical_percent))
+            if com_defs.hr_failed(hr):
+                u_hr = com_defs.hr_to_uint32(hr)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr) else UIAOperationStatus.FAILED
+                return status, hr, f"SetScrollPercent failed: hr={hex(u_hr)}", None
+
+            post = self._read_scroll_metrics(p_pat)
+            tol_ok = True
+            if horizontal_percent != com_defs.UIA_ScrollPatternNoScroll:
+                if abs(post["horizontal_scroll_percent"] - horizontal_percent) > 2.0:
+                    tol_ok = False
+            if vertical_percent != com_defs.UIA_ScrollPatternNoScroll:
+                if abs(post["vertical_scroll_percent"] - vertical_percent) > 2.0:
+                    tol_ok = False
+
+            verified = dict(post)
+            verified.update({
+                "operation": "set_scroll_percent",
+                "requested_horizontal_percent": float(horizontal_percent),
+                "requested_vertical_percent": float(vertical_percent),
+                "within_tolerance": tol_ok,
+                "pre_horizontal_percent": pre["horizontal_scroll_percent"],
+                "pre_vertical_percent": pre["vertical_scroll_percent"],
+                "runtime_id": elem_info.get("runtime_id", []),
+            })
+            if not tol_ok:
+                return (
+                    UIAOperationStatus.FAILED,
+                    com_defs.E_FAIL,
+                    (
+                        f"SetScrollPercent out of +/-2% tolerance: requested=({horizontal_percent}, {vertical_percent}), "
+                        f"actual=({post['horizontal_scroll_percent']}, {post['vertical_scroll_percent']})"
+                    ),
+                    verified,
+                )
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_pat)
+
+    def execute_scroll_into_view(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_ScrollItemPatternId, "ScrollItemPattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            pre_offscreen = self._probe.probe_property(p_elem, com_defs.UIA_IsOffscreenPropertyId)
+            pre_rect = self._probe.probe_property(p_elem, com_defs.UIA_BoundingRectanglePropertyId)
+
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            siv_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationScrollItemPatternVtbl.ScrollIntoView]
+            )
+            hr = siv_fn(p_pat)
+            if com_defs.hr_failed(hr):
+                u_hr = com_defs.hr_to_uint32(hr)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr) else UIAOperationStatus.FAILED
+                return status, hr, f"ScrollIntoView failed: hr={hex(u_hr)}", None
+
+            post_offscreen = self._probe.probe_property(p_elem, com_defs.UIA_IsOffscreenPropertyId)
+            post_rect = self._probe.probe_property(p_elem, com_defs.UIA_BoundingRectanglePropertyId)
+            in_viewport = post_offscreen is False or (
+                isinstance(post_rect, list) and len(post_rect) == 4 and post_rect[2] > 0 and post_rect[3] > 0
+            )
+            verified = {
+                "operation": "scroll_into_view",
+                "scrolled_into_view": True,
+                "is_offscreen": bool(post_offscreen) if post_offscreen is not None else False,
+                "pre_is_offscreen": bool(pre_offscreen) if pre_offscreen is not None else None,
+                "bounding_rectangle": post_rect,
+                "pre_bounding_rectangle": pre_rect,
+                "in_viewport": bool(in_viewport),
+                "runtime_id": elem_info.get("runtime_id", []),
+            }
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_pat)
+
+    def execute_expand_collapse(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        op: str,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_ExpandCollapsePatternId, "ExpandCollapsePattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            get_state_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                pat_vtbl[com_defs.IUIAutomationExpandCollapsePatternVtbl.get_CurrentExpandCollapseState]
+            )
+            expand_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationExpandCollapsePatternVtbl.Expand]
+            )
+            collapse_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationExpandCollapsePatternVtbl.Collapse]
+            )
+
+            cur_state = c_int(-1)
+            hr_st = get_state_fn(p_pat, byref(cur_state))
+            if com_defs.hr_failed(hr_st):
+                u_hr = com_defs.hr_to_uint32(hr_st)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_st) else UIAOperationStatus.FAILED
+                return status, hr_st, f"get_CurrentExpandCollapseState failed: hr={hex(u_hr)}", None
+
+            pre_val = int(cur_state.value)
+            state_names = {0: "Collapsed", 1: "Expanded", 2: "PartiallyExpanded", 3: "LeafNode"}
+
+            if op == "get_expand_state":
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, {
+                    "operation": "get_expand_state",
+                    "expand_collapse_state": pre_val,
+                    "state_name": state_names.get(pre_val, str(pre_val)),
+                    "is_leaf_node": pre_val == int(com_defs.ExpandCollapseState.LEAF_NODE),
+                    "runtime_id": elem_info.get("runtime_id", []),
+                }
+
+            if pre_val == int(com_defs.ExpandCollapseState.LEAF_NODE):
+                return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "Element is a LeafNode and cannot expand or collapse", None
+
+            if op == "expand" and pre_val == int(com_defs.ExpandCollapseState.EXPANDED):
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, {
+                    "operation": "expand",
+                    "expand_collapse_state": pre_val,
+                    "pre_expand_collapse_state": pre_val,
+                    "state_name": "Expanded",
+                    "noop": True,
+                    "already_in_state": True,
+                    "runtime_id": elem_info.get("runtime_id", []),
+                }
+            if op == "collapse" and pre_val == int(com_defs.ExpandCollapseState.COLLAPSED):
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, {
+                    "operation": "collapse",
+                    "expand_collapse_state": pre_val,
+                    "pre_expand_collapse_state": pre_val,
+                    "state_name": "Collapsed",
+                    "noop": True,
+                    "already_in_state": True,
+                    "runtime_id": elem_info.get("runtime_id", []),
+                }
+
+            do_expand = (op == "expand") or (op == "toggle_expand" and pre_val == int(com_defs.ExpandCollapseState.COLLAPSED))
+            hr_op = expand_fn(p_pat) if do_expand else collapse_fn(p_pat)
+            if com_defs.hr_failed(hr_op):
+                u_hr = com_defs.hr_to_uint32(hr_op)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_op) else UIAOperationStatus.FAILED
+                return status, hr_op, f"{'Expand' if do_expand else 'Collapse'} failed: hr={hex(u_hr)}", None
+
+            post_c = c_int(-1)
+            hr_post = get_state_fn(p_pat, byref(post_c))
+            if com_defs.hr_failed(hr_post):
+                return UIAOperationStatus.FAILED, hr_post, f"Post-op state read failed: hr={hex(com_defs.hr_to_uint32(hr_post))}", None
+            post_val = int(post_c.value)
+
+            ok = (
+                post_val in (int(com_defs.ExpandCollapseState.EXPANDED), int(com_defs.ExpandCollapseState.PARTIALLY_EXPANDED))
+                if do_expand
+                else post_val == int(com_defs.ExpandCollapseState.COLLAPSED)
+            )
+            verified = {
+                "operation": op,
+                "expand_collapse_state": post_val,
+                "pre_expand_collapse_state": pre_val,
+                "state_name": state_names.get(post_val, str(post_val)),
+                "noop": False,
+                "already_in_state": False,
+                "runtime_id": elem_info.get("runtime_id", []),
+            }
+            if not ok:
+                return UIAOperationStatus.FAILED, com_defs.E_FAIL, f"Post-op ExpandCollapseState {post_val} did not match expected state", verified
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_pat)
+
+    def execute_toggle(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        op: str,
+        *,
+        desired_state: Optional[int] = None,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_TogglePatternId, "TogglePattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+        try:
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            get_state_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                pat_vtbl[com_defs.IUIAutomationTogglePatternVtbl.get_CurrentToggleState]
+            )
+            toggle_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationTogglePatternVtbl.Toggle]
+            )
+            state_names = {0: "Off", 1: "On", 2: "Indeterminate"}
+
+            cur_c = c_int(-1)
+            hr_st = get_state_fn(p_pat, byref(cur_c))
+            if com_defs.hr_failed(hr_st):
+                u_hr = com_defs.hr_to_uint32(hr_st)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_st) else UIAOperationStatus.FAILED
+                return status, hr_st, f"get_CurrentToggleState failed: hr={hex(u_hr)}", None
+            pre_val = int(cur_c.value)
+
+            if op == "get_toggle_state":
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, {
+                    "operation": "get_toggle_state",
+                    "toggle_state": pre_val,
+                    "state_name": state_names.get(pre_val, str(pre_val)),
+                    "runtime_id": elem_info.get("runtime_id", []),
+                }
+
+            if op == "set_toggle_state":
+                assert desired_state is not None
+                if pre_val == int(desired_state):
+                    return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, {
+                        "operation": "set_toggle_state",
+                        "toggle_state": pre_val,
+                        "pre_toggle_state": pre_val,
+                        "desired_state": int(desired_state),
+                        "state_name": state_names.get(pre_val, str(pre_val)),
+                        "noop": True,
+                        "already_in_state": True,
+                        "toggles_executed": 0,
+                        "runtime_id": elem_info.get("runtime_id", []),
+                    }
+
+                post_val = pre_val
+                toggles_done = 0
+                for _ in range(2):
+                    hr_t = toggle_fn(p_pat)
+                    if com_defs.hr_failed(hr_t):
+                        u_hr = com_defs.hr_to_uint32(hr_t)
+                        status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_t) else UIAOperationStatus.FAILED
+                        return status, hr_t, f"Toggle failed: hr={hex(u_hr)}", None
+                    toggles_done += 1
+                    post_c = c_int(-1)
+                    hr_p = get_state_fn(p_pat, byref(post_c))
+                    if com_defs.hr_failed(hr_p):
+                        return UIAOperationStatus.FAILED, hr_p, f"Post-toggle state read failed: hr={hex(com_defs.hr_to_uint32(hr_p))}", None
+                    post_val = int(post_c.value)
+                    if post_val == int(desired_state):
+                        break
+
+                verified = {
+                    "operation": "set_toggle_state",
+                    "toggle_state": post_val,
+                    "pre_toggle_state": pre_val,
+                    "desired_state": int(desired_state),
+                    "state_name": state_names.get(post_val, str(post_val)),
+                    "noop": False,
+                    "already_in_state": False,
+                    "toggles_executed": toggles_done,
+                    "runtime_id": elem_info.get("runtime_id", []),
+                }
+                if post_val != int(desired_state):
+                    return (
+                        UIAOperationStatus.FAILED,
+                        com_defs.E_FAIL,
+                        f"Toggle state {post_val} did not reach desired state {desired_state} after {toggles_done} toggles",
+                        verified,
+                    )
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+
+            # op == "toggle"
+            hr_t = toggle_fn(p_pat)
+            if com_defs.hr_failed(hr_t):
+                u_hr = com_defs.hr_to_uint32(hr_t)
+                status = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_t) else UIAOperationStatus.FAILED
+                return status, hr_t, f"Toggle failed: hr={hex(u_hr)}", None
+            post_c = c_int(-1)
+            hr_p = get_state_fn(p_pat, byref(post_c))
+            if com_defs.hr_failed(hr_p):
+                return UIAOperationStatus.FAILED, hr_p, f"Post-toggle state read failed: hr={hex(com_defs.hr_to_uint32(hr_p))}", None
+            post_val = int(post_c.value)
+            verified = {
+                "operation": "toggle",
+                "toggle_state": post_val,
+                "pre_toggle_state": pre_val,
+                "state_name": state_names.get(post_val, str(post_val)),
+                "toggles_executed": 1,
+                "runtime_id": elem_info.get("runtime_id", []),
+            }
+            if post_val == pre_val:
+                return UIAOperationStatus.FAILED, com_defs.E_FAIL, f"Toggle state remained {post_val} after Toggle()", verified
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_pat)
 
 
 # ---------------------------------------------------------------------------
@@ -1156,7 +1702,7 @@ class UIAWorkerProcess:
                 )
                 return
 
-            # Single-walk resolution for inspect_element / set_focus / invoke_element / set_value
+            # Single-walk resolution for element-targeted operations
             p_elem, elem_info, err = executor.resolve_element_once(
                 target_hwnd,
                 req.locator,
@@ -1217,8 +1763,200 @@ class UIAWorkerProcess:
                 )
                 return
 
-            if op in ("invoke_element", "set_value"):
-                # Pre-check password and pattern support BEFORE PREPARED
+            if op in (
+                "scroll_vertical",
+                "scroll_horizontal",
+                "set_scroll_percent",
+                "scroll_into_view",
+                "get_scroll_state",
+            ):
+                req_pat = "ScrollItemPattern" if op == "scroll_into_view" else "ScrollPattern"
+                if req_pat not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message=f"Element does not support {req_pat}",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                if op != "get_scroll_state":
+                    abort = executor.check_abort(cancel_handle, cancel_flag)
+                    if abort:
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=abort[0],
+                            may_have_mutated=False,
+                            element_info=elem_info,
+                            error_message=abort[1],
+                            last_known_state="PREPARED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+
+                if op == "get_scroll_state":
+                    status, hres, emsg, verified = executor.execute_get_scroll_state(p_elem, elem_info)
+                elif op == "scroll_into_view":
+                    status, hres, emsg, verified = executor.execute_scroll_into_view(p_elem, elem_info)
+                elif op == "set_scroll_percent":
+                    h_pct = float(args.get("horizontal_percent", com_defs.UIA_ScrollPatternNoScroll))
+                    v_pct = float(args.get("vertical_percent", com_defs.UIA_ScrollPatternNoScroll))
+                    status, hres, emsg, verified = executor.execute_set_scroll_percent(
+                        p_elem,
+                        elem_info,
+                        horizontal_percent=h_pct,
+                        vertical_percent=v_pct,
+                    )
+                else:
+                    raw_amt = args.get("amount", args.get("direction", int(com_defs.ScrollAmount.SMALL_INCREMENT)))
+                    if isinstance(raw_amt, int) and not isinstance(raw_amt, bool):
+                        amt_int = int(raw_amt)
+                    else:
+                        from core.uia_engine import parse_scroll_amount
+
+                        amt_int = int(parse_scroll_amount(raw_amt, default=com_defs.ScrollAmount.SMALL_INCREMENT))
+                    steps = int(args.get("steps", 1))
+                    if op == "scroll_vertical":
+                        status, hres, emsg, verified = executor.execute_scroll(
+                            p_elem,
+                            elem_info,
+                            op=op,
+                            horizontal_amount=int(com_defs.ScrollAmount.NO_AMOUNT),
+                            vertical_amount=amt_int,
+                            steps=steps,
+                            require_vertical=True,
+                            cancel_handle=cancel_handle,
+                            cancel_flag=cancel_flag,
+                        )
+                    else:
+                        status, hres, emsg, verified = executor.execute_scroll(
+                            p_elem,
+                            elem_info,
+                            op=op,
+                            horizontal_amount=amt_int,
+                            vertical_amount=int(com_defs.ScrollAmount.NO_AMOUNT),
+                            steps=steps,
+                            require_horizontal=True,
+                            cancel_handle=cancel_handle,
+                            cancel_flag=cancel_flag,
+                        )
+
+                mutated = bool(op != "get_scroll_state" and status == UIAOperationStatus.SUCCESS)
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=mutated,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op in ("expand", "collapse", "toggle_expand", "get_expand_state"):
+                if "ExpandCollapsePattern" not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message="Element does not support ExpandCollapsePattern",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                if op != "get_expand_state" and elem_info.get("expand_collapse_state") == int(com_defs.ExpandCollapseState.LEAF_NODE):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message="Element is a LeafNode and cannot expand or collapse",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+
+                if op != "get_expand_state":
+                    abort = executor.check_abort(cancel_handle, cancel_flag)
+                    if abort:
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=abort[0],
+                            may_have_mutated=False,
+                            element_info=elem_info,
+                            error_message=abort[1],
+                            last_known_state="PREPARED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+
+                status, hres, emsg, verified = executor.execute_expand_collapse(p_elem, elem_info, op)
+                mutated = bool(
+                    op != "get_expand_state"
+                    and status == UIAOperationStatus.SUCCESS
+                    and not bool((verified or {}).get("noop"))
+                )
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=mutated,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "get_toggle_state":
+                if "TogglePattern" not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message="Element does not support TogglePattern",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                status, hres, emsg, verified = executor.execute_toggle(p_elem, elem_info, "get_toggle_state")
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
+                # Pre-check password, pattern support, and no-op BEFORE PREPARED
                 if op == "set_value" and elem_info.get("is_password"):
                     self._send_result(
                         request_id=req.request_id,
@@ -1233,7 +1971,12 @@ class UIAWorkerProcess:
                     )
                     return
 
-                required_pat = "InvokePattern" if op == "invoke_element" else "ValuePattern"
+                required_pat = {
+                    "invoke_element": "InvokePattern",
+                    "set_value": "ValuePattern",
+                    "toggle": "TogglePattern",
+                    "set_toggle_state": "TogglePattern",
+                }[op]
                 if required_pat not in elem_info.get("supported_patterns", []):
                     self._send_result(
                         request_id=req.request_id,
@@ -1247,6 +1990,44 @@ class UIAWorkerProcess:
                         execution_ms=(time.perf_counter() - t0) * 1000.0,
                     )
                     return
+
+                desired_toggle_state: Optional[int] = None
+                if op in ("toggle", "set_toggle_state"):
+                    if elem_info.get("toggle_state") is None:
+                        _, _, _, t_probe = executor.execute_toggle(p_elem, elem_info, "get_toggle_state")
+                        if isinstance(t_probe, dict) and "toggle_state" in t_probe:
+                            elem_info["toggle_state"] = int(t_probe["toggle_state"])
+                    if op == "set_toggle_state":
+                        from core.uia_engine import parse_toggle_state
+
+                        desired_toggle_state = parse_toggle_state(
+                            args.get("desired_state") if "desired_state" in args else args.get("state")
+                        )
+                        cur_t = elem_info.get("toggle_state")
+                        if cur_t is not None and int(cur_t) == desired_toggle_state:
+                            state_names = {0: "Off", 1: "On", 2: "Indeterminate"}
+                            self._send_result(
+                                request_id=req.request_id,
+                                operation_id=req.operation_id,
+                                status=UIAOperationStatus.SUCCESS,
+                                may_have_mutated=False,
+                                element_info=elem_info,
+                                error_code=com_defs.S_OK,
+                                last_known_state="COMPLETED",
+                                verified_state={
+                                    "operation": "set_toggle_state",
+                                    "toggle_state": int(cur_t),
+                                    "pre_toggle_state": int(cur_t),
+                                    "desired_state": desired_toggle_state,
+                                    "state_name": state_names.get(int(cur_t), str(cur_t)),
+                                    "noop": True,
+                                    "already_in_state": True,
+                                    "toggles_executed": 0,
+                                    "runtime_id": elem_info.get("runtime_id", []),
+                                },
+                                execution_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            return
 
                 if requires_permit:
                     # Two-phase handshake: report PREPARED and wait for MUTATION_PERMIT
@@ -1329,15 +2110,26 @@ class UIAWorkerProcess:
 
                 if op == "invoke_element":
                     status, hres, emsg, verified = executor.execute_invoke(p_elem, elem_info)
-                else:
+                elif op == "set_value":
                     val = str(args.get("value", ""))
                     status, hres, emsg, verified = executor.execute_set_value(p_elem, elem_info, val)
+                else:
+                    status, hres, emsg, verified = executor.execute_toggle(
+                        p_elem,
+                        elem_info,
+                        op,
+                        desired_state=desired_toggle_state,
+                    )
 
                 self._send_result(
                     request_id=req.request_id,
                     operation_id=req.operation_id,
                     status=status,
-                    may_have_mutated=False,
+                    may_have_mutated=bool(
+                        op in ("toggle", "set_toggle_state")
+                        and status == UIAOperationStatus.SUCCESS
+                        and not bool((verified or {}).get("noop"))
+                    ),
                     element_info=elem_info,
                     error_code=hres,
                     error_message=emsg,
@@ -1352,7 +2144,7 @@ class UIAWorkerProcess:
                 operation_id=req.operation_id,
                 status=UIAOperationStatus.FAILED,
                 may_have_mutated=False,
-                error_message=f"Unsupported Phase 27B.1 operation '{op}'",
+                error_message=f"Unsupported UIA worker operation '{op}'",
                 last_known_state="VALIDATED",
                 execution_ms=(time.perf_counter() - t0) * 1000.0,
             )

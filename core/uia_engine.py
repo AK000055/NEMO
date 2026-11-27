@@ -45,7 +45,13 @@ from core.uia_adapter import (
     _is_emergency_stop_active,
     compute_uia_operation_fingerprint,
 )
-from core.uia_com_defs import UIACapabilityProbe
+from core.uia_com_defs import (
+    ExpandCollapseState,
+    ScrollAmount,
+    ToggleState,
+    UIACapabilityProbe,
+    UIA_ScrollPatternNoScroll,
+)
 from core.uia_contracts import (
     AuthContext,
     UIAContractError,
@@ -58,10 +64,14 @@ from core.uia_contracts import (
 )
 from core.uia_worker_client import UIAWorkerClient
 
+import hashlib
+import json
+import math
+
 log = logging.getLogger("nemo.uia_engine")
 
 
-# Only Phase 27A parity operations are permitted in Phase 27B.1.
+# Phase 27A parity operations (retained for backwards-compatible exports/tests).
 PHASE27B1_ALLOWED_OPERATIONS: FrozenSet[str] = frozenset(
     {
         "discover_windows",
@@ -73,6 +83,24 @@ PHASE27B1_ALLOWED_OPERATIONS: FrozenSet[str] = frozenset(
     }
 )
 
+# Phase 27B.2 operations: Phase 27B.1 + Scroll / ScrollItem / ExpandCollapse / Toggle.
+PHASE27B2_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B1_ALLOWED_OPERATIONS | frozenset(
+    {
+        "scroll_vertical",
+        "scroll_horizontal",
+        "set_scroll_percent",
+        "scroll_into_view",
+        "get_scroll_state",
+        "expand",
+        "collapse",
+        "toggle_expand",
+        "get_expand_state",
+        "set_toggle_state",
+        "toggle",
+        "get_toggle_state",
+    }
+)
+
 _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "discover_windows": UIAPatternType.NONE,
     "inspect_window": UIAPatternType.NONE,
@@ -80,6 +108,18 @@ _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "set_focus": UIAPatternType.FOCUS,
     "invoke_element": UIAPatternType.INVOKE,
     "set_value": UIAPatternType.VALUE,
+    "scroll_vertical": UIAPatternType.SCROLL,
+    "scroll_horizontal": UIAPatternType.SCROLL,
+    "set_scroll_percent": UIAPatternType.SCROLL,
+    "scroll_into_view": UIAPatternType.SCROLL_ITEM,
+    "get_scroll_state": UIAPatternType.SCROLL,
+    "expand": UIAPatternType.EXPAND_COLLAPSE,
+    "collapse": UIAPatternType.EXPAND_COLLAPSE,
+    "toggle_expand": UIAPatternType.EXPAND_COLLAPSE,
+    "get_expand_state": UIAPatternType.EXPAND_COLLAPSE,
+    "set_toggle_state": UIAPatternType.TOGGLE,
+    "toggle": UIAPatternType.TOGGLE,
+    "get_toggle_state": UIAPatternType.TOGGLE,
 }
 
 _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
@@ -89,7 +129,121 @@ _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
     "set_focus": None,
     "invoke_element": "InvokePattern",
     "set_value": "ValuePattern",
+    "scroll_vertical": "ScrollPattern",
+    "scroll_horizontal": "ScrollPattern",
+    "set_scroll_percent": "ScrollPattern",
+    "scroll_into_view": "ScrollItemPattern",
+    "get_scroll_state": "ScrollPattern",
+    "expand": "ExpandCollapsePattern",
+    "collapse": "ExpandCollapsePattern",
+    "toggle_expand": "ExpandCollapsePattern",
+    "get_expand_state": "ExpandCollapsePattern",
+    "set_toggle_state": "TogglePattern",
+    "toggle": "TogglePattern",
+    "get_toggle_state": "TogglePattern",
 }
+
+_SCROLL_AMOUNT_ALIASES: Dict[str, ScrollAmount] = {
+    "0": ScrollAmount.LARGE_DECREMENT,
+    "large_decrement": ScrollAmount.LARGE_DECREMENT,
+    "largedecrement": ScrollAmount.LARGE_DECREMENT,
+    "page_up": ScrollAmount.LARGE_DECREMENT,
+    "page_left": ScrollAmount.LARGE_DECREMENT,
+    "1": ScrollAmount.SMALL_DECREMENT,
+    "small_decrement": ScrollAmount.SMALL_DECREMENT,
+    "smalldecrement": ScrollAmount.SMALL_DECREMENT,
+    "line_up": ScrollAmount.SMALL_DECREMENT,
+    "line_left": ScrollAmount.SMALL_DECREMENT,
+    "up": ScrollAmount.SMALL_DECREMENT,
+    "left": ScrollAmount.SMALL_DECREMENT,
+    "2": ScrollAmount.NO_AMOUNT,
+    "no_amount": ScrollAmount.NO_AMOUNT,
+    "noamount": ScrollAmount.NO_AMOUNT,
+    "no_change": ScrollAmount.NO_AMOUNT,
+    "none": ScrollAmount.NO_AMOUNT,
+    "3": ScrollAmount.LARGE_INCREMENT,
+    "large_increment": ScrollAmount.LARGE_INCREMENT,
+    "largeincrement": ScrollAmount.LARGE_INCREMENT,
+    "page_down": ScrollAmount.LARGE_INCREMENT,
+    "page_right": ScrollAmount.LARGE_INCREMENT,
+    "4": ScrollAmount.SMALL_INCREMENT,
+    "small_increment": ScrollAmount.SMALL_INCREMENT,
+    "smallincrement": ScrollAmount.SMALL_INCREMENT,
+    "line_down": ScrollAmount.SMALL_INCREMENT,
+    "line_right": ScrollAmount.SMALL_INCREMENT,
+    "down": ScrollAmount.SMALL_INCREMENT,
+    "right": ScrollAmount.SMALL_INCREMENT,
+}
+
+
+def parse_scroll_amount(value: Any, *, default: Optional[ScrollAmount] = None) -> ScrollAmount:
+    """Parse an integer or string alias into a validated Windows UIA ScrollAmount."""
+    if value is None:
+        if default is not None:
+            return default
+        raise UIAContractError("scroll amount cannot be None")
+    if isinstance(value, ScrollAmount):
+        return value
+    if isinstance(value, bool):
+        raise UIAContractError(f"Invalid boolean scroll amount: {value!r}")
+    if isinstance(value, int):
+        try:
+            return ScrollAmount(value)
+        except ValueError as exc:
+            raise UIAContractError(f"Invalid ScrollAmount integer: {value!r}") from exc
+    if isinstance(value, str):
+        key = value.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in _SCROLL_AMOUNT_ALIASES:
+            return _SCROLL_AMOUNT_ALIASES[key]
+    raise UIAContractError(f"Invalid scroll amount: {value!r}")
+
+
+def validate_scroll_percent(value: Any, field_name: str = "percentage") -> float:
+    """Validate scroll percentage is in [0.0, 100.0] or exact NoScroll (-1.0)."""
+    if isinstance(value, bool) or value is None:
+        raise UIAContractError(f"Invalid {field_name}: {value!r}")
+    try:
+        pct = float(value)
+    except (TypeError, ValueError) as exc:
+        raise UIAContractError(f"Invalid numeric {field_name}: {value!r}") from exc
+    if not math.isfinite(pct):
+        raise UIAContractError(f"Non-finite {field_name}: {value!r}")
+    if pct == UIA_ScrollPatternNoScroll:
+        return UIA_ScrollPatternNoScroll
+    if pct < 0.0 or pct > 100.0:
+        raise UIAContractError(
+            f"{field_name} must be in [0.0, 100.0] or -1.0 (NoScroll), got {pct}"
+        )
+    return pct
+
+
+def parse_toggle_state(value: Any) -> int:
+    """Parse an integer or string alias into ToggleState (0=Off, 1=On, 2=Indeterminate)."""
+    if isinstance(value, bool) or value is None:
+        raise UIAContractError(f"Invalid toggle state: {value!r}")
+    if isinstance(value, int):
+        try:
+            return int(ToggleState(value))
+        except ValueError as exc:
+            raise UIAContractError(f"Invalid ToggleState integer: {value!r}") from exc
+    if isinstance(value, str):
+        low = value.strip().lower()
+        mapping = {
+            "0": 0,
+            "off": 0,
+            "unchecked": 0,
+            "false": 0,
+            "1": 1,
+            "on": 1,
+            "checked": 1,
+            "true": 1,
+            "2": 2,
+            "indeterminate": 2,
+            "mixed": 2,
+        }
+        if low in mapping:
+            return mapping[low]
+    raise UIAContractError(f"Invalid toggle state: {value!r}")
 
 _SHARED_CLIENT_LOCK = threading.Lock()
 _SHARED_WORKER_CLIENT: Optional[UIAWorkerClient] = None
@@ -209,9 +363,9 @@ class RequestInterpreter:
         verify_state_after: bool = True,
     ) -> UIAOperationRequest:
         norm = str(action or "").replace("uia::", "").replace("uia.", "").strip().lower()
-        if norm not in PHASE27B1_ALLOWED_OPERATIONS:
+        if norm not in PHASE27B2_ALLOWED_OPERATIONS:
             raise UIAPatternNotSupportedError(
-                f"UIA operation {norm!r} is outside Phase 27B.1 supported parity operations"
+                f"UIA operation {norm!r} is outside Phase 27B.2 supported operations"
             )
 
         req_args = dict(arguments or {})
@@ -226,11 +380,11 @@ class RequestInterpreter:
 
         contract_loc = to_contract_locator(locator, hwnd_override=parsed_hwnd)
 
-        if norm in ("inspect_window", "inspect_element", "set_focus", "invoke_element", "set_value"):
+        if norm != "discover_windows":
             if contract_loc.hwnd is None:
                 raise UIALocatorError(f"{norm} requires target 'hwnd'")
 
-        if norm in ("inspect_element", "set_focus", "invoke_element", "set_value"):
+        if norm not in ("discover_windows", "inspect_window"):
             if not contract_loc.is_specific_enough():
                 raise UIALocatorError(
                     f"Locator for {norm} is too vague — specify automation_id, runtime_id, "
@@ -241,6 +395,44 @@ class RequestInterpreter:
             if "value" not in req_args or req_args["value"] is None:
                 raise UIAContractError("set_value requires non-None 'value'")
             req_args["value"] = str(req_args["value"])
+
+        if norm in ("scroll_vertical", "scroll_horizontal"):
+            raw_amt = req_args.get("amount") if "amount" in req_args else req_args.get("direction")
+            amt = parse_scroll_amount(raw_amt, default=ScrollAmount.SMALL_INCREMENT)
+            req_args["amount"] = int(amt)
+            if "steps" in req_args and req_args["steps"] is not None:
+                steps_val = req_args["steps"]
+                if isinstance(steps_val, bool) or not isinstance(steps_val, int):
+                    raise UIAContractError(f"scroll steps must be an integer, got {steps_val!r}")
+                if steps_val < 1 or steps_val > 50:
+                    raise UIAContractError(f"scroll steps must be in [1, 50], got {steps_val}")
+
+        if norm == "set_scroll_percent":
+            if (
+                "horizontal_percent" not in req_args
+                and "vertical_percent" not in req_args
+            ):
+                raise UIAContractError(
+                    "set_scroll_percent requires 'horizontal_percent' and/or 'vertical_percent'"
+                )
+            h_raw = req_args.get("horizontal_percent", UIA_ScrollPatternNoScroll)
+            v_raw = req_args.get("vertical_percent", UIA_ScrollPatternNoScroll)
+            h_pct = UIA_ScrollPatternNoScroll if h_raw is None else validate_scroll_percent(h_raw, "horizontal_percent")
+            v_pct = UIA_ScrollPatternNoScroll if v_raw is None else validate_scroll_percent(v_raw, "vertical_percent")
+            if h_pct == UIA_ScrollPatternNoScroll and v_pct == UIA_ScrollPatternNoScroll:
+                raise UIAContractError(
+                    "set_scroll_percent requires at least one percentage in [0.0, 100.0]"
+                )
+            req_args["horizontal_percent"] = float(h_pct)
+            req_args["vertical_percent"] = float(v_pct)
+
+        if norm == "set_toggle_state":
+            raw_desired = (
+                req_args.get("desired_state")
+                if "desired_state" in req_args
+                else req_args.get("state")
+            )
+            req_args["desired_state"] = parse_toggle_state(raw_desired)
 
         if norm == "inspect_window":
             max_depth = int(req_args.get("max_depth", 5))
@@ -481,6 +673,580 @@ class ValuePatternHandler(BasePatternHandler):
         )
 
 
+def _resolve_mock_method(adapter: UIAAdapter, op: str) -> Optional[Callable[..., Any]]:
+    """Resolve mock backend operation from adapter or its injected _backend."""
+    fn = getattr(adapter, op, None)
+    if callable(fn):
+        return fn
+    backend = getattr(adapter, "_backend", None)
+    if backend is not None:
+        bfn = getattr(backend, op, None)
+        if callable(bfn):
+            return bfn
+    return None
+
+
+class ScrollPatternHandler(BasePatternHandler):
+    """Stateless handler for ScrollPattern and ScrollItemPattern (LOW risk)."""
+
+    pattern = UIAPatternType.SCROLL
+    operation_type = "scroll"
+    required_pattern = "ScrollPattern"
+    risk_level = "LOW"
+    requires_mutation_permit = False
+    operations = [
+        "scroll_vertical",
+        "scroll_horizontal",
+        "set_scroll_percent",
+        "scroll_into_view",
+        "get_scroll_state",
+    ]
+
+    def prepare(self, element_info: Dict[str, Any], operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage 3 capability check on resolved element for Scroll/ScrollItem operations."""
+        req_pat = "ScrollItemPattern" if operation == "scroll_into_view" else "ScrollPattern"
+        patterns = list(element_info.get("supported_patterns") or [])
+        if req_pat not in patterns:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "required_pattern": req_pat,
+                "reason": f"Element does not support {req_pat}",
+            }
+
+        if operation == "scroll_vertical" and element_info.get("vertically_scrollable") is False:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "required_pattern": req_pat,
+                "reason": "Element is not vertically scrollable",
+            }
+        if operation == "scroll_horizontal" and element_info.get("horizontally_scrollable") is False:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "required_pattern": req_pat,
+                "reason": "Element is not horizontally scrollable",
+            }
+        if operation == "set_scroll_percent":
+            h_pct = validate_scroll_percent(
+                args.get("horizontal_percent", UIA_ScrollPatternNoScroll),
+                "horizontal_percent",
+            )
+            v_pct = validate_scroll_percent(
+                args.get("vertical_percent", UIA_ScrollPatternNoScroll),
+                "vertical_percent",
+            )
+            if h_pct != UIA_ScrollPatternNoScroll and element_info.get("horizontally_scrollable") is False:
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    "required_pattern": req_pat,
+                    "reason": "Element is not horizontally scrollable",
+                }
+            if v_pct != UIA_ScrollPatternNoScroll and element_info.get("vertically_scrollable") is False:
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    "required_pattern": req_pat,
+                    "reason": "Element is not vertically scrollable",
+                }
+
+        return {
+            "supported": True,
+            "status": UIAOperationStatus.SUCCESS,
+            "required_pattern": req_pat,
+            "operation": operation,
+            "requires_mutation_permit": False,
+        }
+
+    def execute_on_worker(self, request: UIAOperationRequest) -> Dict[str, Any]:
+        """Build worker IPC payload for Scroll/ScrollItem operations."""
+        return {
+            "request": request.to_dict(),
+            "requires_permit": False,
+            "cancel_event_name": "",
+        }
+
+    def verify_state(
+        self,
+        pre_state: Dict[str, Any],
+        post_state: Dict[str, Any],
+        operation: str,
+        args: Dict[str, Any],
+    ) -> bool:
+        """Stage 5 post-scroll state verification (±2% tolerance on SetScrollPercent)."""
+        if operation == "get_scroll_state":
+            return isinstance(post_state, dict)
+
+        if operation == "set_scroll_percent":
+            h_req = args.get("horizontal_percent", UIA_ScrollPatternNoScroll)
+            v_req = args.get("vertical_percent", UIA_ScrollPatternNoScroll)
+            if h_req is not None and float(h_req) != UIA_ScrollPatternNoScroll:
+                actual_h = post_state.get("horizontal_scroll_percent")
+                if actual_h is None or isinstance(actual_h, bool) or float(actual_h) < 0.0:
+                    return False
+                if abs(float(actual_h) - float(h_req)) > 2.0:
+                    return False
+            if v_req is not None and float(v_req) != UIA_ScrollPatternNoScroll:
+                actual_v = post_state.get("vertical_scroll_percent")
+                if actual_v is None or isinstance(actual_v, bool) or float(actual_v) < 0.0:
+                    return False
+                if abs(float(actual_v) - float(v_req)) > 2.0:
+                    return False
+            return True
+
+        if operation == "scroll_into_view":
+            if post_state.get("is_offscreen") is False:
+                return True
+            if (
+                post_state.get("vertical_scroll_percent") is not None
+                and post_state.get("vertical_scroll_percent") != pre_state.get("vertical_scroll_percent")
+            ) or (
+                post_state.get("horizontal_scroll_percent") is not None
+                and post_state.get("horizontal_scroll_percent") != pre_state.get("horizontal_scroll_percent")
+            ):
+                return True
+            rect = post_state.get("bounding_rectangle")
+            if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                return float(rect[2]) > 0.0 and float(rect[3]) > 0.0
+            return bool(post_state.get("in_viewport", False))
+
+        if operation == "scroll_vertical":
+            return post_state.get("vertical_scroll_percent") is not None or bool(post_state.get("scrolled", False))
+        if operation == "scroll_horizontal":
+            return post_state.get("horizontal_scroll_percent") is not None or bool(post_state.get("scrolled", False))
+        return False
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+
+        prep = self.prepare(elem_d, request.operation_type, request.arguments)
+        if not prep.get("supported"):
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                error_message=str(prep.get("reason") or "Scroll pattern unsupported"),
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        op = request.operation_type
+        method = _resolve_mock_method(adapter, op)
+        if callable(method):
+            res = method(hwnd, leg_loc, **request.arguments)
+            verified = dict(res.get("verified_state") or res or {})
+            verified.setdefault("operation", op)
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=op != "get_scroll_state",
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state=verified,
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        verified = {
+            "operation": op,
+            "horizontal_scroll_percent": 0.0,
+            "vertical_scroll_percent": 0.0,
+            "horizontally_scrollable": False,
+            "vertically_scrollable": True,
+        }
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=op != "get_scroll_state",
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state=verified,
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
+class ExpandCollapsePatternHandler(BasePatternHandler):
+    """Stateless handler for ExpandCollapsePattern (LOW risk navigation)."""
+
+    pattern = UIAPatternType.EXPAND_COLLAPSE
+    operation_type = "expand"
+    required_pattern = "ExpandCollapsePattern"
+    risk_level = "LOW"
+    requires_mutation_permit = False
+    operations = ["expand", "collapse", "toggle_expand", "get_expand_state"]
+
+    def prepare(self, element_info: Dict[str, Any], operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage 3 check: probe ExpandCollapsePattern, reject LeafNode, detect no-op."""
+        patterns = list(element_info.get("supported_patterns") or [])
+        if "ExpandCollapsePattern" not in patterns:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "reason": "Element does not support ExpandCollapsePattern",
+            }
+        state = element_info.get("expand_collapse_state")
+        if state == ExpandCollapseState.LEAF_NODE or state == int(ExpandCollapseState.LEAF_NODE):
+            if operation != "get_expand_state":
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    "expand_collapse_state": int(ExpandCollapseState.LEAF_NODE),
+                    "reason": "Element is a LeafNode and cannot expand or collapse",
+                }
+            return {
+                "supported": True,
+                "status": UIAOperationStatus.SUCCESS,
+                "expand_collapse_state": int(ExpandCollapseState.LEAF_NODE),
+                "is_leaf_node": True,
+                "noop": True,
+            }
+
+        noop = False
+        if operation == "expand" and state == int(ExpandCollapseState.EXPANDED):
+            noop = True
+        elif operation == "collapse" and state == int(ExpandCollapseState.COLLAPSED):
+            noop = True
+
+        return {
+            "supported": True,
+            "status": UIAOperationStatus.SUCCESS,
+            "expand_collapse_state": state,
+            "noop": noop,
+            "requires_mutation_permit": False,
+        }
+
+    def execute_on_worker(self, request: UIAOperationRequest) -> Dict[str, Any]:
+        return {
+            "request": request.to_dict(),
+            "requires_permit": False,
+            "cancel_event_name": "",
+        }
+
+    def verify_state(
+        self,
+        pre_state: Dict[str, Any],
+        post_state: Dict[str, Any],
+        operation: str,
+        args: Dict[str, Any],
+    ) -> bool:
+        if operation == "get_expand_state":
+            return isinstance(post_state, dict) and "expand_collapse_state" in post_state
+        post_val = post_state.get("expand_collapse_state")
+        if operation == "expand":
+            return post_val in (int(ExpandCollapseState.EXPANDED), int(ExpandCollapseState.PARTIALLY_EXPANDED))
+        if operation == "collapse":
+            return post_val == int(ExpandCollapseState.COLLAPSED)
+        if operation == "toggle_expand":
+            pre_val = pre_state.get("expand_collapse_state")
+            if pre_val == int(ExpandCollapseState.COLLAPSED):
+                return post_val in (int(ExpandCollapseState.EXPANDED), int(ExpandCollapseState.PARTIALLY_EXPANDED))
+            if pre_val in (int(ExpandCollapseState.EXPANDED), int(ExpandCollapseState.PARTIALLY_EXPANDED)):
+                return post_val == int(ExpandCollapseState.COLLAPSED)
+        return False
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+
+        prep = self.prepare(elem_d, request.operation_type, request.arguments)
+        if not prep.get("supported"):
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                error_message=str(prep.get("reason") or "ExpandCollapsePattern unsupported"),
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        op = request.operation_type
+        if prep.get("noop"):
+            st = prep.get("expand_collapse_state")
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": op,
+                    "expand_collapse_state": st,
+                    "noop": True,
+                    "already_in_state": op != "get_expand_state",
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        method = _resolve_mock_method(adapter, op)
+        if callable(method):
+            res = method(hwnd, leg_loc)
+            verified = dict(res.get("verified_state") or res or {})
+            verified.setdefault("operation", op)
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=op != "get_expand_state",
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state=verified,
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        cur_st = elem_d.get("expand_collapse_state", int(ExpandCollapseState.COLLAPSED))
+        if op == "expand":
+            new_st = int(ExpandCollapseState.EXPANDED)
+        elif op == "collapse":
+            new_st = int(ExpandCollapseState.COLLAPSED)
+        elif op == "toggle_expand":
+            new_st = (
+                int(ExpandCollapseState.EXPANDED)
+                if cur_st == int(ExpandCollapseState.COLLAPSED)
+                else int(ExpandCollapseState.COLLAPSED)
+            )
+        else:
+            new_st = cur_st
+
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=op != "get_expand_state",
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state={
+                "operation": op,
+                "expand_collapse_state": new_st,
+                "pre_expand_collapse_state": cur_st,
+                "noop": False,
+            },
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
+class TogglePatternHandler(BasePatternHandler):
+    """Stateless handler for TogglePattern (DANGEROUS state mutation)."""
+
+    pattern = UIAPatternType.TOGGLE
+    operation_type = "toggle"
+    required_pattern = "TogglePattern"
+    risk_level = "DANGEROUS"
+    requires_mutation_permit = True
+    operations = ["set_toggle_state", "toggle", "get_toggle_state"]
+
+    def prepare(self, element_info: Dict[str, Any], operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage 3 check: probe TogglePattern and inspect current ToggleState."""
+        patterns = list(element_info.get("supported_patterns") or [])
+        if "TogglePattern" not in patterns:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "reason": (
+                    f"Element ({element_info.get('control_type', '')}) does not support TogglePattern"
+                ),
+            }
+        current_state = element_info.get("toggle_state")
+        if operation == "get_toggle_state":
+            return {
+                "supported": True,
+                "status": UIAOperationStatus.SUCCESS,
+                "toggle_state": current_state,
+                "requires_mutation_permit": False,
+                "noop": False,
+            }
+
+        desired_state: Optional[int] = None
+        noop = False
+        if operation == "set_toggle_state":
+            desired_state = parse_toggle_state(
+                args.get("desired_state") if "desired_state" in args else args.get("state")
+            )
+            if current_state is not None and int(current_state) == desired_state:
+                noop = True
+
+        return {
+            "supported": True,
+            "status": UIAOperationStatus.SUCCESS,
+            "toggle_state": current_state,
+            "desired_state": desired_state,
+            "requires_mutation_permit": not noop,
+            "noop": noop,
+        }
+
+    @staticmethod
+    def build_confirmation_fingerprint(
+        request: UIAOperationRequest,
+        current_state: int,
+        desired_state: int,
+        *,
+        element_info: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        SHA-256 of canonical JSON:
+        process_name + hwnd + automation_id + current_state + desired_state + operation_type.
+        Binds confirmation to the exact state transition, not just the element.
+        """
+        elem = element_info or {}
+        proc_name = str(elem.get("process_name") or request.locator.process_name or "")
+        hwnd_val = int(request.locator.hwnd or elem.get("hwnd") or 0)
+        auto_id = str(elem.get("automation_id") or request.locator.automation_id or "")
+        payload = {
+            "process_name": proc_name,
+            "hwnd": hwnd_val,
+            "automation_id": auto_id,
+            "current_state": int(current_state),
+            "desired_state": int(desired_state),
+            "operation_type": str(request.operation_type),
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def execute_on_worker(self, request: UIAOperationRequest) -> Dict[str, Any]:
+        return {
+            "request": request.to_dict(),
+            "requires_permit": request.operation_type in ("set_toggle_state", "toggle"),
+            "cancel_event_name": "",
+        }
+
+    def verify_state(
+        self,
+        pre_state: Dict[str, Any],
+        post_state: Dict[str, Any],
+        operation: str,
+        args: Dict[str, Any],
+    ) -> bool:
+        if operation == "get_toggle_state":
+            return isinstance(post_state, dict) and "toggle_state" in post_state
+        post_val = post_state.get("toggle_state")
+        if post_val not in (0, 1, 2):
+            return False
+        if operation == "set_toggle_state":
+            desired = parse_toggle_state(
+                args.get("desired_state") if "desired_state" in args else args.get("state")
+            )
+            return post_val == desired
+        if operation == "toggle":
+            pre_val = pre_state.get("toggle_state")
+            return pre_val is None or post_val != pre_val
+        return False
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+
+        prep = self.prepare(elem_d, request.operation_type, request.arguments)
+        if not prep.get("supported"):
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                error_message=str(prep.get("reason") or "TogglePattern unsupported"),
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        op = request.operation_type
+        if op == "set_toggle_state" and prep.get("noop"):
+            st = int(prep["toggle_state"])
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": op,
+                    "toggle_state": st,
+                    "desired_state": st,
+                    "noop": True,
+                    "already_in_state": True,
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        method = _resolve_mock_method(adapter, op)
+        if callable(method):
+            res = method(hwnd, leg_loc, **request.arguments)
+            verified = dict(res.get("verified_state") or res or {})
+            verified.setdefault("operation", op)
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=op != "get_toggle_state",
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state=verified,
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        cur_st = int(elem_d.get("toggle_state") if elem_d.get("toggle_state") is not None else 0)
+        if op == "get_toggle_state":
+            new_st = cur_st
+        elif op == "set_toggle_state":
+            new_st = parse_toggle_state(request.arguments.get("desired_state"))
+        else:
+            new_st = 1 if cur_st == 0 else 0
+
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=op != "get_toggle_state",
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state={
+                "operation": op,
+                "toggle_state": new_st,
+                "pre_toggle_state": cur_st,
+                "noop": False,
+            },
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
 _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "discover_windows": DiscoverWindowsHandler(),
     "inspect_window": InspectWindowHandler(),
@@ -488,6 +1254,18 @@ _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "set_focus": FocusHandler(),
     "invoke_element": InvokePatternHandler(),
     "set_value": ValuePatternHandler(),
+    "scroll_vertical": ScrollPatternHandler(),
+    "scroll_horizontal": ScrollPatternHandler(),
+    "set_scroll_percent": ScrollPatternHandler(),
+    "scroll_into_view": ScrollPatternHandler(),
+    "get_scroll_state": ScrollPatternHandler(),
+    "expand": ExpandCollapsePatternHandler(),
+    "collapse": ExpandCollapsePatternHandler(),
+    "toggle_expand": ExpandCollapsePatternHandler(),
+    "get_expand_state": ExpandCollapsePatternHandler(),
+    "set_toggle_state": TogglePatternHandler(),
+    "toggle": TogglePatternHandler(),
+    "get_toggle_state": TogglePatternHandler(),
 }
 
 
@@ -599,6 +1377,9 @@ class UIAInteractionEngine:
         self._emergency_stop = emergency_stop
         self._audit_logger = audit_logger
         self._capability_probe = UIACapabilityProbe()
+        self.scroll_handler = _HANDLER_REGISTRY["scroll_vertical"]
+        self.expand_collapse_handler = _HANDLER_REGISTRY["expand"]
+        self.toggle_handler = _HANDLER_REGISTRY["toggle"]
         if approved_app_names is not None:
             self._approved_app_names: Set[str] = {
                 str(a).lower().strip() for a in approved_app_names if str(a).strip()
@@ -739,7 +1520,7 @@ class UIAInteractionEngine:
         if estop is not None and getattr(self._adapter, "_emergency_stop", None) is None:
             self._adapter._emergency_stop = estop
 
-        if request.operation_type in ("invoke_element", "set_value"):
+        if request.operation_type in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
             # Stage 2: Single-walk element resolution on mock adapter
             hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
             leg_loc = to_legacy_locator(request.locator)
@@ -748,7 +1529,17 @@ class UIAInteractionEngine:
             elem_dict["is_untrusted"] = True
 
             # Stage 3: Capability probe (password ban + pattern check)
-            handler.check_capability(elem_dict, request)
+            if request.operation_type in ("toggle", "set_toggle_state"):
+                prep = handler.prepare(elem_dict, request.operation_type, request.arguments)  # type: ignore[attr-defined]
+                if not prep.get("supported"):
+                    raise UIAPatternNotSupportedError(
+                        str(prep.get("reason") or "Element does not support TogglePattern")
+                    )
+                if prep.get("noop"):
+                    res = handler.execute_mock(self._adapter, request, cancellation_token=cancellation_token)
+                    return StateVerifier.verify(res)
+            else:
+                handler.check_capability(elem_dict, request)
 
             # Parent governance gate BEFORE mock mutation
             if confirmation_validator is not None:
@@ -807,18 +1598,25 @@ __all__ = [
     "BasePatternHandler",
     "DiscoverWindowsHandler",
     "ErrorMapper",
+    "ExpandCollapsePatternHandler",
     "FocusHandler",
     "InspectElementHandler",
     "InspectWindowHandler",
     "InvokePatternHandler",
     "PHASE27B1_ALLOWED_OPERATIONS",
+    "PHASE27B2_ALLOWED_OPERATIONS",
     "RequestInterpreter",
+    "ScrollPatternHandler",
     "StateVerifier",
+    "TogglePatternHandler",
     "UIAInteractionEngine",
     "ValuePatternHandler",
     "get_shared_worker_client",
     "legacy_element_from_dict",
+    "parse_scroll_amount",
+    "parse_toggle_state",
     "shutdown_shared_worker_client",
     "to_contract_locator",
     "to_legacy_locator",
+    "validate_scroll_percent",
 ]
