@@ -3,3 +3,55 @@ __pycache__/
 .env
 .vscode/
 *.log
+
+# ===========================================================================
+# NEMO Runtime Data — Never commit to Git (added after history cleanup)
+# ===========================================================================
+
+# Browser profile (contains auth tokens, cookies, login data, session state)
+data/chrome_profile/
+
+# Runtime confirmation records (single-use durable tokens)
+data/confirmation_records/
+
+# UIA audit log (operational audit data)
+data/uia_audit.jsonl
+data/*.jsonl
+
+# Runtime memory and agent state
+data/memory.json
+data/routines.json
+data/user_intelligence/
+
+# Application discovery caches (contain local user paths)
+data/app_discovery_cache.json
+data/apps_registry.json
+
+# Voice and device settings
+data/voice_settings.json
+
+# Runtime test artifacts generated during test runs
+data/_test_*.json
+data/_smoke_discovery.py
+
+# Environment files (secrets, API keys)
+.env
+.env.*
+*.env
+!.env.example
+
+# Runtime databases
+data/*.db
+data/*.sqlite
+data/*.db-journal
+data/*.db-wal
+
+# Test output files
+test_output.txt
+
+# Temporary experiment directories (Phase 27B.0 cleanup etc.)
+%TEMP%/nemo_*/
+/tmp/nemo_*/
+
+# Backup directories (keep outside repo)
+*_backup_*/
