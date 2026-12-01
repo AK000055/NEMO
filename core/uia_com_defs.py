@@ -526,6 +526,37 @@ class IUIAutomationVirtualizedItemPatternVtbl:
     Realize = 3
 
 
+class IUIAutomationSelectionPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationSelectionPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {5ED5202E-B2AC-47A6-B638-4B0BF140D78E}, inherits IUnknown 0..2).
+    """
+
+    GetCurrentSelection = 3
+    get_CurrentCanSelectMultiple = 4
+    get_CurrentIsSelectionRequired = 5
+    GetCachedSelection = 6
+    get_CachedCanSelectMultiple = 7
+    get_CachedIsSelectionRequired = 8
+
+
+class IUIAutomationSelectionItemPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationSelectionItemPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {A8EFA66A-0FDA-421A-9194-38021F3578EA}, inherits IUnknown 0..2).
+    """
+
+    Select = 3
+    AddToSelection = 4
+    RemoveFromSelection = 5
+    get_CurrentIsSelected = 6
+    get_CurrentSelectionContainer = 7
+    get_CachedIsSelected = 8
+    get_CachedSelectionContainer = 9
+
+
 # ---------------------------------------------------------------------------
 # VARIANT & SAFEARRAY ctypes helpers (Windows 64-bit / 32-bit safe)
 # ---------------------------------------------------------------------------
@@ -1020,4 +1051,38 @@ class UIACapabilityProbe:
         pats = self.probe_patterns(element_ptr, [UIAPatternType.VIRTUALIZED_ITEM], verify_qi=True)
         return {
             "supported": bool(pats.get(UIAPatternType.VIRTUALIZED_ITEM, False)),
+        }
+
+    def probe_selection_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe SelectionPattern support and container capabilities."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.SELECTION], verify_qi=True)
+        supported = bool(pats.get(UIAPatternType.SELECTION, False))
+        can_multi = (
+            self.probe_property(element_ptr, UIA_SelectionCanSelectMultiplePropertyId)
+            if supported
+            else None
+        )
+        req_sel = (
+            self.probe_property(element_ptr, UIA_SelectionIsSelectionRequiredPropertyId)
+            if supported
+            else None
+        )
+        return {
+            "supported": supported,
+            "can_select_multiple": bool(can_multi) if can_multi is not None else None,
+            "is_selection_required": bool(req_sel) if req_sel is not None else None,
+        }
+
+    def probe_selection_item_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe SelectionItemPattern support and current IsSelected flag."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.SELECTION_ITEM], verify_qi=True)
+        supported = bool(pats.get(UIAPatternType.SELECTION_ITEM, False))
+        is_sel = (
+            self.probe_property(element_ptr, UIA_SelectionItemIsSelectedPropertyId)
+            if supported
+            else None
+        )
+        return {
+            "supported": supported,
+            "is_selected": bool(is_sel) if is_sel is not None else None,
         }

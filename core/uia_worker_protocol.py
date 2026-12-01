@@ -73,12 +73,22 @@ VIRTUALIZED_IPC_OPERATIONS = frozenset({
     "realize_virtualized_item",
 })
 
+SELECTION_IPC_OPERATIONS = frozenset({
+    "get_selection",
+    "get_selection_capabilities",
+    "select_item",
+    "add_to_selection",
+    "remove_from_selection",
+    "select_combobox_item",
+})
+
 ALLOWED_IPC_OPERATIONS = (
     PHASE27B1_IPC_OPERATIONS
     | SCROLL_IPC_OPERATIONS
     | EXPAND_COLLAPSE_IPC_OPERATIONS
     | TOGGLE_IPC_OPERATIONS
     | VIRTUALIZED_IPC_OPERATIONS
+    | SELECTION_IPC_OPERATIONS
 )
 
 _VALID_SCROLL_AMOUNT_NAMES = frozenset({
@@ -191,6 +201,21 @@ def validate_execute_payload(payload: Dict[str, Any]) -> None:
             ix = args["index"]
             if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
                 raise ProtocolError(f"Invalid virtualized index: {ix!r}")
+    elif op in SELECTION_IPC_OPERATIONS:
+        if "index" in args and args["index"] is not None:
+            ix = args["index"]
+            if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
+                raise ProtocolError(f"Invalid selection index: {ix!r}")
+        if "max_items" in args and args["max_items"] is not None:
+            mi = args["max_items"]
+            if isinstance(mi, bool) or not isinstance(mi, int) or not (1 <= mi <= 200):
+                raise ProtocolError(f"Invalid selection max_items: {mi!r}")
+        for _bkey in ("collapse_after", "realize_if_virtualized"):
+            if _bkey in args and args[_bkey] is not None and not isinstance(args[_bkey], bool):
+                raise ProtocolError(f"Selection '{_bkey}' must be bool")
+        for _skey in ("item_name", "target_name", "target_automation_id"):
+            if _skey in args and args[_skey] is not None and not isinstance(args[_skey], str):
+                raise ProtocolError(f"Selection '{_skey}' must be string")
 
 
 def _assert_no_forbidden_keys(obj: Any, path: str = "") -> None:

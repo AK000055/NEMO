@@ -129,6 +129,12 @@ INTENT_REGISTRY: Dict[str, str] = {
     "uia.execute_manifest": "Execute an approved immutable multi-step UIA manifest",
     "uia.find_virtualized_item": "Find a virtualized item inside a Windows UI container",
     "uia.realize_virtualized_item": "Realize a virtualized Windows UI element into view",
+    "uia.get_selection": "Read selected items from a Windows UI list or container",
+    "uia.get_selection_capabilities": "Read selection capabilities of a Windows UI control",
+    "uia.select_item": "Select an item inside a Windows UI list or selectable container",
+    "uia.add_to_selection": "Add an item to a multi-select Windows UI list or container",
+    "uia.remove_from_selection": "Remove an item from selection in a Windows UI container",
+    "uia.select_combobox_item": "Select an item in a Windows UI ComboBox dropdown",
     # Application Agent (Phase 18) — Universal Desktop Agent
     "application.task":     "Accomplish a computer task using the universal desktop agent",
     "application.create":   "Create a document, presentation, spreadsheet, or file",

@@ -67,7 +67,16 @@ from core.uia_worker_supervisor import (
 log = logging.getLogger("nemo.uia_worker_client")
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
-_CONSEQUENTIAL_OPS = frozenset({"invoke_element", "set_value", "toggle", "set_toggle_state"})
+_CONSEQUENTIAL_OPS = frozenset({
+    "invoke_element",
+    "set_value",
+    "toggle",
+    "set_toggle_state",
+    "select_item",
+    "add_to_selection",
+    "remove_from_selection",
+    "select_combobox_item",
+})
 
 
 def build_current_user_security_attributes(*, inherit: bool = False):
@@ -968,6 +977,19 @@ class UIAWorkerClient:
                 fp_elem_info["process_name"] = request.locator.process_name or ""
             fp = TogglePatternHandler.build_confirmation_fingerprint(
                 request, cur_state, desired_state, element_info=fp_elem_info
+            )
+        elif request.operation_type in (
+            "select_item",
+            "add_to_selection",
+            "remove_from_selection",
+            "select_combobox_item",
+        ):
+            from core.uia_engine import SelectionPatternHandler
+
+            fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                request,
+                element_info=element_info,
+                request_id=str(req_id_for_fp) if req_id_for_fp else None,
             )
         else:
             fp = compute_uia_operation_fingerprint(

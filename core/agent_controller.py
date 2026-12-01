@@ -102,6 +102,10 @@ _DESTRUCTIVE_INTENTS = {
     "uia.set_value",       # UIA element set_value
     "uia.toggle",          # UIA element toggle
     "uia.set_toggle_state",# UIA element set_toggle_state
+    "uia.select_item",     # Phase 27B.3 M3: selection mutation
+    "uia.add_to_selection",# Phase 27B.3 M3: multi-selection mutation
+    "uia.remove_from_selection", # Phase 27B.3 M3: deselection mutation
+    "uia.select_combobox_item",  # Phase 27B.3 M3: combobox selection mutation
     "uia.execute_manifest",# Phase 27B.3: immutable multi-step UIA manifest
     # DEV-1: development operations requiring confirmation
     "coding.run_command",
@@ -183,6 +187,12 @@ INTENT_TO_ACTION: Dict[str, str] = {
     "uia.execute_manifest":   "execute_manifest",
     "uia.find_virtualized_item": "find_virtualized_item",
     "uia.realize_virtualized_item": "realize_virtualized_item",
+    "uia.get_selection":        "get_selection",
+    "uia.get_selection_capabilities": "get_selection_capabilities",
+    "uia.select_item":          "select_item",
+    "uia.add_to_selection":     "add_to_selection",
+    "uia.remove_from_selection": "remove_from_selection",
+    "uia.select_combobox_item": "select_combobox_item",
 }
 
 # Intents that need Vision
@@ -921,6 +931,7 @@ class AgentController:
                 "manifest", "manifest_fingerprint", "execution_constraints",
                 "target_name", "item_name", "target_automation_id", "target_control_type",
                 "container_locator", "max_items", "realize",
+                "collapse_after", "realize_if_virtualized",
                 "confirmation_token", "binding_id", "plan_id", "step_id",
                 "operation_fingerprint", "deadline_ms",
             )
@@ -1831,6 +1842,10 @@ class AgentController:
                 "uia.set_value",
                 "uia.toggle",
                 "uia.set_toggle_state",
+                "uia.select_item",
+                "uia.add_to_selection",
+                "uia.remove_from_selection",
+                "uia.select_combobox_item",
                 "uia.execute_manifest",
             )
             and self._skill_manager is not None

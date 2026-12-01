@@ -1275,6 +1275,7 @@ def _build_registry() -> ToolRegistry:
         from core.uia_contracts import UIAOperationRequest, UIAOperationStatus
         from core.uia_engine import (
             ErrorMapper,
+            SelectionPatternHandler,
             TogglePatternHandler,
             legacy_element_from_dict,
             parse_toggle_state,
@@ -1331,6 +1332,15 @@ def _build_registry() -> ToolRegistry:
                     cur_state,
                     desired_state,
                     element_info=fp_elem,
+                )
+            elif action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    fp_elem["process_name"] = getattr(loc, "process_name", None) or ""
+                recomputed_fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                    req_obj,
+                    element_info=fp_elem,
+                    request_id=kwargs.get("request_id"),
                 )
             else:
                 recomputed_fp = compute_uia_operation_fingerprint(
@@ -1506,6 +1516,52 @@ def _build_registry() -> ToolRegistry:
         if index is not None:
             v_args["index"] = int(index)
         return _run_uia_readonly("realize_virtualized_item", hwnd=target_hwnd, locator=loc, arguments=v_args, **kwargs)
+
+    def _uia_get_selection_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, max_items=50, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("get_selection", hwnd=target_hwnd, locator=loc, arguments={"max_items": int(max_items)}, **kwargs)
+
+    def _uia_get_selection_capabilities_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        return _run_uia_readonly("get_selection_capabilities", hwnd=target_hwnd, locator=loc, **kwargs)
+
+    def _extract_sel_args(item_name=None, target_name=None, target_automation_id=None, index=None, collapse_after=None, realize_if_virtualized=None, max_items=None):
+        s_args: Dict[str, Any] = {}
+        if item_name is not None:
+            s_args["item_name"] = item_name
+        if target_name is not None:
+            s_args["target_name"] = target_name
+        if target_automation_id is not None:
+            s_args["target_automation_id"] = target_automation_id
+        if index is not None:
+            s_args["index"] = int(index)
+        if collapse_after is not None:
+            s_args["collapse_after"] = bool(collapse_after)
+        if realize_if_virtualized is not None:
+            s_args["realize_if_virtualized"] = bool(realize_if_virtualized)
+        if max_items is not None:
+            s_args["max_items"] = int(max_items)
+        return s_args
+
+    def _uia_select_item_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, item_name=None, target_name=None, target_automation_id=None, realize_if_virtualized=True, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        s_args = _extract_sel_args(item_name=item_name, target_name=target_name, target_automation_id=target_automation_id, index=index, realize_if_virtualized=realize_if_virtualized)
+        return _run_uia_consequential("select_item", target_hwnd=target_hwnd, loc=loc, arguments=s_args, kwargs=kwargs)
+
+    def _uia_add_to_selection_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, item_name=None, target_name=None, target_automation_id=None, realize_if_virtualized=True, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        s_args = _extract_sel_args(item_name=item_name, target_name=target_name, target_automation_id=target_automation_id, index=index, realize_if_virtualized=realize_if_virtualized)
+        return _run_uia_consequential("add_to_selection", target_hwnd=target_hwnd, loc=loc, arguments=s_args, kwargs=kwargs)
+
+    def _uia_remove_from_selection_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, item_name=None, target_name=None, target_automation_id=None, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        s_args = _extract_sel_args(item_name=item_name, target_name=target_name, target_automation_id=target_automation_id, index=index)
+        return _run_uia_consequential("remove_from_selection", target_hwnd=target_hwnd, loc=loc, arguments=s_args, kwargs=kwargs)
+
+    def _uia_select_combobox_item_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, item_name=None, target_name=None, target_automation_id=None, collapse_after=True, realize_if_virtualized=True, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        s_args = _extract_sel_args(item_name=item_name, target_name=target_name, target_automation_id=target_automation_id, index=index, collapse_after=collapse_after, realize_if_virtualized=realize_if_virtualized)
+        return _run_uia_consequential("select_combobox_item", target_hwnd=target_hwnd, loc=loc, arguments=s_args, kwargs=kwargs)
 
     def _uia_get_toggle_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
         target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
@@ -1954,6 +2010,66 @@ def _build_registry() -> ToolRegistry:
         tags        = ["uia", "virtualized", "realize", "navigation"],
         handler     = _uia_realize_virtualized_item_handler,
     ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::get_selection",
+        module      = "uia",
+        action      = "get_selection",
+        description = "Read currently selected items via UIA SelectionPattern / SelectionItemPattern.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+            ParamSpec("max_items", "int", required=False, default=50, description="Max selected items returned"),
+        ],
+        aliases     = ["get selection", "read selected items", "uia get selection"],
+        tags        = ["uia", "selection", "read", "list"],
+        handler     = _uia_get_selection_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::get_selection_capabilities",
+        module      = "uia",
+        action      = "get_selection_capabilities",
+        description = "Probe CanSelectMultiple, IsSelectionRequired, and IsSelected capabilities.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+        ],
+        aliases     = ["get selection capabilities", "selection capabilities", "uia selection capabilities"],
+        tags        = ["uia", "selection", "capabilities", "read"],
+        handler     = _uia_get_selection_capabilities_handler,
+    ))
+
+    for _sel_name, _sel_desc, _sel_handler in (
+        ("select_item", "Select an item inside a List/ListView/Tab/Container via SelectionItemPattern::Select().", _uia_select_item_handler),
+        ("add_to_selection", "Add an item to a multi-select container via SelectionItemPattern::AddToSelection().", _uia_add_to_selection_handler),
+        ("remove_from_selection", "Remove an item from selection via SelectionItemPattern::RemoveFromSelection().", _uia_remove_from_selection_handler),
+        ("select_combobox_item", "Safely open ComboBox, select target item via SelectionItemPattern, verify, and collapse.", _uia_select_combobox_item_handler),
+    ):
+        r.register_tool(ToolDefinition(
+            name        = f"uia::{_sel_name}",
+            module      = "uia",
+            action      = _sel_name,
+            description = f"{_sel_desc} Requires durable confirmation.",
+            category    = Category.AUTOMATION,
+            risk        = RiskLevel.DANGEROUS,
+            params      = [
+                ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+                ParamSpec("automation_id", "str", required=False, description="AutomationId of container or item"),
+                ParamSpec("name", "str", required=False, description="Accessible name of container or item"),
+                ParamSpec("item_name", "str", required=False, description="Target item name inside container/ComboBox"),
+                ParamSpec("target_automation_id", "str", required=False, description="Target item AutomationId inside container/ComboBox"),
+            ],
+            aliases     = [_sel_name.replace("_", " "), f"uia {_sel_name.replace('_', ' ')}"],
+            tags        = ["uia", "selection", _sel_name],
+            handler     = _sel_handler,
+        ))
 
     return r
 

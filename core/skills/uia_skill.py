@@ -68,6 +68,7 @@ from core.uia_engine import (
     PHASE27B2_ALLOWED_OPERATIONS,
     PHASE27B3_ALLOWED_OPERATIONS,
     ErrorMapper,
+    SelectionPatternHandler,
     TogglePatternHandler,
     UIAInteractionEngine,
     legacy_element_from_dict,
@@ -650,6 +651,56 @@ class UIASkill(Skill):
                     latency_s=time.perf_counter() - t_start,
                 )
 
+            elif norm_action in ("get_selection", "get_selection_capabilities"):
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message=f"{norm_action} requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                sel_args: Dict[str, Any] = {}
+                if args.get("max_items") is not None:
+                    sel_args["max_items"] = int(args["max_items"])
+                audit.log_exec_start(
+                    action=norm_action,
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    norm_action,
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    arguments=sel_args,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, norm_action)
+                res = ErrorMapper.to_legacy_payload(result, action=norm_action, hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                vs = res.get("verified_state") or {}
+                audit.log_exec_success(
+                    action=norm_action,
+                    outcome_summary=f"{norm_action}:count={vs.get('count')}",
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Executed {norm_action} in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
             elif norm_action == "get_toggle_state":
                 hwnd = args.get("hwnd")
                 if hwnd is None:
@@ -696,7 +747,16 @@ class UIASkill(Skill):
                     latency_s=time.perf_counter() - t_start,
                 )
 
-            elif norm_action in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
+            elif norm_action in (
+                "invoke_element",
+                "set_value",
+                "toggle",
+                "set_toggle_state",
+                "select_item",
+                "add_to_selection",
+                "remove_from_selection",
+                "select_combobox_item",
+            ):
                 hwnd = args.get("hwnd")
                 if hwnd is None:
                     return SkillResponse(
@@ -864,6 +924,19 @@ class UIASkill(Skill):
             op_args = {
                 "desired_state": args.get("desired_state") if "desired_state" in args else args.get("state")
             }
+        elif norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+            op_args = {}
+            for _sk in (
+                "item_name",
+                "target_name",
+                "target_automation_id",
+                "index",
+                "collapse_after",
+                "realize_if_virtualized",
+                "max_items",
+            ):
+                if _sk in args and args[_sk] is not None:
+                    op_args[_sk] = args[_sk]
         else:
             op_args = {}
 
@@ -920,6 +993,16 @@ class UIASkill(Skill):
                     cur_state,
                     desired_state,
                     element_info=fp_elem,
+                )
+            elif norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    req_loc = getattr(_req, "locator", None)
+                    fp_elem["process_name"] = getattr(req_loc, "process_name", None) or ""
+                recomputed_fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                    _req,
+                    element_info=fp_elem,
+                    request_id=str(req_id) if req_id else None,
                 )
             else:
                 recomputed_fp = compute_uia_operation_fingerprint(
@@ -1099,6 +1182,8 @@ class UIASkill(Skill):
                 summary_prefix, verb = "set_toggle_state_noop", "Toggle already in desired state on element"
             elif norm_action == "set_toggle_state":
                 summary_prefix, verb = "toggle_state_set", "Set toggle state on element"
+            elif norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                summary_prefix, verb = f"{norm_action}", f"Executed {norm_action} on element"
             else:
                 summary_prefix, verb = "toggled", "Toggled element"
             audit.log_exec_success(

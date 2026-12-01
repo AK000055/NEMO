@@ -538,6 +538,8 @@ class _MTACOMExecutor:
                 UIAPatternType.TOGGLE,
                 UIAPatternType.ITEM_CONTAINER,
                 UIAPatternType.VIRTUALIZED_ITEM,
+                UIAPatternType.SELECTION,
+                UIAPatternType.SELECTION_ITEM,
             ],
             verify_qi=False,
         )
@@ -558,6 +560,10 @@ class _MTACOMExecutor:
             patterns.append("ItemContainerPattern")
         if probed.get(UIAPatternType.VIRTUALIZED_ITEM):
             patterns.append("VirtualizedItemPattern")
+        if probed.get(UIAPatternType.SELECTION):
+            patterns.append("SelectionPattern")
+        if probed.get(UIAPatternType.SELECTION_ITEM):
+            patterns.append("SelectionItemPattern")
 
         val_str: Optional[str] = None
         if probed.get(UIAPatternType.VALUE) and not is_password_val:
@@ -578,6 +584,17 @@ class _MTACOMExecutor:
             )
             if tog_state is not None:
                 extra["toggle_state"] = int(tog_state)
+        if probed.get(UIAPatternType.SELECTION):
+            can_m = self._probe.probe_property(p_elem, com_defs.UIA_SelectionCanSelectMultiplePropertyId)
+            req_s = self._probe.probe_property(p_elem, com_defs.UIA_SelectionIsSelectionRequiredPropertyId)
+            if can_m is not None:
+                extra["can_select_multiple"] = bool(can_m)
+            if req_s is not None:
+                extra["is_selection_required"] = bool(req_s)
+        if probed.get(UIAPatternType.SELECTION_ITEM):
+            is_sel = self._probe.probe_property(p_elem, com_defs.UIA_SelectionItemIsSelectedPropertyId)
+            if is_sel is not None:
+                extra["is_selected"] = bool(is_sel)
         if probed.get(UIAPatternType.SCROLL):
             h_sc = self._probe.probe_property(p_elem, com_defs.UIA_ScrollHorizontallyScrollablePropertyId)
             v_sc = self._probe.probe_property(p_elem, com_defs.UIA_ScrollVerticallyScrollablePropertyId)
@@ -1891,6 +1908,654 @@ class _MTACOMExecutor:
                 com_defs.release_com(ptr)
             com_defs.release_com(p_pat)
 
+    def _read_selection_array(
+        self,
+        p_sel_pat: c_void_p,
+        hwnd: int,
+        *,
+        max_items: int = 50,
+    ) -> Tuple[Optional[int], List[Dict[str, Any]], int, bool]:
+        """Read selected elements from IUIAutomationSelectionPattern::GetCurrentSelection."""
+        pat_vtbl = ctypes.cast(p_sel_pat, POINTER(POINTER(c_void_p))).contents
+        get_sel_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            pat_vtbl[com_defs.IUIAutomationSelectionPatternVtbl.GetCurrentSelection]
+        )
+        p_arr = c_void_p()
+        hr = get_sel_fn(p_sel_pat, byref(p_arr))
+        if com_defs.hr_failed(hr):
+            return hr, [], 0, False
+        if not p_arr.value:
+            return None, [], 0, False
+
+        items: List[Dict[str, Any]] = []
+        total_len = 0
+        truncated = False
+        try:
+            arr_vtbl = ctypes.cast(p_arr, POINTER(POINTER(c_void_p))).contents
+            get_len = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                arr_vtbl[com_defs.IUIAutomationElementArrayVtbl.get_Length]
+            )
+            get_el = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, POINTER(c_void_p))(
+                arr_vtbl[com_defs.IUIAutomationElementArrayVtbl.GetElement]
+            )
+            len_c = c_int(0)
+            hr_len = get_len(p_arr, byref(len_c))
+            if com_defs.hr_failed(hr_len):
+                return hr_len, [], 0, False
+            total_len = max(0, int(len_c.value))
+            cap = min(total_len, max(1, min(int(max_items), 200)))
+            truncated = total_len > cap
+            for idx in range(cap):
+                p_item = c_void_p()
+                hr_el = get_el(p_arr, c_int(idx), byref(p_item))
+                if com_defs.hr_failed(hr_el) or not p_item.value:
+                    if p_item.value:
+                        com_defs.release_com(p_item)
+                    continue
+                try:
+                    pr = self._read_locator_probe_info(p_item, hwnd, 1, read_runtime_id=True)
+                    if _is_password_info(pr):
+                        items.append({"name": "<REDACTED>", "control_type": pr.get("control_type", ""), "is_password": True})
+                    else:
+                        items.append({
+                            "name": str(pr.get("name") or "")[:MAX_PROPERTY_LENGTH],
+                            "automation_id": str(pr.get("automation_id") or ""),
+                            "control_type": str(pr.get("control_type") or ""),
+                            "runtime_id": list(pr.get("runtime_id") or []),
+                        })
+                finally:
+                    com_defs.release_com(p_item)
+            return None, items, total_len, truncated
+        finally:
+            com_defs.release_com(p_arr)
+
+    def _read_selection_container_meta(
+        self,
+        p_sel_item_pat: c_void_p,
+        hwnd: int,
+    ) -> Dict[str, Any]:
+        """Inspect a SelectionItem's SelectionContainer capabilities and selection count."""
+        pat_vtbl = ctypes.cast(p_sel_item_pat, POINTER(POINTER(c_void_p))).contents
+        get_cont = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            pat_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.get_CurrentSelectionContainer]
+        )
+        p_cont = c_void_p()
+        hr = get_cont(p_sel_item_pat, byref(p_cont))
+        if com_defs.hr_failed(hr) or not p_cont.value:
+            if p_cont.value:
+                com_defs.release_com(p_cont)
+            return {}
+        try:
+            c_probe = self._read_locator_probe_info(p_cont, hwnd, 1, read_runtime_id=True)
+            sel_caps = self._probe.probe_selection_pattern(p_cont)
+            out: Dict[str, Any] = {
+                "container_name": c_probe.get("name", ""),
+                "container_automation_id": c_probe.get("automation_id", ""),
+                "container_control_type": c_probe.get("control_type", ""),
+                "container_runtime_id": c_probe.get("runtime_id", []),
+                "can_select_multiple": sel_caps.get("can_select_multiple"),
+                "is_selection_required": sel_caps.get("is_selection_required"),
+                "selected_count": None,
+                "selected_items": [],
+            }
+            p_sel_pat, s_err = self._get_pattern(
+                p_cont, com_defs.UIA_SelectionPatternId, "SelectionPattern"
+            )
+            if p_sel_pat is not None and not s_err:
+                try:
+                    hr_arr, items, total_len, _trunc = self._read_selection_array(p_sel_pat, hwnd, max_items=50)
+                    if hr_arr is None:
+                        out["selected_count"] = int(total_len)
+                        out["selected_items"] = items
+                finally:
+                    com_defs.release_com(p_sel_pat)
+            return out
+        finally:
+            com_defs.release_com(p_cont)
+
+    def _resolve_child_item_in_subtree(
+        self,
+        p_root: c_void_p,
+        root_info: Dict[str, Any],
+        hwnd: int,
+        *,
+        target_name: Optional[str] = None,
+        target_auto_id: Optional[str] = None,
+        target_ctype: Optional[Union[int, str]] = None,
+        index: Optional[int] = None,
+        max_nodes: int = 200,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[Optional[c_void_p], Optional[Dict[str, Any]], Optional[Tuple[UIAOperationStatus, str]]]:
+        """Bounded BFS subtree search under `p_root`; skips root itself."""
+        _, p_walker = self._ensure_automation()
+        walker_vtbl = ctypes.cast(p_walker, POINTER(POINTER(c_void_p))).contents
+        first_child = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            walker_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetFirstChildElement]
+        )
+        next_sibling = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            walker_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetNextSiblingElement]
+        )
+        acquired: List[c_void_p] = []
+        matches: List[Tuple[c_void_p, Dict[str, Any]]] = []
+        base_depth = int(root_info.get("depth", 1))
+        proc_name = str(root_info.get("process_name") or self.get_process_name(hwnd))
+        chosen_ptr_val: Optional[int] = None
+
+        try:
+            q: List[Tuple[c_void_p, int]] = [(p_root, 0)]
+            visited = 0
+            while q and visited < max_nodes:
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return None, None, abort
+                cur_ptr, rel_d = q.pop(0)
+                if rel_d >= MAX_TREE_DEPTH:
+                    continue
+                p_child = c_void_p()
+                hr_c = first_child(p_walker, cur_ptr, byref(p_child))
+                while not com_defs.hr_failed(hr_c) and p_child.value and visited < max_nodes:
+                    visited += 1
+                    acquired.append(p_child)
+                    try:
+                        pr = self._read_locator_probe_info(
+                            p_child, hwnd, base_depth + rel_d + 1, read_runtime_id=True
+                        )
+                    except Exception:
+                        pr = {"name": "", "automation_id": "", "control_type": "", "class_name": "", "runtime_id": []}
+                    pr["process_name"] = proc_name
+                    if self._match_virtual_probe(
+                        pr,
+                        target_name=target_name,
+                        target_auto_id=target_auto_id,
+                        target_ctype=target_ctype,
+                    ):
+                        matches.append((p_child, pr))
+                    q.append((p_child, rel_d + 1))
+                    p_next = c_void_p()
+                    hr_c = next_sibling(p_walker, p_child, byref(p_next))
+                    p_child = p_next
+                if p_child.value and p_child not in acquired:
+                    acquired.append(p_child)
+
+            if not matches:
+                return None, None, (
+                    UIAOperationStatus.ELEMENT_NOT_FOUND,
+                    f"Child item not found within subtree (visited={visited})",
+                )
+            if len(matches) > 1 and index is None:
+                return None, None, (
+                    UIAOperationStatus.AMBIGUOUS_ELEMENT,
+                    f"Ambiguous child item: {len(matches)} matches without index",
+                )
+            if index is not None:
+                if index < 0 or index >= len(matches):
+                    return None, None, (
+                        UIAOperationStatus.ELEMENT_NOT_FOUND,
+                        f"Child index {index} out of range for {len(matches)} matches",
+                    )
+                chosen_el, chosen_pr = matches[index]
+            else:
+                chosen_el, chosen_pr = matches[0]
+
+            if _is_password_info(chosen_pr):
+                return None, None, (UIAOperationStatus.ACCESS_DENIED, "Target child item is a password field")
+
+            full_info = self._read_element_info_and_runtime_id(chosen_el, hwnd, int(chosen_pr.get("depth", base_depth + 1)))
+            full_info["process_name"] = proc_name
+            if _is_password_info(full_info):
+                return None, None, (UIAOperationStatus.ACCESS_DENIED, "Target child item is a password field")
+            chosen_ptr_val = chosen_el.value
+            return chosen_el, full_info, None
+        finally:
+            for ptr in acquired:
+                if ptr.value and ptr.value != chosen_ptr_val:
+                    com_defs.release_com(ptr)
+
+    def execute_selection_readonly(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        hwnd: int,
+        op: str,
+        *,
+        max_items: int = 50,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        """Execute SAFE read-only selection queries (`get_selection`, `get_selection_capabilities`)."""
+        pats = list(elem_info.get("supported_patterns") or [])
+        has_sel = "SelectionPattern" in pats
+        has_item = "SelectionItemPattern" in pats
+
+        if not has_sel and not has_item:
+            return (
+                UIAOperationStatus.UNSUPPORTED_PATTERN,
+                com_defs.E_NOTIMPL,
+                "Element supports neither SelectionPattern nor SelectionItemPattern",
+                None,
+            )
+
+        verified: Dict[str, Any] = {
+            "operation": op,
+            "supports_selection": has_sel,
+            "supports_selection_item": has_item,
+            "supports_expand_collapse": "ExpandCollapsePattern" in pats,
+            "runtime_id": list(elem_info.get("runtime_id") or []),
+        }
+        if "expand_collapse_state" in elem_info:
+            verified["expand_collapse_state"] = elem_info["expand_collapse_state"]
+
+        if has_sel:
+            p_sel, err = self._get_pattern(p_elem, com_defs.UIA_SelectionPatternId, "SelectionPattern")
+            if err or p_sel is None:
+                return err[0], err[1], err[2], None  # type: ignore[index]
+            try:
+                sel_vtbl = ctypes.cast(p_sel, POINTER(POINTER(c_void_p))).contents
+                get_multi = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                    sel_vtbl[com_defs.IUIAutomationSelectionPatternVtbl.get_CurrentCanSelectMultiple]
+                )
+                get_req = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                    sel_vtbl[com_defs.IUIAutomationSelectionPatternVtbl.get_CurrentIsSelectionRequired]
+                )
+                cm_c, req_c = c_int(0), c_int(0)
+                get_multi(p_sel, byref(cm_c))
+                get_req(p_sel, byref(req_c))
+                verified["can_select_multiple"] = bool(cm_c.value)
+                verified["is_selection_required"] = bool(req_c.value)
+
+                hr_arr, items, total_len, trunc = self._read_selection_array(p_sel, hwnd, max_items=max_items)
+                if hr_arr is not None and com_defs.hr_failed(hr_arr):
+                    u_hr = com_defs.hr_to_uint32(hr_arr)
+                    st = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_arr) else UIAOperationStatus.FAILED
+                    return st, hr_arr, f"GetCurrentSelection failed: hr={hex(u_hr)}", None
+                verified["selected_items"] = items
+                verified["count"] = int(total_len)
+                verified["truncated"] = bool(trunc)
+            finally:
+                com_defs.release_com(p_sel)
+
+        if has_item:
+            p_si, err_i = self._get_pattern(p_elem, com_defs.UIA_SelectionItemPatternId, "SelectionItemPattern")
+            if err_i or p_si is None:
+                return err_i[0], err_i[1], err_i[2], None  # type: ignore[index]
+            try:
+                si_vtbl = ctypes.cast(p_si, POINTER(POINTER(c_void_p))).contents
+                get_isel = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                    si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.get_CurrentIsSelected]
+                )
+                isel_c = c_int(0)
+                hr_is = get_isel(p_si, byref(isel_c))
+                if com_defs.hr_failed(hr_is):
+                    u_hr = com_defs.hr_to_uint32(hr_is)
+                    st = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_is) else UIAOperationStatus.FAILED
+                    return st, hr_is, f"get_CurrentIsSelected failed: hr={hex(u_hr)}", None
+                verified["is_selected"] = bool(isel_c.value)
+                if not has_sel:
+                    c_meta = self._read_selection_container_meta(p_si, hwnd)
+                    if c_meta:
+                        verified.update(c_meta)
+                        verified["count"] = c_meta.get("selected_count", 0)
+            finally:
+                com_defs.release_com(p_si)
+
+        return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+
+    def prepare_selection_target(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        hwnd: int,
+        op: str,
+        args: Dict[str, Any],
+        *,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[
+        Optional[Tuple[UIAOperationStatus, Optional[int], str]],
+        c_void_p,
+        Dict[str, Any],
+        Dict[str, Any],
+    ]:
+        """
+        Resolve target SelectionItem (handling ComboBox safe Expand or container item lookup)
+        and enforce SelectionPattern capabilities BEFORE sending PREPARED / MUTATION_PERMIT.
+        Caller takes ownership of any newly returned target COM pointer in ctx_meta['owned_ptrs'].
+        """
+        owned_ptrs: List[c_void_p] = []
+        ctx_meta: Dict[str, Any] = {
+            "owned_ptrs": owned_ptrs,
+            "p_combobox": None,
+            "expanded_by_us": False,
+        }
+        p_target = p_elem
+        target_info = dict(elem_info)
+
+        t_name = (
+            args.get("target_name")
+            if args.get("target_name") is not None
+            else args.get("item_name")
+        )
+        t_auto_id = args.get("target_automation_id")
+        t_idx = args.get("index")
+        index_val = int(t_idx) if t_idx is not None else None
+        realize_virt = bool(args.get("realize_if_virtualized", True))
+
+        if op == "select_combobox_item":
+            if t_name is None and t_auto_id is None and index_val is None and "SelectionItemPattern" not in target_info.get("supported_patterns", []):
+                return (
+                    (
+                        UIAOperationStatus.FAILED,
+                        com_defs.E_INVALIDARG,
+                        "select_combobox_item requires item_name, target_name, target_automation_id, or index",
+                    ),
+                    p_target,
+                    target_info,
+                    ctx_meta,
+                )
+
+            if "SelectionItemPattern" not in target_info.get("supported_patterns", []):
+                ctx_meta["p_combobox"] = p_elem
+                p_child, child_info, child_err = self._resolve_child_item_in_subtree(
+                    p_elem,
+                    target_info,
+                    hwnd,
+                    target_name=str(t_name) if t_name is not None else None,
+                    target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                    index=index_val,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if p_child is None and child_err is not None and child_err[0] == UIAOperationStatus.ELEMENT_NOT_FOUND:
+                    # Safe LOW-risk ComboBox expansion ONLY to reveal popup/dropdown items
+                    if "ExpandCollapsePattern" in target_info.get("supported_patterns", []):
+                        ec_cur = target_info.get("expand_collapse_state")
+                        if ec_cur is None or int(ec_cur) == int(com_defs.ExpandCollapseState.COLLAPSED):
+                            st_e, _hr_e, _msg_e, _ver_e = self.execute_expand_collapse(p_elem, target_info, "expand")
+                            if st_e == UIAOperationStatus.SUCCESS:
+                                ctx_meta["expanded_by_us"] = True
+                                p_child, child_info, child_err = self._resolve_child_item_in_subtree(
+                                    p_elem,
+                                    target_info,
+                                    hwnd,
+                                    target_name=str(t_name) if t_name is not None else None,
+                                    target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                                    index=index_val,
+                                    cancel_handle=cancel_handle,
+                                    cancel_flag=cancel_flag,
+                                )
+                    # Fallback to ItemContainerPattern virtualized lookup if ComboBox/list virtualized
+                    if (
+                        p_child is None
+                        and realize_virt
+                        and "ItemContainerPattern" in target_info.get("supported_patterns", [])
+                    ):
+                        v_args = {
+                            "target_name": t_name,
+                            "target_automation_id": t_auto_id,
+                            "index": index_val,
+                            "max_items": int(args.get("max_items", 50) or 50),
+                            "realize": True,
+                        }
+                        st_v, hr_v, msg_v, f_info, _v_ver = self.execute_find_virtualized_item(
+                            p_elem, target_info, hwnd, arguments=v_args, cancel_handle=cancel_handle, cancel_flag=cancel_flag
+                        )
+                        if st_v == UIAOperationStatus.SUCCESS and f_info is not None:
+                            rid = f_info.get("runtime_id") or []
+                            re_loc = UIALocator(
+                                hwnd=hwnd,
+                                runtime_id=rid if rid else None,
+                                automation_id=f_info.get("automation_id") or None,
+                                element_name=f_info.get("name") or None,
+                                require_unique=True,
+                            )
+                            p_child, child_info, child_err = self.resolve_element_once(
+                                hwnd, re_loc, cancel_handle=cancel_handle, cancel_flag=cancel_flag
+                            )
+                        elif st_v != UIAOperationStatus.SUCCESS:
+                            child_err = (st_v, msg_v or "Virtualized lookup failed")
+
+                if p_child is None or child_info is None or child_err is not None:
+                    st_f, msg_f = child_err if child_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "ComboBox item not found")
+                    return (st_f, com_defs.E_FAIL, msg_f), p_target, target_info, ctx_meta
+
+                owned_ptrs.append(p_child)
+                p_target = p_child
+                target_info = child_info
+
+        elif op in ("select_item", "add_to_selection", "remove_from_selection"):
+            # Allow container locator + item_name/target_name OR direct item locator
+            if "SelectionItemPattern" not in target_info.get("supported_patterns", []):
+                if t_name is not None or t_auto_id is not None or index_val is not None:
+                    p_child, child_info, child_err = self._resolve_child_item_in_subtree(
+                        p_elem,
+                        target_info,
+                        hwnd,
+                        target_name=str(t_name) if t_name is not None else None,
+                        target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                        index=index_val,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                    if (
+                        p_child is None
+                        and realize_virt
+                        and "ItemContainerPattern" in target_info.get("supported_patterns", [])
+                    ):
+                        v_args = {
+                            "target_name": t_name,
+                            "target_automation_id": t_auto_id,
+                            "index": index_val,
+                            "max_items": int(args.get("max_items", 50) or 50),
+                            "realize": True,
+                        }
+                        st_v, _hr_v, msg_v, f_info, _v_ver = self.execute_find_virtualized_item(
+                            p_elem, target_info, hwnd, arguments=v_args, cancel_handle=cancel_handle, cancel_flag=cancel_flag
+                        )
+                        if st_v == UIAOperationStatus.SUCCESS and f_info is not None:
+                            rid = f_info.get("runtime_id") or []
+                            re_loc = UIALocator(
+                                hwnd=hwnd,
+                                runtime_id=rid if rid else None,
+                                automation_id=f_info.get("automation_id") or None,
+                                element_name=f_info.get("name") or None,
+                                require_unique=True,
+                            )
+                            p_child, child_info, child_err = self.resolve_element_once(
+                                hwnd, re_loc, cancel_handle=cancel_handle, cancel_flag=cancel_flag
+                            )
+                        elif st_v != UIAOperationStatus.SUCCESS:
+                            child_err = (st_v, msg_v or "Virtualized item lookup failed")
+
+                    if p_child is None or child_info is None or child_err is not None:
+                        st_f, msg_f = child_err if child_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "Selection item not found")
+                        return (st_f, com_defs.E_FAIL, msg_f), p_target, target_info, ctx_meta
+                    owned_ptrs.append(p_child)
+                    p_target = p_child
+                    target_info = child_info
+
+        if _is_password_info(target_info):
+            return (
+                (UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Password control prohibited for selection"),
+                p_target,
+                target_info,
+                ctx_meta,
+            )
+
+        if "SelectionItemPattern" not in target_info.get("supported_patterns", []):
+            return (
+                (
+                    UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    com_defs.E_NOTIMPL,
+                    f"Element ({target_info.get('control_type', '')}) does not support SelectionItemPattern",
+                ),
+                p_target,
+                target_info,
+                ctx_meta,
+            )
+
+        # Read pre-selection state + container capabilities BEFORE PREPARED/permit
+        p_si, err_si = self._get_pattern(p_target, com_defs.UIA_SelectionItemPatternId, "SelectionItemPattern")
+        if err_si or p_si is None:
+            return err_si, p_target, target_info, ctx_meta
+        try:
+            si_vtbl = ctypes.cast(p_si, POINTER(POINTER(c_void_p))).contents
+            get_isel = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.get_CurrentIsSelected]
+            )
+            isel_c = c_int(0)
+            hr_is = get_isel(p_si, byref(isel_c))
+            if com_defs.hr_failed(hr_is):
+                u_hr = com_defs.hr_to_uint32(hr_is)
+                st_s = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_is) else UIAOperationStatus.FAILED
+                return (st_s, hr_is, f"get_CurrentIsSelected failed: hr={hex(u_hr)}"), p_target, target_info, ctx_meta
+            pre_selected = bool(isel_c.value)
+            target_info["is_selected"] = pre_selected
+            target_info["pre_is_selected"] = pre_selected
+
+            c_meta = self._read_selection_container_meta(p_si, hwnd)
+            if c_meta:
+                target_info["can_select_multiple"] = c_meta.get("can_select_multiple")
+                target_info["is_selection_required"] = c_meta.get("is_selection_required")
+                target_info["pre_selection_count"] = c_meta.get("selected_count")
+                target_info["selection_container"] = {
+                    "name": c_meta.get("container_name", ""),
+                    "automation_id": c_meta.get("container_automation_id", ""),
+                    "control_type": c_meta.get("container_control_type", ""),
+                }
+
+            # Capability validation BEFORE MUTATION_PERMIT
+            if op == "add_to_selection":
+                if c_meta.get("can_select_multiple") is False:
+                    return (
+                        (
+                            UIAOperationStatus.UNSUPPORTED_PATTERN,
+                            com_defs.E_NOTIMPL,
+                            "Container does not support multiple selection (CanSelectMultiple=False)",
+                        ),
+                        p_target,
+                        target_info,
+                        ctx_meta,
+                    )
+            elif op == "remove_from_selection":
+                if c_meta.get("is_selection_required") is True:
+                    cnt = c_meta.get("selected_count")
+                    if (pre_selected and cnt is not None and int(cnt) <= 1) or (not pre_selected and cnt is not None and int(cnt) == 0):
+                        return (
+                            (
+                                UIAOperationStatus.FAILED,
+                                com_defs.E_FAIL,
+                                "Cannot remove last selected item when IsSelectionRequired=True",
+                            ),
+                            p_target,
+                            target_info,
+                            ctx_meta,
+                        )
+        finally:
+            com_defs.release_com(p_si)
+
+        return None, p_target, target_info, ctx_meta
+
+    def execute_selection_mutation(
+        self,
+        p_target: c_void_p,
+        target_info: Dict[str, Any],
+        hwnd: int,
+        op: str,
+        *,
+        p_combobox: Optional[c_void_p] = None,
+        collapse_after: bool = True,
+        expanded_by_us: bool = False,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        """Execute Select / AddToSelection / RemoveFromSelection after MUTATION_PERMIT + verify."""
+        p_si, err = self._get_pattern(p_target, com_defs.UIA_SelectionItemPatternId, "SelectionItemPattern")
+        if err or p_si is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
+
+        pre_selected = bool(target_info.get("pre_is_selected", target_info.get("is_selected", False)))
+        try:
+            si_vtbl = ctypes.cast(p_si, POINTER(POINTER(c_void_p))).contents
+            if op in ("select_item", "select_combobox_item"):
+                mut_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                    si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.Select]
+                )
+            elif op == "add_to_selection":
+                mut_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                    si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.AddToSelection]
+                )
+            elif op == "remove_from_selection":
+                mut_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                    si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.RemoveFromSelection]
+                )
+            else:
+                return UIAOperationStatus.FAILED, com_defs.E_INVALIDARG, f"Unknown selection op: {op}", None
+
+            hr = mut_fn(p_si)
+            if com_defs.hr_failed(hr):
+                u_hr = com_defs.hr_to_uint32(hr)
+                st = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr) else UIAOperationStatus.FAILED
+                return st, hr, f"{op} failed: hr={hex(u_hr)}", None
+
+            # Post-selection verification
+            get_isel = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                si_vtbl[com_defs.IUIAutomationSelectionItemPatternVtbl.get_CurrentIsSelected]
+            )
+            post_c = c_int(-1)
+            hr_post = get_isel(p_si, byref(post_c))
+            if com_defs.hr_failed(hr_post):
+                u_hr = com_defs.hr_to_uint32(hr_post)
+                st = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_post) else UIAOperationStatus.FAILED
+                return st, hr_post, f"Post-selection get_CurrentIsSelected failed: hr={hex(u_hr)}", None
+            post_selected = bool(post_c.value)
+            want_selected = op != "remove_from_selection"
+            c_meta = self._read_selection_container_meta(p_si, hwnd)
+
+            collapsed_done = False
+            if op == "select_combobox_item" and collapse_after and p_combobox is not None:
+                p_ec, _ec_err = self._get_pattern(
+                    p_combobox, com_defs.UIA_ExpandCollapsePatternId, "ExpandCollapsePattern"
+                )
+                if p_ec is not None:
+                    try:
+                        ec_vtbl = ctypes.cast(p_ec, POINTER(POINTER(c_void_p))).contents
+                        get_ec = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_int))(
+                            ec_vtbl[com_defs.IUIAutomationExpandCollapsePatternVtbl.get_CurrentExpandCollapseState]
+                        )
+                        coll_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                            ec_vtbl[com_defs.IUIAutomationExpandCollapsePatternVtbl.Collapse]
+                        )
+                        cur_ec = c_int(-1)
+                        get_ec(p_ec, byref(cur_ec))
+                        if int(cur_ec.value) != int(com_defs.ExpandCollapseState.COLLAPSED):
+                            if not com_defs.hr_failed(coll_fn(p_ec)):
+                                collapsed_done = True
+                    finally:
+                        com_defs.release_com(p_ec)
+
+            verified = {
+                "operation": op,
+                "is_selected": post_selected,
+                "pre_is_selected": pre_selected,
+                "selected_name": target_info.get("name", ""),
+                "selected_automation_id": target_info.get("automation_id", ""),
+                "selected_items": c_meta.get("selected_items", []),
+                "selected_count": c_meta.get("selected_count"),
+                "can_select_multiple": c_meta.get("can_select_multiple"),
+                "is_selection_required": c_meta.get("is_selection_required"),
+                "expanded_for_discovery": bool(expanded_by_us),
+                "collapsed_after": bool(collapsed_done),
+                "noop": bool(post_selected == pre_selected and op == "remove_from_selection" and not pre_selected),
+                "runtime_id": list(target_info.get("runtime_id") or []),
+            }
+            if post_selected != want_selected:
+                return (
+                    UIAOperationStatus.FAILED,
+                    com_defs.E_FAIL,
+                    f"Post-selection state mismatch: expected is_selected={want_selected}, got {post_selected}",
+                    verified,
+                )
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
+        finally:
+            com_defs.release_com(p_si)
+
 
 # ---------------------------------------------------------------------------
 # UIAWorkerProcess
@@ -2091,6 +2756,7 @@ class UIAWorkerProcess:
             self._permit_events[req.request_id] = (permit_event, permit_box)
 
         p_elem: Optional[c_void_p] = None
+        cleanup_ptrs: List[c_void_p] = []
         try:
             abort = executor.check_abort(cancel_handle, cancel_flag)
             if abort:
@@ -2591,46 +3257,117 @@ class UIAWorkerProcess:
                 )
                 return
 
-            if op in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
-                # Pre-check password, pattern support, and no-op BEFORE PREPARED
-                if op == "set_value" and elem_info.get("is_password"):
+            if op in ("get_selection", "get_selection_capabilities"):
+                abort = executor.check_abort(cancel_handle, cancel_flag)
+                if abort:
                     self._send_result(
                         request_id=req.request_id,
                         operation_id=req.operation_id,
-                        status=UIAOperationStatus.ACCESS_DENIED,
+                        status=abort[0],
                         may_have_mutated=False,
                         element_info=elem_info,
-                        error_code=com_defs.E_ACCESSDENIED,
-                        error_message="Cannot set value on password control",
-                        last_known_state="VALIDATED",
+                        error_message=abort[1],
+                        last_known_state="PREPARED",
                         execution_ms=(time.perf_counter() - t0) * 1000.0,
                     )
                     return
+                max_it = int(args.get("max_items", 50) or 50)
+                status, hres, emsg, verified = executor.execute_selection_readonly(
+                    p_elem, elem_info, target_hwnd, op, max_items=max_it
+                )
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
 
-                required_pat = {
-                    "invoke_element": "InvokePattern",
-                    "set_value": "ValuePattern",
-                    "toggle": "TogglePattern",
-                    "set_toggle_state": "TogglePattern",
-                }[op]
-                if required_pat not in elem_info.get("supported_patterns", []):
-                    self._send_result(
-                        request_id=req.request_id,
-                        operation_id=req.operation_id,
-                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
-                        may_have_mutated=False,
-                        element_info=elem_info,
-                        error_code=com_defs.E_NOTIMPL,
-                        error_message=f"Element does not support {required_pat}",
-                        last_known_state="VALIDATED",
-                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+            if op in (
+                "invoke_element",
+                "set_value",
+                "toggle",
+                "set_toggle_state",
+                "select_item",
+                "add_to_selection",
+                "remove_from_selection",
+                "select_combobox_item",
+            ):
+                # Pre-check password, pattern support, and capability checks BEFORE PREPARED
+                sel_ctx: Dict[str, Any] = {}
+                if op in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                    prep_err, p_sel_target, sel_elem_info, sel_ctx = executor.prepare_selection_target(
+                        p_elem,
+                        elem_info,
+                        target_hwnd,
+                        op,
+                        extra_args,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
                     )
-                    return
+                    cleanup_ptrs.extend(sel_ctx.get("owned_ptrs") or [])
+                    if prep_err is not None:
+                        st_p, hr_p, msg_p = prep_err
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=st_p,
+                            may_have_mutated=False,
+                            element_info=sel_elem_info,
+                            error_code=hr_p,
+                            error_message=msg_p,
+                            last_known_state="VALIDATED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+                    p_target_exec = p_sel_target
+                    elem_info = sel_elem_info
+                else:
+                    p_target_exec = p_elem
+                    if op == "set_value" and elem_info.get("is_password"):
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=UIAOperationStatus.ACCESS_DENIED,
+                            may_have_mutated=False,
+                            element_info=elem_info,
+                            error_code=com_defs.E_ACCESSDENIED,
+                            error_message="Cannot set value on password control",
+                            last_known_state="VALIDATED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+
+                    required_pat = {
+                        "invoke_element": "InvokePattern",
+                        "set_value": "ValuePattern",
+                        "toggle": "TogglePattern",
+                        "set_toggle_state": "TogglePattern",
+                    }[op]
+                    if required_pat not in elem_info.get("supported_patterns", []):
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                            may_have_mutated=False,
+                            element_info=elem_info,
+                            error_code=com_defs.E_NOTIMPL,
+                            error_message=f"Element does not support {required_pat}",
+                            last_known_state="VALIDATED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
 
                 desired_toggle_state: Optional[int] = None
                 if op in ("toggle", "set_toggle_state"):
                     if elem_info.get("toggle_state") is None:
-                        _, _, _, t_probe = executor.execute_toggle(p_elem, elem_info, "get_toggle_state")
+                        _, _, _, t_probe = executor.execute_toggle(p_target_exec, elem_info, "get_toggle_state")
                         if isinstance(t_probe, dict) and "toggle_state" in t_probe:
                             elem_info["toggle_state"] = int(t_probe["toggle_state"])
                     if op == "set_toggle_state":
@@ -2745,13 +3482,23 @@ class UIAWorkerProcess:
                     return
 
                 if op == "invoke_element":
-                    status, hres, emsg, verified = executor.execute_invoke(p_elem, elem_info)
+                    status, hres, emsg, verified = executor.execute_invoke(p_target_exec, elem_info)
                 elif op == "set_value":
                     val = str(args.get("value", ""))
-                    status, hres, emsg, verified = executor.execute_set_value(p_elem, elem_info, val)
+                    status, hres, emsg, verified = executor.execute_set_value(p_target_exec, elem_info, val)
+                elif op in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                    status, hres, emsg, verified = executor.execute_selection_mutation(
+                        p_target_exec,
+                        elem_info,
+                        target_hwnd,
+                        op,
+                        p_combobox=sel_ctx.get("p_combobox"),
+                        collapse_after=bool(args.get("collapse_after", True)),
+                        expanded_by_us=bool(sel_ctx.get("expanded_by_us", False)),
+                    )
                 else:
                     status, hres, emsg, verified = executor.execute_toggle(
-                        p_elem,
+                        p_target_exec,
                         elem_info,
                         op,
                         desired_state=desired_toggle_state,
@@ -2762,7 +3509,16 @@ class UIAWorkerProcess:
                     operation_id=req.operation_id,
                     status=status,
                     may_have_mutated=bool(
-                        op in ("toggle", "set_toggle_state")
+                        op in (
+                            "invoke_element",
+                            "set_value",
+                            "toggle",
+                            "set_toggle_state",
+                            "select_item",
+                            "add_to_selection",
+                            "remove_from_selection",
+                            "select_combobox_item",
+                        )
                         and status == UIAOperationStatus.SUCCESS
                         and not bool((verified or {}).get("noop"))
                     ),
@@ -2795,6 +3551,12 @@ class UIAWorkerProcess:
                 execution_ms=(time.perf_counter() - t0) * 1000.0,
             )
         finally:
+            for cptr in cleanup_ptrs:
+                try:
+                    if cptr and cptr.value and (p_elem is None or cptr.value != p_elem.value):
+                        com_defs.release_com(cptr)
+                except Exception:
+                    pass
             if p_elem is not None:
                 com_defs.release_com(p_elem)
             self._close_win_handle(cancel_handle)

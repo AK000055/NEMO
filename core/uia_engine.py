@@ -102,11 +102,17 @@ PHASE27B2_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B1_ALLOWED_OPERATIONS | fr
     }
 )
 
-# Phase 27B.3 operations: Phase 27B.2 + Virtualized Item Resolution (M2).
+# Phase 27B.3 operations: Phase 27B.2 + Virtualized Item Resolution (M2) + Selection (M3).
 PHASE27B3_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B2_ALLOWED_OPERATIONS | frozenset(
     {
         "find_virtualized_item",
         "realize_virtualized_item",
+        "get_selection",
+        "get_selection_capabilities",
+        "select_item",
+        "add_to_selection",
+        "remove_from_selection",
+        "select_combobox_item",
     }
 )
 
@@ -131,6 +137,12 @@ _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "get_toggle_state": UIAPatternType.TOGGLE,
     "find_virtualized_item": UIAPatternType.ITEM_CONTAINER,
     "realize_virtualized_item": UIAPatternType.VIRTUALIZED_ITEM,
+    "get_selection": UIAPatternType.SELECTION,
+    "get_selection_capabilities": UIAPatternType.SELECTION,
+    "select_item": UIAPatternType.SELECTION_ITEM,
+    "add_to_selection": UIAPatternType.SELECTION_ITEM,
+    "remove_from_selection": UIAPatternType.SELECTION_ITEM,
+    "select_combobox_item": UIAPatternType.SELECTION_ITEM,
 }
 
 _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
@@ -154,6 +166,12 @@ _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
     "get_toggle_state": "TogglePattern",
     "find_virtualized_item": "ItemContainerPattern",
     "realize_virtualized_item": "VirtualizedItemPattern",
+    "get_selection": None,  # supports SelectionPattern OR SelectionItemPattern
+    "get_selection_capabilities": None,
+    "select_item": "SelectionItemPattern",
+    "add_to_selection": "SelectionItemPattern",
+    "remove_from_selection": "SelectionItemPattern",
+    "select_combobox_item": None,  # ComboBox uses ExpandCollapsePattern + child SelectionItemPattern
 }
 
 # Authoritative UIA operation -> canonical RiskLevel string ("SAFE"|"LOW"|"DANGEROUS")
@@ -165,6 +183,8 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "get_scroll_state": "SAFE",
     "get_expand_state": "SAFE",
     "get_toggle_state": "SAFE",
+    "get_selection": "SAFE",
+    "get_selection_capabilities": "SAFE",
     "set_focus": "LOW",
     "scroll_vertical": "LOW",
     "scroll_horizontal": "LOW",
@@ -179,6 +199,10 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "set_value": "DANGEROUS",
     "toggle": "DANGEROUS",
     "set_toggle_state": "DANGEROUS",
+    "select_item": "DANGEROUS",
+    "add_to_selection": "DANGEROUS",
+    "remove_from_selection": "DANGEROUS",
+    "select_combobox_item": "DANGEROUS",
     "execute_manifest": "DANGEROUS",
 }
 
@@ -506,6 +530,40 @@ class RequestInterpreter:
                 if not cloc.is_specific_enough():
                     raise UIALocatorError(f"container_locator for {norm} is too vague")
                 req_args["container_locator"] = cloc.to_dict()
+
+        if norm in (
+            "get_selection",
+            "get_selection_capabilities",
+            "select_item",
+            "add_to_selection",
+            "remove_from_selection",
+            "select_combobox_item",
+        ):
+            if "max_items" in req_args and req_args["max_items"] is not None:
+                mi = req_args["max_items"]
+                if isinstance(mi, bool) or not isinstance(mi, int) or mi < 1:
+                    raise UIAContractError(f"Invalid max_items for {norm}: {mi!r}")
+                req_args["max_items"] = min(int(mi), 200)
+            if "index" in req_args and req_args["index"] is not None:
+                ix = req_args["index"]
+                if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
+                    raise UIAContractError(f"Invalid index for {norm}: {ix!r}")
+            for _bkey in ("collapse_after", "realize_if_virtualized"):
+                if _bkey in req_args and req_args[_bkey] is not None and not isinstance(req_args[_bkey], bool):
+                    raise UIAContractError(f"{norm} '{_bkey}' must be bool")
+            if norm == "select_combobox_item":
+                has_selector = any(
+                    req_args.get(k) is not None
+                    for k in ("item_name", "target_name", "target_automation_id", "index")
+                )
+                is_direct_item = bool(
+                    contract_loc.runtime_id
+                    or str(contract_loc.control_type or "").lower() in ("listitem", "comboboxitem")
+                )
+                if not has_selector and not is_direct_item:
+                    raise UIAContractError(
+                        "select_combobox_item requires item_name, target_name, target_automation_id, or index"
+                    )
 
         return UIAOperationRequest.create(
             operation_type=norm,
@@ -1396,6 +1454,214 @@ class VirtualizedItemHandler(BasePatternHandler):
         )
 
 
+class SelectionPatternHandler(BasePatternHandler):
+    """
+    Stateless handler for SelectionPattern & SelectionItemPattern (M3).
+
+    - get_selection / get_selection_capabilities: SAFE read-only queries.
+    - select_item / add_to_selection / remove_from_selection / select_combobox_item:
+      DANGEROUS state mutations enforcing capability checks, two-phase
+      PREPARED -> MUTATION_PERMIT gating, and selection-transition SHA-256
+      fingerprints.
+    """
+
+    pattern = UIAPatternType.SELECTION_ITEM
+    operation_type = "select_item"
+    required_pattern = None
+    risk_level = "DANGEROUS"
+    requires_mutation_permit = True
+    operations = [
+        "get_selection",
+        "get_selection_capabilities",
+        "select_item",
+        "add_to_selection",
+        "remove_from_selection",
+        "select_combobox_item",
+    ]
+
+    def prepare(self, element_info: Dict[str, Any], operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage 3 check: password ban + SelectionPattern / SelectionItemPattern capability validation."""
+        if bool(element_info.get("is_password", False)):
+            raise UIASecurityError("Password control prohibited for selection operations")
+        patterns = list(element_info.get("supported_patterns") or [])
+        op = str(operation or "").strip().lower()
+
+        if op in ("get_selection", "get_selection_capabilities"):
+            if "SelectionPattern" not in patterns and "SelectionItemPattern" not in patterns:
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    "reason": (
+                        f"Element ({element_info.get('control_type', '')}) supports neither "
+                        "SelectionPattern nor SelectionItemPattern"
+                    ),
+                }
+            return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": False}
+
+        if op == "select_combobox_item":
+            has_combo = "ExpandCollapsePattern" in patterns or "SelectionPattern" in patterns or "SelectionItemPattern" in patterns
+            if not has_combo:
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                    "reason": "ComboBox control lacks ExpandCollapsePattern/SelectionPattern/SelectionItemPattern",
+                }
+            return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": True}
+
+        # select_item / add_to_selection / remove_from_selection
+        has_container_lookup = any(
+            args.get(k) is not None
+            for k in ("target_name", "item_name", "target_automation_id", "index")
+        )
+        if "SelectionItemPattern" not in patterns and not (has_container_lookup and ("SelectionPattern" in patterns or "ItemContainerPattern" in patterns)):
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "reason": f"Element ({element_info.get('control_type', '')}) does not support SelectionItemPattern",
+            }
+        if op == "add_to_selection" and element_info.get("can_select_multiple") is False:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "reason": "Container does not support multiple selection (CanSelectMultiple=False)",
+            }
+        if op == "remove_from_selection" and element_info.get("is_selection_required") is True:
+            cnt = element_info.get("pre_selection_count", element_info.get("selected_count"))
+            is_sel = bool(element_info.get("pre_is_selected", element_info.get("is_selected", False)))
+            if is_sel and cnt is not None and int(cnt) <= 1:
+                return {
+                    "supported": False,
+                    "status": UIAOperationStatus.FAILED,
+                    "reason": "Cannot remove last selected item when IsSelectionRequired=True",
+                }
+        return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": True}
+
+    def check_capability(self, elem_info: Dict[str, Any], request: UIAOperationRequest) -> None:
+        prep = self.prepare(elem_info, request.operation_type, request.arguments or {})
+        if not prep.get("supported"):
+            st = prep.get("status")
+            reason = str(prep.get("reason") or "Selection capability check failed")
+            if st == UIAOperationStatus.FAILED:
+                raise UIAContractError(reason)
+            raise UIAPatternNotSupportedError(reason)
+
+    @staticmethod
+    def build_confirmation_fingerprint(
+        request: UIAOperationRequest,
+        *,
+        element_info: Optional[Dict[str, Any]] = None,
+        request_id: Optional[str] = None,
+    ) -> str:
+        """
+        Compute canonical SHA-256 confirmation fingerprint binding container/item
+        HWND, PID, AutomationId, ControlType, RuntimeId, hashed element name,
+        requested item selector, and selection transition (desired_selected).
+        """
+        einfo = dict(element_info or {})
+        args = dict(request.arguments or {})
+        norm_op = str(request.operation_type or "").strip().lower()
+        raw_name = einfo.get("name")
+        if raw_name is None:
+            raw_name = getattr(request.locator, "element_name", None)
+        elem_name_hash = (
+            hashlib.sha256(str(raw_name).encode("utf-8")).hexdigest()
+            if raw_name is not None
+            else None
+        )
+        req_item = args.get("target_name") if args.get("target_name") is not None else args.get("item_name")
+        req_item_hash = (
+            hashlib.sha256(str(req_item).encode("utf-8")).hexdigest()
+            if req_item is not None
+            else None
+        )
+        pre_sel_raw = einfo.get("pre_is_selected", einfo.get("is_selected"))
+        payload = {
+            "action": norm_op,
+            "hwnd": int(einfo.get("hwnd") or getattr(request.locator, "hwnd", 0) or 0),
+            "process_id": int(einfo.get("process_id") or getattr(request.locator, "pid", 0) or 0),
+            "automation_id": str(einfo.get("automation_id") or getattr(request.locator, "automation_id", "") or ""),
+            "control_type": str(einfo.get("control_type") or ""),
+            "element_name_hash": elem_name_hash,
+            "runtime_id": list(einfo.get("runtime_id") or getattr(request.locator, "runtime_id", None) or []),
+            "pre_is_selected": bool(pre_sel_raw) if pre_sel_raw is not None else None,
+            "desired_selected": False if norm_op == "remove_from_selection" else True,
+            "item_name_hash": req_item_hash,
+            "target_automation_id": str(args.get("target_automation_id") or ""),
+            "target_index": int(args["index"]) if args.get("index") is not None else None,
+            "request_id": str(request_id) if request_id else None,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+
+        prep = self.prepare(elem_d, request.operation_type, request.arguments or {})
+        if not prep.get("supported"):
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=prep.get("status", UIAOperationStatus.UNSUPPORTED_PATTERN),
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                error_message=str(prep.get("reason") or "Selection unsupported"),
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        op = request.operation_type
+        if op in ("get_selection", "get_selection_capabilities"):
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": op,
+                    "supports_selection": "SelectionPattern" in (elem_d.get("supported_patterns") or []),
+                    "supports_selection_item": "SelectionItemPattern" in (elem_d.get("supported_patterns") or []),
+                    "can_select_multiple": elem_d.get("can_select_multiple"),
+                    "is_selection_required": elem_d.get("is_selection_required"),
+                    "is_selected": elem_d.get("is_selected"),
+                    "selected_items": list(elem_d.get("selected_items") or []),
+                    "count": len(elem_d.get("selected_items") or []),
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        want_sel = op != "remove_from_selection"
+        pre_sel = bool(elem_d.get("is_selected", False))
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=True,
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state={
+                "operation": op,
+                "is_selected": want_sel,
+                "pre_is_selected": pre_sel,
+                "selected_name": str((request.arguments or {}).get("item_name") or (request.arguments or {}).get("target_name") or elem_d.get("name") or ""),
+                "collapsed_after": bool((request.arguments or {}).get("collapse_after", True)) if op == "select_combobox_item" else False,
+            },
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
 _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "discover_windows": DiscoverWindowsHandler(),
     "inspect_window": InspectWindowHandler(),
@@ -1417,6 +1683,12 @@ _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "get_toggle_state": TogglePatternHandler(),
     "find_virtualized_item": VirtualizedItemHandler(),
     "realize_virtualized_item": VirtualizedItemHandler(),
+    "get_selection": SelectionPatternHandler(),
+    "get_selection_capabilities": SelectionPatternHandler(),
+    "select_item": SelectionPatternHandler(),
+    "add_to_selection": SelectionPatternHandler(),
+    "remove_from_selection": SelectionPatternHandler(),
+    "select_combobox_item": SelectionPatternHandler(),
 }
 
 
@@ -1532,6 +1804,7 @@ class UIAInteractionEngine:
         self.expand_collapse_handler = _HANDLER_REGISTRY["expand"]
         self.toggle_handler = _HANDLER_REGISTRY["toggle"]
         self.virtualized_handler = _HANDLER_REGISTRY["find_virtualized_item"]
+        self.selection_handler = _HANDLER_REGISTRY["select_item"]
         if approved_app_names is not None:
             self._approved_app_names: Set[str] = {
                 str(a).lower().strip() for a in approved_app_names if str(a).strip()
@@ -1672,7 +1945,16 @@ class UIAInteractionEngine:
         if estop is not None and getattr(self._adapter, "_emergency_stop", None) is None:
             self._adapter._emergency_stop = estop
 
-        if request.operation_type in ("invoke_element", "set_value", "toggle", "set_toggle_state"):
+        if request.operation_type in (
+            "invoke_element",
+            "set_value",
+            "toggle",
+            "set_toggle_state",
+            "select_item",
+            "add_to_selection",
+            "remove_from_selection",
+            "select_combobox_item",
+        ):
             # Stage 2: Single-walk element resolution on mock adapter
             hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
             leg_loc = to_legacy_locator(request.locator)
@@ -2327,6 +2609,7 @@ __all__ = [
     "PHASE27B1_ALLOWED_OPERATIONS",
     "PHASE27B2_ALLOWED_OPERATIONS",
     "PHASE27B3_ALLOWED_OPERATIONS",
+    "SelectionPatternHandler",
     "VirtualizedItemHandler",
     "RequestInterpreter",
     "ScrollPatternHandler",

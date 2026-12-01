@@ -172,6 +172,8 @@ def compute_uia_operation_fingerprint(
     locator: UIALocator,
     value: Optional[str] = None,
     request_id: Optional[str] = None,
+    item_name: Optional[str] = None,
+    target_automation_id: Optional[str] = None,
 ) -> str:
     """
     Compute canonical SHA-256 operation fingerprint binding a consequential UIA
@@ -197,7 +199,7 @@ def compute_uia_operation_fingerprint(
         if getattr(locator, "automation_id", None) is not None
         else getattr(resolved_element, "automation_id", None)
     )
-    fingerprint_data = {
+    fingerprint_data: Dict[str, Any] = {
         "action": norm_action,
         "process_id": int(resolved_element.process_id),
         "hwnd": int(resolved_element.hwnd),
@@ -207,6 +209,13 @@ def compute_uia_operation_fingerprint(
         "value_hash": value_hash,
         "request_id": str(request_id) if request_id else None,
     }
+    if norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+        fingerprint_data["item_name_hash"] = (
+            hashlib.sha256(str(item_name).encode("utf-8")).hexdigest()
+            if item_name is not None
+            else None
+        )
+        fingerprint_data["target_automation_id"] = str(target_automation_id or "")
     canonical = json.dumps(fingerprint_data, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
