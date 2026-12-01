@@ -1275,6 +1275,7 @@ def _build_registry() -> ToolRegistry:
         from core.uia_contracts import UIAOperationRequest, UIAOperationStatus
         from core.uia_engine import (
             ErrorMapper,
+            MenuPatternHandler,
             SelectionPatternHandler,
             TogglePatternHandler,
             legacy_element_from_dict,
@@ -1338,6 +1339,15 @@ def _build_registry() -> ToolRegistry:
                 if not fp_elem.get("process_name"):
                     fp_elem["process_name"] = getattr(loc, "process_name", None) or ""
                 recomputed_fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                    req_obj,
+                    element_info=fp_elem,
+                    request_id=kwargs.get("request_id"),
+                )
+            elif action == "activate_menu_item":
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    fp_elem["process_name"] = getattr(loc, "process_name", None) or ""
+                recomputed_fp = MenuPatternHandler.build_confirmation_fingerprint(
                     req_obj,
                     element_info=fp_elem,
                     request_id=kwargs.get("request_id"),
@@ -1562,6 +1572,36 @@ def _build_registry() -> ToolRegistry:
         target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
         s_args = _extract_sel_args(item_name=item_name, target_name=target_name, target_automation_id=target_automation_id, index=index, collapse_after=collapse_after, realize_if_virtualized=realize_if_virtualized)
         return _run_uia_consequential("select_combobox_item", target_hwnd=target_hwnd, loc=loc, arguments=s_args, kwargs=kwargs)
+
+    def _uia_find_menu_items_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, menu_path=None, max_items=100, max_depth=3, collapse_after=False, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        m_args: Dict[str, Any] = {"max_items": int(max_items), "max_depth": int(max_depth), "collapse_after": bool(collapse_after)}
+        if menu_path is not None:
+            m_args["menu_path"] = menu_path
+        return _run_uia_readonly("find_menu_items", hwnd=target_hwnd, locator=loc, arguments=m_args, **kwargs)
+
+    def _uia_navigate_menu_path_handler(hwnd=None, menu_path=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, max_items=100, collapse_after=False, expand_last=True, **kwargs):
+        if menu_path is None:
+            raise ValueError("menu_path is required for navigate_menu_path")
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        m_args: Dict[str, Any] = {
+            "menu_path": menu_path,
+            "max_items": int(max_items),
+            "collapse_after": bool(collapse_after),
+            "expand_last": bool(expand_last),
+        }
+        if index is not None:
+            m_args["index"] = int(index)
+        return _run_uia_readonly("navigate_menu_path", hwnd=target_hwnd, locator=loc, arguments=m_args, **kwargs)
+
+    def _uia_activate_menu_item_handler(hwnd=None, menu_path=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, max_items=100, **kwargs):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        m_args: Dict[str, Any] = {"max_items": int(max_items)}
+        if menu_path is not None:
+            m_args["menu_path"] = menu_path
+        if index is not None:
+            m_args["index"] = int(index)
+        return _run_uia_consequential("activate_menu_item", target_hwnd=target_hwnd, loc=loc, arguments=m_args, kwargs=kwargs)
 
     def _uia_get_toggle_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
         target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
@@ -2070,6 +2110,59 @@ def _build_registry() -> ToolRegistry:
             tags        = ["uia", "selection", _sel_name],
             handler     = _sel_handler,
         ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::find_menu_items",
+        module      = "uia",
+        action      = "find_menu_items",
+        description = "Discover menu items in a MenuBar/Menu or submenu path without invoking any actions.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.SAFE,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("menu_path", "list", required=False, description="Optional submenu path to inspect without activating"),
+            ParamSpec("max_items", "int", required=False, default=100, description="Bounded max items (1..200)"),
+            ParamSpec("max_depth", "int", required=False, default=3, description="Bounded depth (1..6)"),
+        ],
+        aliases     = ["find menu items", "list menu items", "uia find menu items"],
+        tags        = ["uia", "menu", "read", "discovery"],
+        handler     = _uia_find_menu_items_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::navigate_menu_path",
+        module      = "uia",
+        action      = "navigate_menu_path",
+        description = "Safely traverse hierarchical UIA submenus using Expand() only without activating leaf actions.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.LOW,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("menu_path", "list", required=True, description="Ordered sequence of 1..6 menu labels"),
+            ParamSpec("collapse_after", "bool", required=False, default=False, description="Collapse opened submenus after traversal"),
+        ],
+        aliases     = ["navigate menu", "open submenu path", "uia navigate menu path"],
+        tags        = ["uia", "menu", "navigate", "expand"],
+        handler     = _uia_navigate_menu_path_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::activate_menu_item",
+        module      = "uia",
+        action      = "activate_menu_item",
+        description = "Activate a consequential leaf MenuItem (optionally navigating menu_path first). Requires durable confirmation.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("menu_path", "list", required=False, description="Ordered menu path ending at leaf MenuItem"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of leaf MenuItem"),
+            ParamSpec("name", "str", required=False, description="Exact name of leaf MenuItem"),
+        ],
+        aliases     = ["activate menu item", "click menu item", "uia activate menu item"],
+        tags        = ["uia", "menu", "invoke", "action"],
+        handler     = _uia_activate_menu_item_handler,
+    ))
 
     return r
 

@@ -106,6 +106,7 @@ _DESTRUCTIVE_INTENTS = {
     "uia.add_to_selection",# Phase 27B.3 M3: multi-selection mutation
     "uia.remove_from_selection", # Phase 27B.3 M3: deselection mutation
     "uia.select_combobox_item",  # Phase 27B.3 M3: combobox selection mutation
+    "uia.activate_menu_item",    # Phase 27B.3 M4: consequential menu activation
     "uia.execute_manifest",# Phase 27B.3: immutable multi-step UIA manifest
     # DEV-1: development operations requiring confirmation
     "coding.run_command",
@@ -193,6 +194,9 @@ INTENT_TO_ACTION: Dict[str, str] = {
     "uia.add_to_selection":     "add_to_selection",
     "uia.remove_from_selection": "remove_from_selection",
     "uia.select_combobox_item": "select_combobox_item",
+    "uia.find_menu_items":      "find_menu_items",
+    "uia.navigate_menu_path":   "navigate_menu_path",
+    "uia.activate_menu_item":   "activate_menu_item",
 }
 
 # Intents that need Vision
@@ -932,6 +936,7 @@ class AgentController:
                 "target_name", "item_name", "target_automation_id", "target_control_type",
                 "container_locator", "max_items", "realize",
                 "collapse_after", "realize_if_virtualized",
+                "menu_path", "expand_last",
                 "confirmation_token", "binding_id", "plan_id", "step_id",
                 "operation_fingerprint", "deadline_ms",
             )
@@ -1846,6 +1851,7 @@ class AgentController:
                 "uia.add_to_selection",
                 "uia.remove_from_selection",
                 "uia.select_combobox_item",
+                "uia.activate_menu_item",
                 "uia.execute_manifest",
             )
             and self._skill_manager is not None

@@ -76,6 +76,7 @@ _CONSEQUENTIAL_OPS = frozenset({
     "add_to_selection",
     "remove_from_selection",
     "select_combobox_item",
+    "activate_menu_item",
 })
 
 
@@ -987,6 +988,14 @@ class UIAWorkerClient:
             from core.uia_engine import SelectionPatternHandler
 
             fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                request,
+                element_info=element_info,
+                request_id=str(req_id_for_fp) if req_id_for_fp else None,
+            )
+        elif request.operation_type == "activate_menu_item":
+            from core.uia_engine import MenuPatternHandler
+
+            fp = MenuPatternHandler.build_confirmation_fingerprint(
                 request,
                 element_info=element_info,
                 request_id=str(req_id_for_fp) if req_id_for_fp else None,

@@ -896,17 +896,10 @@ class _MTACOMExecutor:
         return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, verified
 
     def execute_invoke(self, p_elem: c_void_p, elem_info: Dict[str, Any]) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
-        vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
-        get_pat = ctypes.WINFUNCTYPE(c_long, c_void_p, c_int, POINTER(c_void_p))(
-            vtbl[com_defs.IUIAutomationElementVtbl.GetCurrentPattern]
-        )
-        p_pat = c_void_p()
+        p_pat, err = self._get_pattern(p_elem, com_defs.UIA_InvokePatternId, "InvokePattern")
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None  # type: ignore[index]
         try:
-            hr = get_pat(p_elem, com_defs.UIA_InvokePatternId, byref(p_pat))
-            if com_defs.hr_failed(hr) or not p_pat.value:
-                if com_defs.is_stale_hresult(hr):
-                    return UIAOperationStatus.STALE_ELEMENT, hr, f"Element stale: hr={hex(hr & 0xFFFFFFFF)}", None
-                return UIAOperationStatus.UNSUPPORTED_PATTERN, hr, "InvokePattern not supported", None
 
             pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
             invoke_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
@@ -2556,6 +2549,633 @@ class _MTACOMExecutor:
         finally:
             com_defs.release_com(p_si)
 
+    def _check_window_menu_safety(
+        self,
+        hwnd: int,
+        locator: Optional[UIALocator] = None,
+    ) -> Tuple[Optional[str], int, Optional[Tuple[UIAOperationStatus, str]]]:
+        """Validate target window existence, security boundaries, and PID/title pins."""
+        import win32gui
+        import win32process
+
+        if not win32gui.IsWindow(hwnd):
+            return None, 0, (UIAOperationStatus.TARGET_UNAVAILABLE, f"Window HWND {hwnd} does not exist")
+        if locator is not None and locator.hwnd is not None and locator.hwnd != hwnd:
+            return None, 0, (UIAOperationStatus.ACCESS_DENIED, "Cross-window locator hwnd mismatch")
+        proc_name = self.get_process_name(hwnd)
+        title = win32gui.GetWindowText(hwnd) or ""
+        cls = win32gui.GetClassName(hwnd) or ""
+        if _is_secure_desktop_window(hwnd, title, cls, proc_name):
+            return None, 0, (UIAOperationStatus.ACCESS_DENIED, "Target is a protected/secure desktop window")
+        try:
+            _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            target_pid = 0
+        if locator is not None:
+            if locator.pid is not None and target_pid != locator.pid:
+                return None, 0, (
+                    UIAOperationStatus.TARGET_UNAVAILABLE,
+                    f"Process PID mismatch: expected {locator.pid}, window has {target_pid}",
+                )
+            if locator.expected_window_title and locator.expected_window_title not in title:
+                return None, 0, (
+                    UIAOperationStatus.TARGET_UNAVAILABLE,
+                    "Window title changed; expected_window_title mismatch",
+                )
+        return proc_name, int(target_pid), None
+
+    def _get_window_element(self, hwnd: int) -> Tuple[Optional[c_void_p], Optional[str]]:
+        p_uia, _ = self._ensure_automation()
+        uia_vtbl = ctypes.cast(p_uia, POINTER(POINTER(c_void_p))).contents
+        elem_from_hwnd = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.ElementFromHandle]
+        )
+        p_root = c_void_p()
+        hr = elem_from_hwnd(p_uia, c_void_p(hwnd), byref(p_root))
+        if com_defs.hr_failed(hr) or not p_root.value:
+            if p_root.value:
+                com_defs.release_com(p_root)
+            return None, f"ElementFromHandle failed hr={hex(com_defs.hr_to_uint32(hr))}"
+        return p_root, None
+
+    def _collect_menu_children(
+        self,
+        p_scope_root: c_void_p,
+        hwnd: int,
+        *,
+        target_pid: int,
+        proc_name: str,
+        max_depth: int = 3,
+        max_items: int = 100,
+        include_transient_popups: bool = True,
+        menu_types_only: bool = True,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[List[Tuple[c_void_p, Dict[str, Any]]], bool, Optional[Tuple[UIAOperationStatus, str]]]:
+        """
+        Bounded BFS collecting child menu items under `p_scope_root` (plus optional
+        same-PID transient `#32768` / UIA `Menu` popups). Caller owns all returned
+        COM pointers and MUST release them.
+        """
+        p_uia, p_walker = self._ensure_automation()
+        w_vtbl = ctypes.cast(p_walker, POINTER(POINTER(c_void_p))).contents
+        first_child = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetFirstChildElement]
+        )
+        next_sibling = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
+            w_vtbl[com_defs.IUIAutomationTreeWalkerVtbl.GetNextSiblingElement]
+        )
+        cap_items = min(max(1, int(max_items)), 200)
+        cap_depth = min(max(1, int(max_depth)), 6)
+        acquired: List[c_void_p] = []
+        retained_vals: Set[int] = set()
+        results: List[Tuple[c_void_p, Dict[str, Any]]] = []
+        truncated = False
+        visited = 0
+
+        def _walk_subtree(root_ptr: c_void_p, walk_depth: int, skip_non_menu: bool) -> Optional[Tuple[UIAOperationStatus, str]]:
+            nonlocal visited, truncated
+            q: List[Tuple[c_void_p, int]] = [(root_ptr, 0)]
+            while q and visited < 250 and len(results) < cap_items:
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return abort
+                cur_p, d = q.pop(0)
+                if d >= walk_depth:
+                    continue
+                p_child = c_void_p()
+                hr_c = first_child(p_walker, cur_p, byref(p_child))
+                while not com_defs.hr_failed(hr_c) and p_child.value and visited < 250:
+                    visited += 1
+                    acquired.append(p_child)
+                    try:
+                        pr = self._read_locator_probe_info(p_child, hwnd, d + 1, read_runtime_id=True)
+                    except Exception:
+                        pr = {"name": "", "automation_id": "", "control_type": "", "class_name": "", "runtime_id": []}
+                    pr["process_name"] = proc_name
+                    ctype = str(pr.get("control_type") or "")
+                    is_menu_ct = ctype in ("MenuItem", "Menu", "MenuBar")
+                    if is_menu_ct or not skip_non_menu:
+                        if ctype == "MenuItem" or (not skip_non_menu and is_menu_ct):
+                            if len(results) < cap_items:
+                                results.append((p_child, pr))
+                                if p_child.value:
+                                    retained_vals.add(int(p_child.value))
+                            else:
+                                truncated = True
+                                break
+                    # Descend into MenuBar/Menu/Pane/Group, or into MenuItem only when max_depth > 1
+                    if ctype in ("MenuBar", "Menu", "Pane", "Group", "Custom", "Window") or (d == 0 and ctype != "MenuItem"):
+                        q.append((p_child, d + 1))
+                    elif ctype == "MenuItem" and walk_depth > 1 and not menu_types_only:
+                        q.append((p_child, d + 1))
+                    p_next = c_void_p()
+                    hr_c = next_sibling(p_walker, p_child, byref(p_next))
+                    p_child = p_next
+                if p_child.value and p_child not in acquired:
+                    acquired.append(p_child)
+            if visited >= 250:
+                truncated = True
+            return None
+
+        try:
+            abort_err = _walk_subtree(p_scope_root, cap_depth, skip_non_menu=menu_types_only)
+            if abort_err:
+                return [], False, abort_err
+
+            # Inspect transient same-PID popup menus (Win32 #32768 / WPF Popup Menu) cleanly
+            if include_transient_popups and target_pid > 0 and len(results) < cap_items:
+                uia_vtbl = ctypes.cast(p_uia, POINTER(POINTER(c_void_p))).contents
+                get_root_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+                    uia_vtbl[com_defs.IUIAutomationVtbl.GetRootElement]
+                )
+                p_desktop = c_void_p()
+                hr_r = get_root_fn(p_uia, byref(p_desktop))
+                if not com_defs.hr_failed(hr_r) and p_desktop.value:
+                    acquired.append(p_desktop)
+                    p_win = c_void_p()
+                    hr_w = first_child(p_walker, p_desktop, byref(p_win))
+                    win_checked = 0
+                    while not com_defs.hr_failed(hr_w) and p_win.value and win_checked < 30:
+                        win_checked += 1
+                        acquired.append(p_win)
+                        try:
+                            w_pr = self._read_locator_probe_info(p_win, hwnd, 0, read_runtime_id=False)
+                        except Exception:
+                            w_pr = {}
+                        if (
+                            int(w_pr.get("process_id") or 0) == target_pid
+                            and (w_pr.get("control_type") == "Menu" or w_pr.get("class_name") == "#32768")
+                        ):
+                            abort_err2 = _walk_subtree(p_win, 2, skip_non_menu=True)
+                            if abort_err2:
+                                return [], False, abort_err2
+                        p_wnext = c_void_p()
+                        hr_w = next_sibling(p_walker, p_win, byref(p_wnext))
+                        p_win = p_wnext
+                    if p_win.value and p_win not in acquired:
+                        acquired.append(p_win)
+
+            return results, truncated, None
+        except Exception as exc:
+            for ptr in acquired:
+                com_defs.release_com(ptr)
+            retained_vals.clear()
+            return [], False, (UIAOperationStatus.FAILED, f"Menu discovery error: {exc}")
+        finally:
+            for ptr in acquired:
+                if ptr.value and int(ptr.value) not in retained_vals:
+                    com_defs.release_com(ptr)
+
+    @staticmethod
+    def _match_menu_segment(
+        candidates: List[Tuple[c_void_p, Dict[str, Any]]],
+        segment_label: str,
+        *,
+        index: Optional[int] = None,
+    ) -> Tuple[Optional[Tuple[c_void_p, Dict[str, Any]]], Optional[Tuple[UIAOperationStatus, str]]]:
+        want = str(segment_label or "").strip()
+        exact = [
+            (p, pr)
+            for (p, pr) in candidates
+            if str(pr.get("name") or "").strip() == want or str(pr.get("automation_id") or "").strip() == want
+        ]
+        if not exact:
+            # Support standard Win32 '&File' accelerator stripped match ONLY if unambiguous
+            exact = [
+                (p, pr)
+                for (p, pr) in candidates
+                if str(pr.get("name") or "").replace("&", "").strip() == want
+            ]
+        if not exact:
+            return None, (
+                UIAOperationStatus.ELEMENT_NOT_FOUND,
+                f"Menu item {segment_label!r} not found among {len(candidates)} visible items",
+            )
+        if len(exact) > 1 and index is None:
+            return None, (
+                UIAOperationStatus.AMBIGUOUS_ELEMENT,
+                f"Ambiguous menu item {segment_label!r}: matched {len(exact)} items without index",
+            )
+        if index is not None:
+            if index < 0 or index >= len(exact):
+                return None, (
+                    UIAOperationStatus.ELEMENT_NOT_FOUND,
+                    f"Menu item index {index} out of range for {len(exact)} matches",
+                )
+            chosen = exact[index]
+        else:
+            chosen = exact[0]
+        if _is_password_info(chosen[1]):
+            return None, (UIAOperationStatus.ACCESS_DENIED, f"Menu item {segment_label!r} is password/PIN restricted")
+        return chosen, None
+
+    def _summarize_menu_candidates(
+        self,
+        candidates: List[Tuple[c_void_p, Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for p_item, pr in candidates:
+            if _is_password_info(pr):
+                continue
+            ec_probe = self._probe.probe_expand_collapse_pattern(p_item)
+            inv_probe = self._probe.probe_patterns(p_item, [UIAPatternType.INVOKE, UIAPatternType.TOGGLE], verify_qi=False)
+            pats: List[str] = []
+            if ec_probe.get("supported"):
+                pats.append("ExpandCollapsePattern")
+            if inv_probe.get(UIAPatternType.INVOKE):
+                pats.append("InvokePattern")
+            if inv_probe.get(UIAPatternType.TOGGLE):
+                pats.append("TogglePattern")
+            out.append({
+                "name": str(pr.get("name") or "")[:MAX_PROPERTY_LENGTH],
+                "automation_id": str(pr.get("automation_id") or ""),
+                "control_type": str(pr.get("control_type") or ""),
+                "runtime_id": list(pr.get("runtime_id") or []),
+                "expand_collapse_state": ec_probe.get("expand_collapse_state"),
+                "has_submenu": bool(ec_probe.get("supported") and not ec_probe.get("is_leaf_node")),
+                "supported_patterns": pats,
+            })
+        return out
+
+    def execute_find_menu_items(
+        self,
+        hwnd: int,
+        locator: UIALocator,
+        args: Dict[str, Any],
+        *,
+        p_resolved_scope: Optional[c_void_p] = None,
+        resolved_info: Optional[Dict[str, Any]] = None,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """SAFE read-only discovery of hierarchical menu items without invoking consequential items."""
+        proc_name, target_pid, w_err = self._check_window_menu_safety(hwnd, locator)
+        if w_err or proc_name is None:
+            st, msg = w_err if w_err else (UIAOperationStatus.TARGET_UNAVAILABLE, "Window check failed")
+            return st, com_defs.E_FAIL, msg, None, None
+
+        max_items = min(max(1, int(args.get("max_items", 100) or 100)), 200)
+        max_depth = min(max(1, int(args.get("max_depth", 3) or 3)), 6)
+        menu_path = args.get("menu_path")
+
+        if menu_path:
+            # Pure navigation down submenu path ONLY before reading leaf children
+            st_n, hr_n, msg_n, nav_elem, nav_ver = self.execute_navigate_menu_path(
+                hwnd,
+                locator,
+                {
+                    "menu_path": list(menu_path),
+                    "max_items": max_items,
+                    "collapse_after": bool(args.get("collapse_after", False)),
+                    "expand_last": True,
+                },
+                p_resolved_scope=p_resolved_scope,
+                resolved_info=resolved_info,
+                cancel_handle=cancel_handle,
+                cancel_flag=cancel_flag,
+            )
+            if st_n != UIAOperationStatus.SUCCESS or nav_ver is None:
+                return st_n, hr_n, msg_n, None, None
+            items = list(nav_ver.get("submenu_items") or [])
+            return (
+                UIAOperationStatus.SUCCESS,
+                com_defs.S_OK,
+                None,
+                nav_elem,
+                {
+                    "operation": "find_menu_items",
+                    "menu_path": list(menu_path),
+                    "items": items,
+                    "count": len(items),
+                    "truncated": bool(nav_ver.get("truncated", False)),
+                },
+            )
+
+        own_root = False
+        scope_ptr = p_resolved_scope
+        if scope_ptr is None:
+            scope_ptr, r_err = self._get_window_element(hwnd)
+            if r_err or scope_ptr is None:
+                return UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, r_err or "Cannot inspect window menus", None, None
+            own_root = True
+
+        try:
+            cands, truncated, c_err = self._collect_menu_children(
+                scope_ptr,
+                hwnd,
+                target_pid=target_pid,
+                proc_name=proc_name,
+                max_depth=max_depth,
+                max_items=max_items,
+                include_transient_popups=True,
+                cancel_handle=cancel_handle,
+                cancel_flag=cancel_flag,
+            )
+            if c_err:
+                return c_err[0], com_defs.E_FAIL, c_err[1], None, None
+            try:
+                items = self._summarize_menu_candidates(cands)
+            finally:
+                for p_c, _ in cands:
+                    com_defs.release_com(p_c)
+            out_elem = resolved_info or {
+                "hwnd": int(hwnd),
+                "process_id": target_pid,
+                "process_name": proc_name,
+                "control_type": "MenuBar",
+                "name": "",
+                "automation_id": "",
+                "is_password": False,
+            }
+            return (
+                UIAOperationStatus.SUCCESS,
+                com_defs.S_OK,
+                None,
+                out_elem,
+                {
+                    "operation": "find_menu_items",
+                    "items": items,
+                    "count": len(items),
+                    "truncated": bool(truncated),
+                },
+            )
+        finally:
+            if own_root and scope_ptr is not None:
+                com_defs.release_com(scope_ptr)
+
+    def execute_navigate_menu_path(
+        self,
+        hwnd: int,
+        locator: UIALocator,
+        args: Dict[str, Any],
+        *,
+        p_resolved_scope: Optional[c_void_p] = None,
+        resolved_info: Optional[Dict[str, Any]] = None,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+        return_leaf_ptr: bool = False,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """
+        Bounded LOW-risk hierarchical menu navigation (`ExpandCollapsePattern::Expand()` ONLY;
+        NEVER calls Invoke/Toggle during navigation). Re-resolves fresh handles on every
+        submenu transition including dynamically populated submenus and same-PID popups.
+        """
+        proc_name, target_pid, w_err = self._check_window_menu_safety(hwnd, locator)
+        if w_err or proc_name is None:
+            st, msg = w_err if w_err else (UIAOperationStatus.TARGET_UNAVAILABLE, "Window check failed")
+            return st, com_defs.E_FAIL, msg, None, None
+
+        menu_path = [str(s).strip() for s in (args.get("menu_path") or []) if str(s).strip()]
+        if not menu_path or len(menu_path) > 6:
+            return UIAOperationStatus.FAILED, com_defs.E_INVALIDARG, "navigate_menu_path requires 1..6 non-empty segments", None, None
+        for seg in menu_path:
+            if any(t in seg.lower() for t in ("password", "passwd", "passcode", "pin")):
+                return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, f"Menu segment {seg!r} is restricted", None, None
+
+        max_items = min(max(1, int(args.get("max_items", 100) or 100)), 200)
+        expand_last = bool(args.get("expand_last", True))
+        collapse_after = bool(args.get("collapse_after", False))
+        index_arg = args.get("index")
+        index_val = int(index_arg) if index_arg is not None else None
+
+        owned_ptrs: List[c_void_p] = []
+        expanded_nodes: List[c_void_p] = []
+        cur_scope = p_resolved_scope
+        if cur_scope is None:
+            cur_scope, r_err = self._get_window_element(hwnd)
+            if r_err or cur_scope is None:
+                return UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, r_err or "Cannot resolve window menu root", None, None
+            owned_ptrs.append(cur_scope)
+
+        traversed: List[str] = []
+        leaf_ptr: Optional[c_void_p] = None
+        leaf_info: Optional[Dict[str, Any]] = None
+        submenu_items: List[Dict[str, Any]] = []
+        truncated_final = False
+
+        try:
+            for seg_idx, seg_name in enumerate(menu_path):
+                abort = self.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    return abort[0], com_defs.E_ABORT, abort[1], None, None
+
+                walk_depth = 3 if seg_idx == 0 else 2
+                cands, _trunc, c_err = self._collect_menu_children(
+                    cur_scope,
+                    hwnd,
+                    target_pid=target_pid,
+                    proc_name=proc_name,
+                    max_depth=walk_depth,
+                    max_items=max_items,
+                    include_transient_popups=(seg_idx > 0 or p_resolved_scope is None),
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if c_err:
+                    return c_err[0], com_defs.E_FAIL, c_err[1], None, None
+
+                use_idx = index_val if seg_idx == len(menu_path) - 1 else None
+                chosen, m_err = self._match_menu_segment(cands, seg_name, index=use_idx)
+                chosen_ptr = chosen[0] if chosen is not None else None
+                for p_c, _ in cands:
+                    if chosen_ptr is None or int(p_c.value) != int(chosen_ptr.value):
+                        com_defs.release_com(p_c)
+                if m_err or chosen is None or chosen_ptr is None:
+                    st_m, msg_m = m_err if m_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, f"Menu segment {seg_name!r} not found")
+                    return st_m, com_defs.S_OK, msg_m, None, None
+
+                owned_ptrs.append(chosen_ptr)
+                traversed.append(seg_name)
+                fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                fresh_info["process_name"] = proc_name
+                if _is_password_info(fresh_info):
+                    return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Menu item is password/PIN restricted", None, None
+
+                is_last = seg_idx == len(menu_path) - 1
+                supports_ec = "ExpandCollapsePattern" in (fresh_info.get("supported_patterns") or [])
+
+                if (not is_last) or (is_last and expand_last and supports_ec):
+                    if not supports_ec:
+                        return (
+                            UIAOperationStatus.UNSUPPORTED_PATTERN,
+                            com_defs.E_NOTIMPL,
+                            f"Submenu {seg_name!r} does not support ExpandCollapsePattern",
+                            None,
+                            None,
+                        )
+                    ec_state_before = fresh_info.get("expand_collapse_state")
+                    if ec_state_before != int(com_defs.ExpandCollapseState.LEAF_NODE):
+                        if ec_state_before != int(com_defs.ExpandCollapseState.EXPANDED):
+                            st_e, hr_e, msg_e, _v_e = self.execute_expand_collapse(chosen_ptr, fresh_info, "expand")
+                            if st_e != UIAOperationStatus.SUCCESS:
+                                return st_e, hr_e, msg_e, None, None
+                            expanded_nodes.append(chosen_ptr)
+
+                        # Wait briefly for dynamically populated submenu items while checking abort
+                        poll_end = time.perf_counter() + 0.35
+                        sub_cands: List[Tuple[c_void_p, Dict[str, Any]]] = []
+                        while True:
+                            abort = self.check_abort(cancel_handle, cancel_flag)
+                            if abort:
+                                return abort[0], com_defs.E_ABORT, abort[1], None, None
+                            sub_cands, truncated_final, sub_err = self._collect_menu_children(
+                                chosen_ptr,
+                                hwnd,
+                                target_pid=target_pid,
+                                proc_name=proc_name,
+                                max_depth=2,
+                                max_items=max_items,
+                                include_transient_popups=True,
+                                cancel_handle=cancel_handle,
+                                cancel_flag=cancel_flag,
+                            )
+                            if sub_err or sub_cands or time.perf_counter() >= poll_end:
+                                break
+                            time.sleep(0.02)
+                        try:
+                            submenu_items = self._summarize_menu_candidates(sub_cands) if is_last else []
+                        finally:
+                            for p_sc, _ in sub_cands:
+                                com_defs.release_com(p_sc)
+
+                        # Refresh info after expansion
+                        fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                        fresh_info["process_name"] = proc_name
+
+                if is_last:
+                    leaf_ptr = chosen_ptr
+                    leaf_info = fresh_info
+                else:
+                    cur_scope = chosen_ptr
+
+            if collapse_after:
+                for p_exp in reversed(expanded_nodes):
+                    try:
+                        self.execute_expand_collapse(p_exp, {}, "collapse")
+                    except Exception:
+                        pass
+
+            verified_out: Dict[str, Any] = {
+                "operation": "navigate_menu_path",
+                "traversed_path": list(traversed),
+                "depth": len(traversed),
+                "leaf_name": (leaf_info or {}).get("name", ""),
+                "leaf_automation_id": (leaf_info or {}).get("automation_id", ""),
+                "expand_collapse_state": (leaf_info or {}).get("expand_collapse_state"),
+                "runtime_id": list((leaf_info or {}).get("runtime_id") or []),
+                "submenu_items": submenu_items,
+                "submenu_count": len(submenu_items),
+                "truncated": bool(truncated_final),
+                "collapsed_after": bool(collapse_after),
+                "invoked_consequential": False,
+            }
+            if return_leaf_ptr and leaf_ptr is not None:
+                verified_out["_leaf_ptr"] = leaf_ptr
+            return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, leaf_info, verified_out
+        finally:
+            keep_val = int(leaf_ptr.value) if (return_leaf_ptr and leaf_ptr is not None and leaf_ptr.value) else None
+            for ptr in owned_ptrs:
+                if ptr.value and int(ptr.value) != keep_val:
+                    com_defs.release_com(ptr)
+
+    def prepare_menu_activation(
+        self,
+        hwnd: int,
+        locator: UIALocator,
+        args: Dict[str, Any],
+        *,
+        p_resolved_elem: Optional[c_void_p] = None,
+        resolved_elem_info: Optional[Dict[str, Any]] = None,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[
+        Optional[Tuple[UIAOperationStatus, Optional[int], str]],
+        Optional[c_void_p],
+        Dict[str, Any],
+        List[c_void_p],
+    ]:
+        """
+        Navigate prerequisite submenus using LOW-risk Expand() ONLY (never Invoke)
+        to resolve the exact target MenuItem BEFORE sending PREPARED / MUTATION_PERMIT.
+        """
+        owned_ptrs: List[c_void_p] = []
+        raw_path = args.get("menu_path")
+        menu_path = [str(s).strip() for s in raw_path if str(s).strip()] if isinstance(raw_path, list) else []
+
+        target_ptr = p_resolved_elem
+        target_info = dict(resolved_elem_info or {})
+
+        if menu_path:
+            st_n, hr_n, msg_n, nav_info, nav_ver = self.execute_navigate_menu_path(
+                hwnd,
+                locator,
+                {
+                    "menu_path": menu_path,
+                    "max_items": int(args.get("max_items", 100) or 100),
+                    "index": args.get("index"),
+                    "expand_last": False,
+                    "collapse_after": False,
+                },
+                p_resolved_scope=p_resolved_elem,
+                resolved_info=resolved_elem_info,
+                cancel_handle=cancel_handle,
+                cancel_flag=cancel_flag,
+                return_leaf_ptr=True,
+            )
+            if st_n != UIAOperationStatus.SUCCESS or nav_ver is None or nav_info is None:
+                return (st_n, hr_n, msg_n or "Menu path resolution failed"), None, target_info, owned_ptrs
+            leaf_ptr = nav_ver.pop("_leaf_ptr", None)
+            if leaf_ptr is None:
+                return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "Target leaf MenuItem not resolved"), None, target_info, owned_ptrs
+            owned_ptrs.append(leaf_ptr)
+            target_ptr = leaf_ptr
+            target_info = dict(nav_info)
+            target_info["menu_path"] = list(menu_path)
+
+        if target_ptr is None:
+            return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "MenuItem not resolved"), None, target_info, owned_ptrs
+
+        if _is_password_info(target_info):
+            return (UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Menu item is password/PIN restricted"), target_ptr, target_info, owned_ptrs
+
+        pats = list(target_info.get("supported_patterns") or [])
+        if "InvokePattern" not in pats and "TogglePattern" not in pats:
+            return (
+                UIAOperationStatus.UNSUPPORTED_PATTERN,
+                com_defs.E_NOTIMPL,
+                f"MenuItem {target_info.get('name', '')!r} supports neither InvokePattern nor TogglePattern",
+            ), target_ptr, target_info, owned_ptrs
+
+        return None, target_ptr, target_info, owned_ptrs
+
+    def execute_activate_menu_item(
+        self,
+        p_target: c_void_p,
+        target_info: Dict[str, Any],
+        args: Dict[str, Any],
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
+        """Activate a resolved leaf MenuItem via InvokePattern or TogglePattern after MUTATION_PERMIT."""
+        pats = list(target_info.get("supported_patterns") or [])
+        if "InvokePattern" in pats:
+            st, hr, msg, ver = self.execute_invoke(p_target, target_info)
+            act_pat = "InvokePattern"
+        elif "TogglePattern" in pats:
+            st, hr, msg, ver = self.execute_toggle(p_target, target_info, "toggle")
+            act_pat = "TogglePattern"
+        else:
+            return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "No activation pattern supported", None
+
+        if st != UIAOperationStatus.SUCCESS:
+            return st, hr, msg, ver
+        out_v = dict(ver or {})
+        out_v["operation"] = "activate_menu_item"
+        out_v["activated"] = True
+        out_v["activation_pattern"] = act_pat
+        out_v["menu_path"] = list(args.get("menu_path") or target_info.get("menu_path") or [])
+        out_v["runtime_id"] = list(target_info.get("runtime_id") or [])
+        return UIAOperationStatus.SUCCESS, hr, msg, out_v
+
 
 # ---------------------------------------------------------------------------
 # UIAWorkerProcess
@@ -2844,6 +3464,63 @@ class UIAWorkerProcess:
                 )
                 return
 
+            if op in ("find_menu_items", "navigate_menu_path"):
+                p_scope: Optional[c_void_p] = None
+                s_info: Optional[Dict[str, Any]] = None
+                if req.locator.is_specific_enough():
+                    p_scope, s_info, s_err = executor.resolve_element_once(
+                        target_hwnd,
+                        req.locator,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                    if s_err and s_err[0] != UIAOperationStatus.ELEMENT_NOT_FOUND:
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=s_err[0],
+                            may_have_mutated=False,
+                            error_message=s_err[1],
+                            last_known_state="RECEIVED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+                    if p_scope is not None:
+                        cleanup_ptrs.append(p_scope)
+                if op == "find_menu_items":
+                    st, hres, emsg, out_elem, verified = executor.execute_find_menu_items(
+                        target_hwnd,
+                        req.locator,
+                        args,
+                        p_resolved_scope=p_scope,
+                        resolved_info=s_info,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                else:
+                    st, hres, emsg, out_elem, verified = executor.execute_navigate_menu_path(
+                        target_hwnd,
+                        req.locator,
+                        args,
+                        p_resolved_scope=p_scope,
+                        resolved_info=s_info,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=st,
+                    may_have_mutated=False,
+                    element_info=out_elem,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if st == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
             # Single-walk resolution for element-targeted operations
             target_resolve_locator = req.locator
             extra_args = dict(args)
@@ -2866,6 +3543,21 @@ class UIAWorkerProcess:
             )
             if err or p_elem is None or elem_info is None:
                 if (
+                    op == "activate_menu_item"
+                    and isinstance(args.get("menu_path"), list)
+                    and len(args["menu_path"]) >= 1
+                    and err is not None
+                    and err[0] == UIAOperationStatus.ELEMENT_NOT_FOUND
+                ):
+                    # Submenu leaf isn't revealed yet — let prepare_menu_activation expand path dynamically
+                    p_elem = None
+                    elem_info = {
+                        "hwnd": int(target_hwnd),
+                        "control_type": "MenuBar",
+                        "is_password": False,
+                    }
+                    err = None
+                elif (
                     op == "realize_virtualized_item"
                     and isinstance(args.get("container_locator"), dict)
                     and err is not None
@@ -3298,10 +3990,38 @@ class UIAWorkerProcess:
                 "add_to_selection",
                 "remove_from_selection",
                 "select_combobox_item",
+                "activate_menu_item",
             ):
                 # Pre-check password, pattern support, and capability checks BEFORE PREPARED
                 sel_ctx: Dict[str, Any] = {}
-                if op in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+                if op == "activate_menu_item":
+                    m_err, p_m_target, m_elem_info, m_owned = executor.prepare_menu_activation(
+                        target_hwnd,
+                        req.locator,
+                        args,
+                        p_resolved_elem=p_elem,
+                        resolved_elem_info=elem_info,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                    cleanup_ptrs.extend(m_owned)
+                    if m_err is not None or p_m_target is None:
+                        st_m, hr_m, msg_m = m_err if m_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "MenuItem not resolved")
+                        self._send_result(
+                            request_id=req.request_id,
+                            operation_id=req.operation_id,
+                            status=st_m,
+                            may_have_mutated=False,
+                            element_info=m_elem_info,
+                            error_code=hr_m,
+                            error_message=msg_m,
+                            last_known_state="VALIDATED",
+                            execution_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                        return
+                    p_target_exec = p_m_target
+                    elem_info = m_elem_info
+                elif op in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
                     prep_err, p_sel_target, sel_elem_info, sel_ctx = executor.prepare_selection_target(
                         p_elem,
                         elem_info,
@@ -3496,6 +4216,10 @@ class UIAWorkerProcess:
                         collapse_after=bool(args.get("collapse_after", True)),
                         expanded_by_us=bool(sel_ctx.get("expanded_by_us", False)),
                     )
+                elif op == "activate_menu_item":
+                    status, hres, emsg, verified = executor.execute_activate_menu_item(
+                        p_target_exec, elem_info, args
+                    )
                 else:
                     status, hres, emsg, verified = executor.execute_toggle(
                         p_target_exec,
@@ -3518,6 +4242,7 @@ class UIAWorkerProcess:
                             "add_to_selection",
                             "remove_from_selection",
                             "select_combobox_item",
+                            "activate_menu_item",
                         )
                         and status == UIAOperationStatus.SUCCESS
                         and not bool((verified or {}).get("noop"))

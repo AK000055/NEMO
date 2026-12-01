@@ -102,7 +102,7 @@ PHASE27B2_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B1_ALLOWED_OPERATIONS | fr
     }
 )
 
-# Phase 27B.3 operations: Phase 27B.2 + Virtualized Item Resolution (M2) + Selection (M3).
+# Phase 27B.3 operations: Phase 27B.2 + M2 Virtualized + M3 Selection + M4 Menu Navigation.
 PHASE27B3_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B2_ALLOWED_OPERATIONS | frozenset(
     {
         "find_virtualized_item",
@@ -113,6 +113,9 @@ PHASE27B3_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B2_ALLOWED_OPERATIONS | fr
         "add_to_selection",
         "remove_from_selection",
         "select_combobox_item",
+        "find_menu_items",
+        "navigate_menu_path",
+        "activate_menu_item",
     }
 )
 
@@ -143,6 +146,9 @@ _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "add_to_selection": UIAPatternType.SELECTION_ITEM,
     "remove_from_selection": UIAPatternType.SELECTION_ITEM,
     "select_combobox_item": UIAPatternType.SELECTION_ITEM,
+    "find_menu_items": UIAPatternType.NONE,
+    "navigate_menu_path": UIAPatternType.EXPAND_COLLAPSE,
+    "activate_menu_item": UIAPatternType.INVOKE,
 }
 
 _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
@@ -172,6 +178,9 @@ _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
     "add_to_selection": "SelectionItemPattern",
     "remove_from_selection": "SelectionItemPattern",
     "select_combobox_item": None,  # ComboBox uses ExpandCollapsePattern + child SelectionItemPattern
+    "find_menu_items": None,
+    "navigate_menu_path": None,  # traverses ExpandCollapsePattern submenus dynamically
+    "activate_menu_item": None,  # leaf MenuItem uses InvokePattern OR TogglePattern
 }
 
 # Authoritative UIA operation -> canonical RiskLevel string ("SAFE"|"LOW"|"DANGEROUS")
@@ -185,6 +194,7 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "get_toggle_state": "SAFE",
     "get_selection": "SAFE",
     "get_selection_capabilities": "SAFE",
+    "find_menu_items": "SAFE",
     "set_focus": "LOW",
     "scroll_vertical": "LOW",
     "scroll_horizontal": "LOW",
@@ -195,6 +205,7 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "toggle_expand": "LOW",
     "find_virtualized_item": "LOW",
     "realize_virtualized_item": "LOW",
+    "navigate_menu_path": "LOW",
     "invoke_element": "DANGEROUS",
     "set_value": "DANGEROUS",
     "toggle": "DANGEROUS",
@@ -203,6 +214,7 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "add_to_selection": "DANGEROUS",
     "remove_from_selection": "DANGEROUS",
     "select_combobox_item": "DANGEROUS",
+    "activate_menu_item": "DANGEROUS",
     "execute_manifest": "DANGEROUS",
 }
 
@@ -453,7 +465,12 @@ class RequestInterpreter:
             if contract_loc.hwnd is None:
                 raise UIALocatorError(f"{norm} requires target 'hwnd'")
 
-        if norm not in ("discover_windows", "inspect_window"):
+        _menu_with_path = (
+            norm in ("navigate_menu_path", "activate_menu_item")
+            and isinstance(req_args.get("menu_path"), (list, tuple))
+            and len(req_args["menu_path"]) >= 1
+        )
+        if norm not in ("discover_windows", "inspect_window", "find_menu_items") and not _menu_with_path:
             if not contract_loc.is_specific_enough():
                 raise UIALocatorError(
                     f"Locator for {norm} is too vague — specify automation_id, runtime_id, "
@@ -564,6 +581,36 @@ class RequestInterpreter:
                     raise UIAContractError(
                         "select_combobox_item requires item_name, target_name, target_automation_id, or index"
                     )
+
+        if norm in ("find_menu_items", "navigate_menu_path", "activate_menu_item"):
+            if "menu_path" in req_args and req_args["menu_path"] is not None:
+                raw_mp = req_args["menu_path"]
+                if isinstance(raw_mp, str):
+                    segs = [s.strip() for s in raw_mp.split(">") if s.strip()]
+                elif isinstance(raw_mp, (list, tuple)):
+                    segs = [str(s).strip() for s in raw_mp if str(s).strip()]
+                else:
+                    raise UIAContractError(f"menu_path must be list or str, got {type(raw_mp).__name__}")
+                if not (1 <= len(segs) <= 6):
+                    raise UIAContractError("menu_path must contain 1..6 bounded segments")
+                for seg in segs:
+                    if any(term in seg.lower() for term in ("password", "passwd", "passcode", "pin")):
+                        raise UIAContractError(f"Menu path segment {seg!r} is prohibited by security policy")
+                req_args["menu_path"] = segs
+            elif norm == "navigate_menu_path":
+                raise UIAContractError("navigate_menu_path requires 'menu_path'")
+            if "max_items" in req_args and req_args["max_items"] is not None:
+                mi = req_args["max_items"]
+                if isinstance(mi, bool) or not isinstance(mi, int) or mi < 1:
+                    raise UIAContractError(f"Invalid max_items for {norm}: {mi!r}")
+                req_args["max_items"] = min(int(mi), 200)
+            if "max_depth" in req_args and req_args["max_depth"] is not None:
+                md = req_args["max_depth"]
+                if isinstance(md, bool) or not isinstance(md, int) or md < 1:
+                    raise UIAContractError(f"Invalid max_depth for {norm}: {md!r}")
+                req_args["max_depth"] = min(int(md), 6)
+            if "collapse_after" in req_args and req_args["collapse_after"] is not None and not isinstance(req_args["collapse_after"], bool):
+                raise UIAContractError(f"{norm} 'collapse_after' must be bool")
 
         return UIAOperationRequest.create(
             operation_type=norm,
@@ -1662,6 +1709,137 @@ class SelectionPatternHandler(BasePatternHandler):
         )
 
 
+class MenuPatternHandler(BasePatternHandler):
+    """
+    Stateless handler for hierarchical UIA menus (M4).
+
+    - find_menu_items: SAFE read-only discovery (optional Expand() submenu disclosure only).
+    - navigate_menu_path: LOW bounded submenu traversal (Expand() ONLY, NEVER invokes leaves).
+    - activate_menu_item: DANGEROUS consequential leaf activation via InvokePattern or
+      TogglePattern after PREPARED -> MUTATION_PERMIT and durable confirmation/manifest.
+    """
+
+    pattern = UIAPatternType.INVOKE
+    operation_type = "activate_menu_item"
+    required_pattern = None
+    risk_level = "DANGEROUS"
+    requires_mutation_permit = True
+    operations = ["find_menu_items", "navigate_menu_path", "activate_menu_item"]
+
+    def prepare(self, element_info: Dict[str, Any], operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if bool(element_info.get("is_password", False)):
+            raise UIASecurityError("Password control prohibited in menu operations")
+        op = str(operation or "").strip().lower()
+        pats = list(element_info.get("supported_patterns") or [])
+        if op == "find_menu_items":
+            return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": False}
+        if op == "navigate_menu_path":
+            return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": False}
+        if "InvokePattern" not in pats and "TogglePattern" not in pats:
+            return {
+                "supported": False,
+                "status": UIAOperationStatus.UNSUPPORTED_PATTERN,
+                "reason": f"MenuItem ({element_info.get('name', '')}) supports neither InvokePattern nor TogglePattern",
+            }
+        return {"supported": True, "status": UIAOperationStatus.SUCCESS, "requires_mutation_permit": True}
+
+    def check_capability(self, elem_info: Dict[str, Any], request: UIAOperationRequest) -> None:
+        prep = self.prepare(elem_info, request.operation_type, request.arguments or {})
+        if not prep.get("supported"):
+            raise UIAPatternNotSupportedError(str(prep.get("reason") or "Menu pattern unsupported"))
+
+    @staticmethod
+    def build_confirmation_fingerprint(
+        request: UIAOperationRequest,
+        *,
+        element_info: Optional[Dict[str, Any]] = None,
+        request_id: Optional[str] = None,
+    ) -> str:
+        """SHA-256 fingerprint binding exact menu_path, leaf MenuItem identity, HWND & PID."""
+        einfo = dict(element_info or {})
+        args = dict(request.arguments or {})
+        raw_name = einfo.get("name") if einfo.get("name") is not None else getattr(request.locator, "element_name", None)
+        path_list = [str(s) for s in (args.get("menu_path") or einfo.get("menu_path") or [])]
+        path_hashes = [hashlib.sha256(s.encode("utf-8")).hexdigest() for s in path_list]
+        payload = {
+            "action": "activate_menu_item",
+            "hwnd": int(einfo.get("hwnd") or getattr(request.locator, "hwnd", 0) or 0),
+            "process_id": int(einfo.get("process_id") or getattr(request.locator, "pid", 0) or 0),
+            "automation_id": str(einfo.get("automation_id") or getattr(request.locator, "automation_id", "") or ""),
+            "control_type": str(einfo.get("control_type") or "MenuItem"),
+            "leaf_name_hash": hashlib.sha256(str(raw_name).encode("utf-8")).hexdigest() if raw_name is not None else None,
+            "runtime_id": list(einfo.get("runtime_id") or getattr(request.locator, "runtime_id", None) or []),
+            "menu_path_hashes": path_hashes,
+            "request_id": str(request_id) if request_id else None,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+        self.check_capability(elem_d, request)
+        op = request.operation_type
+        menu_path = list((request.arguments or {}).get("menu_path") or [])
+        if op == "find_menu_items":
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": "find_menu_items",
+                    "items": [{"name": elem_d.get("name", ""), "control_type": elem_d.get("control_type", "MenuItem")}],
+                    "count": 1,
+                    "truncated": False,
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        if op == "navigate_menu_path":
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": "navigate_menu_path",
+                    "traversed_path": menu_path,
+                    "invoked_consequential": False,
+                    "submenu_items": [],
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=True,
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state={
+                "operation": "activate_menu_item",
+                "activated": True,
+                "menu_path": menu_path,
+                "activation_pattern": "InvokePattern" if "InvokePattern" in (elem_d.get("supported_patterns") or []) else "TogglePattern",
+            },
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
 _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "discover_windows": DiscoverWindowsHandler(),
     "inspect_window": InspectWindowHandler(),
@@ -1689,6 +1867,9 @@ _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "add_to_selection": SelectionPatternHandler(),
     "remove_from_selection": SelectionPatternHandler(),
     "select_combobox_item": SelectionPatternHandler(),
+    "find_menu_items": MenuPatternHandler(),
+    "navigate_menu_path": MenuPatternHandler(),
+    "activate_menu_item": MenuPatternHandler(),
 }
 
 
@@ -1805,6 +1986,7 @@ class UIAInteractionEngine:
         self.toggle_handler = _HANDLER_REGISTRY["toggle"]
         self.virtualized_handler = _HANDLER_REGISTRY["find_virtualized_item"]
         self.selection_handler = _HANDLER_REGISTRY["select_item"]
+        self.menu_handler = _HANDLER_REGISTRY["activate_menu_item"]
         if approved_app_names is not None:
             self._approved_app_names: Set[str] = {
                 str(a).lower().strip() for a in approved_app_names if str(a).strip()
@@ -1954,6 +2136,7 @@ class UIAInteractionEngine:
             "add_to_selection",
             "remove_from_selection",
             "select_combobox_item",
+            "activate_menu_item",
         ):
             # Stage 2: Single-walk element resolution on mock adapter
             hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
@@ -2605,6 +2788,7 @@ __all__ = [
     "InspectElementHandler",
     "InspectWindowHandler",
     "InvokePatternHandler",
+    "MenuPatternHandler",
     "OPERATION_RISK_LEVEL",
     "PHASE27B1_ALLOWED_OPERATIONS",
     "PHASE27B2_ALLOWED_OPERATIONS",

@@ -68,6 +68,7 @@ from core.uia_engine import (
     PHASE27B2_ALLOWED_OPERATIONS,
     PHASE27B3_ALLOWED_OPERATIONS,
     ErrorMapper,
+    MenuPatternHandler,
     SelectionPatternHandler,
     TogglePatternHandler,
     UIAInteractionEngine,
@@ -701,6 +702,57 @@ class UIASkill(Skill):
                     latency_s=time.perf_counter() - t_start,
                 )
 
+            elif norm_action in ("find_menu_items", "navigate_menu_path"):
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message=f"{norm_action} requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                m_args: Dict[str, Any] = {}
+                for _mk in ("menu_path", "max_items", "max_depth", "collapse_after", "expand_last", "index"):
+                    if _mk in args and args[_mk] is not None:
+                        m_args[_mk] = args[_mk]
+                audit.log_exec_start(
+                    action=norm_action,
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    norm_action,
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    arguments=m_args,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, norm_action)
+                res = ErrorMapper.to_legacy_payload(result, action=norm_action, hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                vs = res.get("verified_state") or {}
+                audit.log_exec_success(
+                    action=norm_action,
+                    outcome_summary=f"{norm_action}:path={len(vs.get('traversed_path') or vs.get('items') or [])}",
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Executed {norm_action} in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
             elif norm_action == "get_toggle_state":
                 hwnd = args.get("hwnd")
                 if hwnd is None:
@@ -756,6 +808,7 @@ class UIASkill(Skill):
                 "add_to_selection",
                 "remove_from_selection",
                 "select_combobox_item",
+                "activate_menu_item",
             ):
                 hwnd = args.get("hwnd")
                 if hwnd is None:
@@ -937,6 +990,11 @@ class UIASkill(Skill):
             ):
                 if _sk in args and args[_sk] is not None:
                     op_args[_sk] = args[_sk]
+        elif norm_action == "activate_menu_item":
+            op_args = {}
+            for _mk in ("menu_path", "index", "max_items"):
+                if _mk in args and args[_mk] is not None:
+                    op_args[_mk] = args[_mk]
         else:
             op_args = {}
 
@@ -1000,6 +1058,16 @@ class UIASkill(Skill):
                     req_loc = getattr(_req, "locator", None)
                     fp_elem["process_name"] = getattr(req_loc, "process_name", None) or ""
                 recomputed_fp = SelectionPatternHandler.build_confirmation_fingerprint(
+                    _req,
+                    element_info=fp_elem,
+                    request_id=str(req_id) if req_id else None,
+                )
+            elif norm_action == "activate_menu_item":
+                fp_elem = dict(elem_info)
+                if not fp_elem.get("process_name"):
+                    req_loc = getattr(_req, "locator", None)
+                    fp_elem["process_name"] = getattr(req_loc, "process_name", None) or ""
+                recomputed_fp = MenuPatternHandler.build_confirmation_fingerprint(
                     _req,
                     element_info=fp_elem,
                     request_id=str(req_id) if req_id else None,
@@ -1182,7 +1250,7 @@ class UIASkill(Skill):
                 summary_prefix, verb = "set_toggle_state_noop", "Toggle already in desired state on element"
             elif norm_action == "set_toggle_state":
                 summary_prefix, verb = "toggle_state_set", "Set toggle state on element"
-            elif norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item"):
+            elif norm_action in ("select_item", "add_to_selection", "remove_from_selection", "select_combobox_item", "activate_menu_item"):
                 summary_prefix, verb = f"{norm_action}", f"Executed {norm_action} on element"
             else:
                 summary_prefix, verb = "toggled", "Toggled element"

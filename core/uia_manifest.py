@@ -385,6 +385,10 @@ class UIAOperationManifest:
                     has_fill_step = True
                 elif step.boundary == "form_submit":
                     has_submit_step = True
+                elif step.boundary == "menu_navigate" and step.risk_level in _CONSEQUENTIAL_RISKS:
+                    raise UIAContractError(
+                        "Separate approval boundary violation: menu_navigate step cannot have consequential risk"
+                    )
 
         if has_fill_step and has_submit_step:
             raise UIAContractError(
@@ -589,10 +593,129 @@ class UIAManifestExecutionResult:
         }
 
 
+def build_menu_manifest(
+    *,
+    hwnd: int,
+    menu_path: Iterable[str],
+    manifest_id: str = "",
+    plan_id: str = "",
+    root_locator: Optional[Mapping[str, Any]] = None,
+    activate_leaf: bool = True,
+    ttl_seconds: float = 120.0,
+    collapse_after: bool = False,
+) -> UIAOperationManifest:
+    """
+    Build an immutable UIAOperationManifest separating LOW-risk menu path
+    navigation (`menu_navigate`) from the optional DANGEROUS consequential leaf
+    activation (`menu_activate`).
+    """
+    import uuid
+
+    segs = [str(s).strip() for s in menu_path if str(s).strip()]
+    if not segs:
+        raise UIAContractError("menu_path must contain at least one non-empty menu item label")
+    if len(segs) > 6:
+        raise UIAContractError("menu_path depth exceeds bounded limit of 6 levels")
+    for seg in segs:
+        if any(term in seg.lower() for term in _PASSWORD_TERMS):
+            raise UIAContractError(f"Menu item {seg!r} is prohibited by password/PIN security policy")
+
+    mid = manifest_id or f"mf-menu-{uuid.uuid4().hex[:12]}"
+    pid = plan_id or f"plan-menu-{uuid.uuid4().hex[:12]}"
+    base_loc = dict(root_locator) if root_locator is not None else {}
+    base_loc["hwnd"] = int(hwnd)
+    if not any(base_loc.get(k) for k in ("automation_id", "element_name", "name", "control_type", "runtime_id")):
+        base_loc["control_type"] = "MenuBar"
+        base_loc.setdefault("element_name", segs[0] if len(segs) == 1 else "Application")
+
+    steps_list = []
+    if not activate_leaf:
+        steps_list.append(
+            UIAManifestStep(
+                step_index=0,
+                step_id="step-menu-navigate",
+                operation_type="navigate_menu_path",
+                pattern="ExpandCollapsePattern",
+                locator_summary=" -> ".join(segs),
+                arguments_summary=f"path={' > '.join(segs)}",
+                risk_level="LOW",
+                boundary="menu_navigate",
+                locator=base_loc,
+                arguments={"menu_path": list(segs), "collapse_after": bool(collapse_after)},
+            )
+        )
+        manifest = UIAOperationManifest(
+            manifest_id=mid,
+            plan_id=pid,
+            steps=tuple(steps_list),
+            overall_risk_level="LOW",
+            requires_confirmation=False,
+            ttl_seconds=float(ttl_seconds),
+            manifest_summary=f"Navigate menu path {' -> '.join(segs)}",
+            execution_constraints={"navigation_only": True},
+        )
+        manifest.validate()
+        return manifest
+
+    idx = 0
+    if len(segs) > 1:
+        nav_segs = segs[:-1]
+        steps_list.append(
+            UIAManifestStep(
+                step_index=idx,
+                step_id="step-menu-navigate",
+                operation_type="navigate_menu_path",
+                pattern="ExpandCollapsePattern",
+                locator_summary=" -> ".join(nav_segs),
+                arguments_summary=f"path={' > '.join(nav_segs)}",
+                risk_level="LOW",
+                boundary="menu_navigate",
+                locator=base_loc,
+                arguments={"menu_path": list(nav_segs), "collapse_after": False},
+            )
+        )
+        idx += 1
+
+    leaf = segs[-1]
+    leaf_loc: Dict[str, Any] = {
+        "hwnd": int(hwnd),
+        "element_name": leaf,
+        "control_type": "MenuItem",
+    }
+    if base_loc.get("pid") is not None:
+        leaf_loc["pid"] = int(base_loc["pid"])
+    steps_list.append(
+        UIAManifestStep(
+            step_index=idx,
+            step_id="step-menu-activate",
+            operation_type="activate_menu_item",
+            pattern="InvokePattern",
+            locator_summary=f"MenuItem '{' -> '.join(segs)}'",
+            arguments_summary=f"leaf={leaf!r}",
+            risk_level="DANGEROUS",
+            boundary="menu_activate",
+            locator=leaf_loc,
+            arguments={"menu_path": list(segs)},
+        )
+    )
+    manifest = UIAOperationManifest(
+        manifest_id=mid,
+        plan_id=pid,
+        steps=tuple(steps_list),
+        overall_risk_level="DANGEROUS",
+        requires_confirmation=True,
+        ttl_seconds=float(ttl_seconds),
+        manifest_summary=f"Activate menu item '{' -> '.join(segs)}'",
+    )
+    manifest.validate()
+    return manifest
+
+
 __all__ = [
     "UIAManifestExecutionResult",
     "UIAManifestStep",
     "UIAManifestStepResult",
     "UIAOperationManifest",
+    "build_menu_manifest",
     "canonical_step_risk",
 ]

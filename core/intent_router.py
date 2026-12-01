@@ -135,6 +135,9 @@ INTENT_REGISTRY: Dict[str, str] = {
     "uia.add_to_selection": "Add an item to a multi-select Windows UI list or container",
     "uia.remove_from_selection": "Remove an item from selection in a Windows UI container",
     "uia.select_combobox_item": "Select an item in a Windows UI ComboBox dropdown",
+    "uia.find_menu_items": "Discover hierarchical menu items in a Windows application",
+    "uia.navigate_menu_path": "Navigate hierarchical submenus without invoking leaf actions",
+    "uia.activate_menu_item": "Activate a leaf menu item in a Windows application",
     # Application Agent (Phase 18) — Universal Desktop Agent
     "application.task":     "Accomplish a computer task using the universal desktop agent",
     "application.create":   "Create a document, presentation, spreadsheet, or file",
