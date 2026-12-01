@@ -460,6 +460,7 @@ class _PendingConfirmation:
     # can verify the approval is bound to the correct operation.
     pending_intent: str  = ""
     stored_at:    float = field(default_factory=time.time)
+    binding_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 
@@ -1259,7 +1260,7 @@ class ConversationManager:
             pass
         log.debug("[CM] Executing confirmed request: %r", pc.request_text[:40])
 
-        return self._call_agent_controller(
+        call_kwargs: Dict[str, Any] = dict(
             text=pc.request_text,
             source=source,
             voice=voice,
@@ -1271,6 +1272,9 @@ class ConversationManager:
             confirmed=True,
             confirmed_intent=pc.pending_intent,
         )
+        if getattr(pc, "binding_metadata", None):
+            call_kwargs["extra_metadata"] = dict(pc.binding_metadata)
+        return self._call_agent_controller(**call_kwargs)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Clarification flow
@@ -1589,6 +1593,7 @@ class ConversationManager:
         confidence:        float,
         confirmed:         bool = False,
         confirmed_intent:  str  = "",
+        extra_metadata:    Optional[Dict[str, Any]] = None,
     ) -> ConversationTurnResult:
         """
         Build an AgentRequest and call AgentController.handle().
@@ -1601,21 +1606,26 @@ class ConversationManager:
             log.error("[CM] Cannot import AgentRequest — AgentController unavailable.")
             return self._error_result(source=source, text="Execution subsystem unavailable.")
 
+        req_meta: Dict[str, Any] = {}
+        if isinstance(extra_metadata, dict):
+            req_meta.update(extra_metadata)
+        req_meta.update({
+            "session_id":  session.session_id,
+            "request_id":  request_id,
+            "conv_intent": intent_str[:64],
+            "from_conversation_manager": True,
+            "confirmed": confirmed,
+            # Phase 25A (FIND-SEC-01): bind approval to the specific
+            # pending intent captured at Stage 6.  Empty string means
+            # no intent binding, which AgentController will reject.
+            "confirmed_intent": confirmed_intent,
+        })
+
         agent_req = AgentRequest(
             text=text,
             voice=voice,
             source=source,
-            metadata={
-                "session_id":  session.session_id,
-                "request_id":  request_id,
-                "conv_intent": intent_str[:64],
-                "from_conversation_manager": True,
-                "confirmed": confirmed,
-                # Phase 25A (FIND-SEC-01): bind approval to the specific
-                # pending intent captured at Stage 6.  Empty string means
-                # no intent binding, which AgentController will reject.
-                "confirmed_intent": confirmed_intent,
-            },
+            metadata=req_meta,
         )
 
 
@@ -1657,6 +1667,19 @@ class ConversationManager:
             # can be echoed back as confirmed_intent on the resume turn.
             _resp_meta = getattr(agent_resp, "metadata", {}) or {}
             _pending_intent = _resp_meta.get("pending_intent", "")
+            _binding_meta: Dict[str, Any] = {}
+            for _bk in (
+                "confirmation_token",
+                "binding_id",
+                "plan_id",
+                "step_id",
+                "operation_fingerprint",
+                "manifest_id",
+                "manifest_fingerprint",
+                "manifest",
+            ):
+                if _bk in _resp_meta and _resp_meta[_bk] is not None:
+                    _binding_meta[_bk] = _resp_meta[_bk]
             with self._pending_lock:
                 self._pending_confirm = _PendingConfirmation(
                     session_id=session.session_id,
@@ -1664,6 +1687,7 @@ class ConversationManager:
                     source=source,
                     voice=voice,
                     pending_intent=_pending_intent,
+                    binding_metadata=_binding_meta,
                 )
         elif needs_clarification:
             clarify_prompt = response_text or "Please clarify your request."

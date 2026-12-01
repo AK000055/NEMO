@@ -227,7 +227,7 @@ class UIASkill(Skill):
         action = request.action or ""
         if action.startswith("uia::") or action.startswith("uia."):
             return True
-        if action in PHASE27B2_ALLOWED_OPERATIONS:
+        if action in PHASE27B2_ALLOWED_OPERATIONS or action == "execute_manifest":
             return True
         return False
 
@@ -293,6 +293,19 @@ class UIASkill(Skill):
         deadline_ms = int(args.get("deadline_ms", 5000))
 
         try:
+            if norm_action == "execute_manifest":
+                return self._execute_manifest(
+                    engine=engine,
+                    args=args,
+                    meta=meta,
+                    context=context,
+                    audit=audit,
+                    token=token,
+                    estop=estop,
+                    deadline_ms=deadline_ms,
+                    t_start=t_start,
+                )
+
             if norm_action not in PHASE27B2_ALLOWED_OPERATIONS:
                 return SkillResponse(
                     success=False,
@@ -1281,3 +1294,142 @@ class UIASkill(Skill):
         if outcome == ConsumeOutcome.CONSUMED:
             return True, None
         return False, f"Durable confirmation rejected: {outcome.value}"
+
+    def _execute_manifest(
+        self,
+        *,
+        engine: UIAInteractionEngine,
+        args: Dict[str, Any],
+        meta: Dict[str, Any],
+        context: Optional[SkillContext],
+        audit: UIAAuditLogger,
+        token: Optional[Any],
+        estop: Optional[Any],
+        deadline_ms: int,
+        t_start: float,
+    ) -> SkillResponse:
+        """Execute an immutable multi-step UIAOperationManifest via UIAInteractionEngine."""
+        from core.uia_manifest import UIAOperationManifest
+
+        raw_manifest = args.get("manifest") if "manifest" in args else meta.get("manifest")
+        if raw_manifest is None:
+            return SkillResponse(
+                success=False,
+                message="execute_manifest requires 'manifest' parameter",
+                data={"error": "missing_manifest"},
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        manifest = (
+            raw_manifest
+            if isinstance(raw_manifest, UIAOperationManifest)
+            else UIAOperationManifest.from_dict(raw_manifest)
+        )
+        manifest.validate()
+
+        tok = (
+            args.get("confirmation_token")
+            or meta.get("confirmation_token")
+            or args.get("binding_id")
+            or meta.get("binding_id")
+        )
+        plan_id = args.get("plan_id") or meta.get("plan_id")
+        step_id = args.get("step_id") or meta.get("step_id")
+        exp_fp = (
+            args.get("operation_fingerprint")
+            or meta.get("operation_fingerprint")
+            or args.get("manifest_fingerprint")
+            or meta.get("manifest_fingerprint")
+        )
+        store = (
+            args.get("confirmation_store")
+            or meta.get("confirmation_store")
+            or (getattr(context, "confirmation_store", None) if context is not None else None)
+        )
+        confirmed_flag = bool(args.get("confirmed") is True or meta.get("confirmed") is True)
+
+        mres = engine.execute_manifest(
+            manifest,
+            confirmation_token=str(tok) if tok else None,
+            binding_id=str(tok) if tok else None,
+            plan_id=str(plan_id) if plan_id else None,
+            step_id=str(step_id) if step_id else None,
+            expected_fingerprint=str(exp_fp) if exp_fp else None,
+            confirmation_store=store,
+            cancellation_token=token,
+            emergency_stop=estop,
+            audit_logger=audit,
+            confirmed_flag=confirmed_flag,
+            deadline_ms=deadline_ms,
+        )
+
+        if mres.overall_status == UIAOperationStatus.CONFIRMATION_REQUIRED:
+            stage75_meta = manifest.to_stage75_metadata()
+            stage75_meta["needs_confirmation"] = True
+            stage75_meta["requires_confirmation"] = True
+            stage75_meta["action"] = "execute_manifest"
+            stage75_meta["operation_fingerprint"] = mres.manifest_fingerprint
+            stage75_meta["step_id"] = manifest.manifest_id
+            stage75_meta["confirmation_prompt"] = (
+                f"{stage75_meta['manifest_summary']} "
+                f"({stage75_meta['step_count']} steps, risk={manifest.overall_risk_level}). Confirm?"
+            )
+            return SkillResponse(
+                success=False,
+                message="Multi-step UIA manifest requires durable user confirmation before execution.",
+                data=stage75_meta,
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        if mres.overall_status == UIAOperationStatus.INDETERMINATE:
+            payload = mres.to_dict()
+            payload["status"] = "indeterminate"
+            return SkillResponse(
+                success=False,
+                message=f"UIA manifest '{manifest.manifest_id}' is INDETERMINATE: {mres.error_message}",
+                data=payload,
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        if mres.overall_status == UIAOperationStatus.EMERGENCY_STOP:
+            return SkillResponse(
+                success=False,
+                message=mres.error_message or "Manifest blocked by EmergencyStop",
+                data={**mres.to_dict(), "status": "stopped", "reason": mres.error_message},
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        if mres.overall_status == UIAOperationStatus.CANCELLED:
+            return SkillResponse(
+                success=False,
+                message=mres.error_message or "Manifest execution cancelled",
+                data={**mres.to_dict(), "status": "cancelled", "reason": mres.error_message},
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        if mres.overall_status == UIAOperationStatus.ACCESS_DENIED:
+            raise UIASecurityError(mres.error_message or "Manifest authorization denied")
+
+        if mres.overall_status == UIAOperationStatus.SUCCESS:
+            payload = mres.to_dict()
+            payload["action"] = "execute_manifest"
+            return SkillResponse(
+                success=True,
+                message=f"Executed UIA manifest '{manifest.manifest_id}' ({len(mres.completed_steps)}/{mres.total_steps} steps)",
+                data=payload,
+                skill_name=self.name,
+                latency_s=time.perf_counter() - t_start,
+            )
+
+        return SkillResponse(
+            success=False,
+            message=f"UIA manifest error ({mres.overall_status.value}): {mres.error_message}",
+            data=mres.to_dict(),
+            skill_name=self.name,
+            latency_s=time.perf_counter() - t_start,
+        )

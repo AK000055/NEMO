@@ -102,6 +102,7 @@ _DESTRUCTIVE_INTENTS = {
     "uia.set_value",       # UIA element set_value
     "uia.toggle",          # UIA element toggle
     "uia.set_toggle_state",# UIA element set_toggle_state
+    "uia.execute_manifest",# Phase 27B.3: immutable multi-step UIA manifest
     # DEV-1: development operations requiring confirmation
     "coding.run_command",
     "coding.git_add",
@@ -179,6 +180,7 @@ INTENT_TO_ACTION: Dict[str, str] = {
     "uia.get_toggle_state":   "get_toggle_state",
     "uia.toggle":             "toggle",
     "uia.set_toggle_state":   "set_toggle_state",
+    "uia.execute_manifest":   "execute_manifest",
 }
 
 # Intents that need Vision
@@ -914,6 +916,7 @@ class AgentController:
                 "locator", "automation_id", "control_type", "element_name",
                 "class_name", "index", "desired_state", "state", "amount",
                 "direction", "steps", "horizontal_percent", "vertical_percent",
+                "manifest", "manifest_fingerprint", "execution_constraints",
                 "confirmation_token", "binding_id", "plan_id", "step_id",
                 "operation_fingerprint", "deadline_ms",
             )
@@ -1824,6 +1827,7 @@ class AgentController:
                 "uia.set_value",
                 "uia.toggle",
                 "uia.set_toggle_state",
+                "uia.execute_manifest",
             )
             and self._skill_manager is not None
             and runtime is not None
@@ -2025,6 +2029,24 @@ class AgentController:
                 _skill_name_used = _skill.name
                 if not _sk_req.action:
                     self._derive_skill_action(_sk_req, _skill)
+                _sk_action_args = getattr(_sk_req, "action_args", None)
+                if (
+                    _sk_req.action == "execute_manifest"
+                    and (not isinstance(_sk_action_args, dict) or "manifest" not in _sk_action_args)
+                    and isinstance(_sk_req.metadata, dict)
+                    and "manifest" not in _sk_req.metadata
+                ):
+                    _m_tok = (
+                        _sk_req.metadata.get("confirmation_token")
+                        or _sk_req.metadata.get("binding_id")
+                    )
+                    _pending_m_map = getattr(self, "_pending_manifests", None)
+                    if _m_tok and isinstance(_pending_m_map, dict) and str(_m_tok) in _pending_m_map:
+                        import copy as _copy
+                        _restored_manifest = _copy.deepcopy(_pending_m_map.pop(str(_m_tok)))
+                        _sk_req.metadata["manifest"] = _restored_manifest
+                        if isinstance(_sk_action_args, dict):
+                            _sk_action_args["manifest"] = _restored_manifest
                 _t_skill         = time.perf_counter()
                 try:
                     _sk_resp = _skill.execute(_sk_req, _sk_ctx)
@@ -2048,8 +2070,8 @@ class AgentController:
                                 _dcs_dir = getattr(self._plan_store, "data_dir", None) if self._plan_store is not None else None
                                 self._durable_confirmation_store = _DCS(data_dir=_dcs_dir) if _dcs_dir is not None else _DCS()
                             _bind_id = f"uia-conf-{uuid.uuid4().hex}"
-                            _plan_id = f"uia-plan-{uuid.uuid4().hex[:12]}"
-                            _step_id = "step-1"
+                            _plan_id = str(_skill_confirmation_data.get("plan_id") or f"uia-plan-{uuid.uuid4().hex[:12]}")
+                            _step_id = str(_skill_confirmation_data.get("step_id") or "step-1")
                             self._durable_confirmation_store.register(
                                 binding_id=_bind_id,
                                 plan_id=_plan_id,
@@ -2057,6 +2079,19 @@ class AgentController:
                                 operation_fingerprint=str(_op_fp),
                                 ttl_seconds=300.0,
                             )
+                            _raw_manifest_payload = (
+                                _sk_action_args.get("manifest")
+                                if isinstance(_sk_action_args, dict) and "manifest" in _sk_action_args
+                                else (_sk_req.metadata.get("manifest") if isinstance(_sk_req.metadata, dict) else None)
+                            )
+                            if _raw_manifest_payload is not None:
+                                import copy as _copy
+                                if not isinstance(getattr(self, "_pending_manifests", None), dict):
+                                    self._pending_manifests = {}
+                                if len(self._pending_manifests) >= 64:
+                                    _oldest_key = next(iter(self._pending_manifests))
+                                    self._pending_manifests.pop(_oldest_key, None)
+                                self._pending_manifests[_bind_id] = _copy.deepcopy(_raw_manifest_payload)
                             _skill_confirmation_data["confirmation_token"] = _bind_id
                             _skill_confirmation_data["binding_id"] = _bind_id
                             _skill_confirmation_data["plan_id"] = _plan_id
@@ -2066,6 +2101,9 @@ class AgentController:
                             execution_summary["plan_id"] = _plan_id
                             execution_summary["step_id"] = _step_id
                             execution_summary["operation_fingerprint"] = str(_op_fp)
+                        for _mf_k in ("manifest_id", "step_count", "manifest_summary"):
+                            if _mf_k in _skill_confirmation_data and _skill_confirmation_data[_mf_k] is not None:
+                                execution_summary[_mf_k] = _skill_confirmation_data[_mf_k]
                         execution_summary["status"] = "needs_confirmation"
                         execution_summary["needs_confirmation"] = True
                         execution_summary["confirmation_prompt"] = (
@@ -2086,6 +2124,21 @@ class AgentController:
                             or _sk_resp.message
                             or "Skill execution failed"
                         )
+                    if isinstance(_sk_resp.data, dict) and "manifest_id" in _sk_resp.data and not _skill_needs_confirmation:
+                        for _mres_k in (
+                            "manifest_id",
+                            "plan_id",
+                            "total_steps",
+                            "completed_count",
+                            "completed_steps",
+                            "failed_step_index",
+                            "partial_completion",
+                            "rollback_performed",
+                            "may_have_mutated",
+                            "requires_reinspection",
+                        ):
+                            if _mres_k in _sk_resp.data:
+                                execution_summary[_mres_k] = _sk_resp.data[_mres_k]
                     success = _sk_resp.success
                     self._skill_manager.registry.record_use(
                         _skill.name, success, _sk_lat
@@ -4440,9 +4493,20 @@ class AgentController:
                 _resp_metadata["pending_action"] = _skill_confirmation_data["action"]
             if _skill_confirmation_data.get("hwnd") is not None:
                 _resp_metadata["pending_hwnd"] = _skill_confirmation_data["hwnd"]
-            for _k in ("confirmation_token", "binding_id", "plan_id", "step_id", "operation_fingerprint"):
+            for _k in (
+                "confirmation_token",
+                "binding_id",
+                "plan_id",
+                "step_id",
+                "operation_fingerprint",
+                "manifest_id",
+                "step_count",
+                "manifest_summary",
+            ):
                 if _k in _skill_confirmation_data and _skill_confirmation_data[_k] is not None:
                     _resp_metadata[_k] = _skill_confirmation_data[_k]
+            if "steps" in _skill_confirmation_data and _skill_confirmation_data["steps"] is not None:
+                _resp_metadata["manifest_steps"] = _skill_confirmation_data["steps"]
 
         resp = AgentResponse(
             success             = success,

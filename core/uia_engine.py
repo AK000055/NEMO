@@ -65,6 +65,7 @@ from core.uia_contracts import (
 from core.uia_worker_client import UIAWorkerClient
 
 import hashlib
+import hmac
 import json
 import math
 
@@ -164,6 +165,7 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "set_value": "DANGEROUS",
     "toggle": "DANGEROUS",
     "set_toggle_state": "DANGEROUS",
+    "execute_manifest": "DANGEROUS",
 }
 
 
@@ -1622,6 +1624,574 @@ class UIAInteractionEngine:
             confirmation_validator=confirmation_validator,
         )
 
+    def execute_manifest(
+        self,
+        manifest: Any,
+        *,
+        confirmation_token: Optional[str] = None,
+        binding_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        expected_fingerprint: Optional[str] = None,
+        confirmation_store: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+        emergency_stop: Optional[Any] = None,
+        audit_logger: Optional[Any] = None,
+        confirmed_flag: bool = False,
+        deadline_ms: int = 5000,
+    ) -> Any:
+        """Execute an immutable multi-step UIAOperationManifest through this engine."""
+        executor = UIAManifestExecutor(self)
+        return executor.execute(
+            manifest,
+            confirmation_token=confirmation_token,
+            binding_id=binding_id,
+            plan_id=plan_id,
+            step_id=step_id,
+            expected_fingerprint=expected_fingerprint,
+            confirmation_store=confirmation_store,
+            cancellation_token=cancellation_token,
+            emergency_stop=emergency_stop,
+            audit_logger=audit_logger,
+            confirmed_flag=confirmed_flag,
+            deadline_ms=deadline_ms,
+        )
+
+
+def _matches_expected_state(
+    actual: Optional[Dict[str, Any]],
+    expected: Optional[Any],
+) -> Tuple[bool, str]:
+    """Compare verified step state against expected_post_state requirements."""
+    if not expected:
+        return True, ""
+    if not isinstance(actual, dict):
+        return False, "Missing verified_state after operation"
+    for k, exp_v in expected.items():
+        if k not in actual or actual.get(k) != exp_v:
+            return False, f"expected_post_state mismatch for {k!r}: expected {exp_v!r}, got {actual.get(k)!r}"
+    return True, ""
+
+
+class UIAManifestExecutor:
+    """
+    Governed sequential runtime orchestrator for immutable UIAOperationManifests.
+
+    Security invariants:
+      - Manifest integrity, risk floors, boundaries, and TTL are re-validated before
+        and during execution.
+      - Single-use DurableConfirmationStore token binds to `manifest.compute_fingerprint()`
+        and is consumed atomically in the parent BEFORE dispatching any step of a
+        consequential manifest.
+      - Worker process never sees confirmation tokens or parent AuthContext; every
+        consequential step STILL goes through the two-phase PREPARED -> MUTATION_PERMIT
+        target-identity verification gate.
+      - Never retries an INDETERMINATE step and never falsely claims rollback.
+    """
+
+    def __init__(self, engine: UIAInteractionEngine) -> None:
+        self._engine = engine
+
+    def execute(
+        self,
+        manifest: Any,
+        *,
+        confirmation_token: Optional[str] = None,
+        binding_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        expected_fingerprint: Optional[str] = None,
+        confirmation_store: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+        emergency_stop: Optional[Any] = None,
+        audit_logger: Optional[Any] = None,
+        confirmed_flag: bool = False,
+        deadline_ms: int = 5000,
+    ) -> Any:
+        from core.durable_confirmation_store import ConsumeOutcome, DurableConfirmationStore
+        from core.uia_manifest import (
+            UIAManifestExecutionResult,
+            UIAManifestStepResult,
+            UIAOperationManifest,
+            canonical_step_risk,
+        )
+
+        t0 = time.perf_counter()
+        if not isinstance(manifest, UIAOperationManifest):
+            manifest = UIAOperationManifest.from_dict(manifest)
+        manifest.validate()
+
+        manifest_fp = manifest.compute_fingerprint()
+        approved_seq = tuple(s.operation_type for s in manifest.steps)
+        estop = emergency_stop if emergency_stop is not None else self._engine._emergency_stop
+        audit = audit_logger or self._engine._audit_logger
+
+        # Pre-flight EmergencyStop & CancellationToken checks
+        if _is_emergency_stop_active(estop):
+            if audit is not None:
+                try:
+                    audit.log_emergency_stop(action="execute_manifest", reason="EmergencyStop active before manifest")
+                except Exception:
+                    pass
+            return UIAManifestExecutionResult(
+                manifest_id=manifest.manifest_id,
+                plan_id=manifest.plan_id,
+                manifest_fingerprint=manifest_fp,
+                overall_status=UIAOperationStatus.EMERGENCY_STOP,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                total_steps=len(manifest.steps),
+                approved_sequence=approved_seq,
+                error_message="EmergencyStop active before manifest execution",
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", lambda: False)():
+            reason = str(getattr(cancellation_token, "reason", "Cancelled before manifest execution"))
+            if audit is not None:
+                try:
+                    audit.log_cancellation(action="execute_manifest", reason=reason)
+                except Exception:
+                    pass
+            return UIAManifestExecutionResult(
+                manifest_id=manifest.manifest_id,
+                plan_id=manifest.plan_id,
+                manifest_fingerprint=manifest_fp,
+                overall_status=UIAOperationStatus.CANCELLED,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                total_steps=len(manifest.steps),
+                approved_sequence=approved_seq,
+                error_message=reason,
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        # Validate manifest expiry BEFORE execution
+        if manifest.is_expired():
+            if audit is not None:
+                try:
+                    audit.log_auth_denied(
+                        action="execute_manifest",
+                        reason="manifest_expired",
+                        token_value=confirmation_token or binding_id,
+                        fingerprint=manifest_fp,
+                    )
+                except Exception:
+                    pass
+            return UIAManifestExecutionResult(
+                manifest_id=manifest.manifest_id,
+                plan_id=manifest.plan_id,
+                manifest_fingerprint=manifest_fp,
+                overall_status=UIAOperationStatus.ACCESS_DENIED,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                total_steps=len(manifest.steps),
+                approved_sequence=approved_seq,
+                error_message="Manifest expired; fresh inspection and durable approval required",
+                execution_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        tok = confirmation_token or binding_id
+        # Validate optional caller-supplied fingerprint match
+        if expected_fingerprint is not None and not hmac.compare_digest(str(expected_fingerprint), manifest_fp):
+            if audit is not None:
+                try:
+                    audit.log_auth_denied(
+                        action="execute_manifest",
+                        reason="manifest_fingerprint_mismatch",
+                        token_value=str(tok or ""),
+                        fingerprint=manifest_fp,
+                    )
+                except Exception:
+                    pass
+            raise UIASecurityError("Manifest fingerprint mismatch — manifest modified after approval")
+
+        if manifest.requires_confirmation:
+            if not tok:
+                if audit is not None:
+                    try:
+                        audit.log_auth_request(
+                            action="execute_manifest",
+                            risk_level=manifest.overall_risk_level,
+                            fingerprint=manifest_fp,
+                            request_id=manifest.manifest_id,
+                        )
+                        if confirmed_flag:
+                            audit.log_auth_denied(
+                                action="execute_manifest",
+                                reason="boolean_confirmation_disabled_durable_required",
+                                fingerprint=manifest_fp,
+                            )
+                    except Exception:
+                        pass
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.CONFIRMATION_REQUIRED,
+                    may_have_mutated=False,
+                    requires_reinspection=False,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    error_message="Manifest contains consequential actions and requires durable confirmation",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if plan_id is not None and str(plan_id) != manifest.plan_id:
+                if audit is not None:
+                    try:
+                        audit.log_auth_denied(
+                            action="execute_manifest",
+                            reason="manifest_plan_id_mismatch",
+                            token_value=str(tok),
+                            fingerprint=manifest_fp,
+                        )
+                    except Exception:
+                        pass
+                raise UIASecurityError("Confirmation plan_id does not match manifest.plan_id")
+
+            eff_plan_id = manifest.plan_id
+            eff_step_id = str(step_id or manifest.manifest_id)
+            store = confirmation_store if confirmation_store is not None else DurableConfirmationStore()
+            outcome = store.consume(
+                binding_id=str(tok),
+                plan_id=eff_plan_id,
+                step_id=eff_step_id,
+                operation_fingerprint=manifest_fp,
+            )
+            if outcome == ConsumeOutcome.FINGERPRINT_MISMATCH:
+                if audit is not None:
+                    try:
+                        audit.log_auth_denied(
+                            action="execute_manifest",
+                            reason="durable_manifest_fingerprint_mismatch",
+                            token_value=str(tok),
+                            fingerprint=manifest_fp,
+                        )
+                    except Exception:
+                        pass
+                raise UIASecurityError(
+                    "Manifest confirmation fingerprint mismatch — steps, order, or parameters tampered"
+                )
+            if outcome != ConsumeOutcome.CONSUMED:
+                if audit is not None:
+                    try:
+                        audit.log_auth_denied(
+                            action="execute_manifest",
+                            reason=f"manifest_confirmation_rejected:{outcome.value}",
+                            token_value=str(tok),
+                            fingerprint=manifest_fp,
+                        )
+                    except Exception:
+                        pass
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.ACCESS_DENIED,
+                    may_have_mutated=False,
+                    requires_reinspection=False,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    error_message=f"Manifest confirmation rejected: {outcome.value}",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if audit is not None:
+                try:
+                    audit.log_auth_granted(
+                        action="execute_manifest",
+                        token_value=str(tok),
+                        fingerprint=manifest_fp,
+                        plan_id=eff_plan_id,
+                        step_id=eff_step_id,
+                    )
+                except Exception:
+                    pass
+
+        if audit is not None:
+            try:
+                audit.log_exec_start(
+                    action="execute_manifest",
+                    fingerprint=manifest_fp,
+                )
+            except Exception:
+                pass
+
+        completed_results: List[UIAManifestStepResult] = []
+        any_prior_mutation = False
+
+        for step in manifest.steps:
+            # Verify runtime expiry & integrity before every step
+            if manifest.compute_fingerprint() != manifest_fp:
+                raise UIASecurityError("Manifest integrity mutated during execution")
+
+            if manifest.is_expired():
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.TIMEOUT,
+                    may_have_mutated=any_prior_mutation,
+                    requires_reinspection=any_prior_mutation,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=f"Manifest expired before step {step.step_index} ({step.operation_type})",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if _is_emergency_stop_active(estop):
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.EMERGENCY_STOP,
+                    may_have_mutated=any_prior_mutation,
+                    requires_reinspection=any_prior_mutation,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=f"EmergencyStop tripped before step {step.step_index} ({step.operation_type})",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", lambda: False)():
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.CANCELLED,
+                    may_have_mutated=any_prior_mutation,
+                    requires_reinspection=any_prior_mutation,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=f"Cancelled before step {step.step_index} ({step.operation_type})",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            step_locator = step.get_locator()
+            step_hwnd = step_locator.hwnd if step_locator is not None else None
+            step_args = step.get_arguments()
+
+            if step.operation_type != "discover_windows" and step_locator is None:
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.FAILED,
+                    may_have_mutated=any_prior_mutation,
+                    requires_reinspection=any_prior_mutation,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=f"Manifest step {step.step_index} ({step.operation_type}) missing structured locator",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            def _make_step_validator(bound_step: Any, bound_loc: Optional[UIALocator]):
+                def _validate_step_at_prepared(elem_info: Dict[str, Any], _req_obj: Any) -> Dict[str, Any]:
+                    if _is_emergency_stop_active(estop):
+                        return {
+                            "authorized": False,
+                            "status": UIAOperationStatus.EMERGENCY_STOP.value,
+                            "reason": "EmergencyStop active at manifest step PREPARED gate",
+                        }
+                    if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", lambda: False)():
+                        return {
+                            "authorized": False,
+                            "status": UIAOperationStatus.CANCELLED.value,
+                            "reason": "Cancelled at manifest step PREPARED gate",
+                        }
+                    if bool(elem_info.get("is_password", False)):
+                        return {
+                            "authorized": False,
+                            "status": UIAOperationStatus.ACCESS_DENIED.value,
+                            "reason": "Password control prohibited by manifest security boundary",
+                        }
+                    if bound_loc is not None:
+                        if bound_loc.hwnd is not None and int(elem_info.get("hwnd") or 0) != int(bound_loc.hwnd):
+                            return {
+                                "authorized": False,
+                                "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                "reason": "Resolved element HWND mismatch against approved manifest step",
+                            }
+                        if bound_loc.automation_id and str(elem_info.get("automation_id") or "") != bound_loc.automation_id:
+                            return {
+                                "authorized": False,
+                                "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                "reason": "Resolved automation_id drifted from approved manifest step",
+                            }
+                        if bound_loc.pid is not None and int(elem_info.get("process_id") or 0) != int(bound_loc.pid):
+                            return {
+                                "authorized": False,
+                                "status": UIAOperationStatus.TARGET_UNAVAILABLE.value,
+                                "reason": "Target PID changed/reused since manifest approval",
+                            }
+                        if bound_loc.process_name:
+                            actual_pname = str(elem_info.get("process_name") or "").lower()
+                            if actual_pname and actual_pname != bound_loc.process_name.lower():
+                                return {
+                                    "authorized": False,
+                                    "status": UIAOperationStatus.TARGET_UNAVAILABLE.value,
+                                    "reason": "Target process_name changed since manifest approval",
+                                }
+                        if bound_loc.runtime_id and elem_info.get("runtime_id") is not None:
+                            if list(elem_info.get("runtime_id") or []) != list(bound_loc.runtime_id):
+                                return {
+                                    "authorized": False,
+                                    "status": UIAOperationStatus.STALE_ELEMENT.value,
+                                    "reason": "Target runtime_id drifted since manifest approval",
+                                }
+                    pre_ok, pre_err = _matches_expected_state(elem_info, bound_step.expected_pre_state)
+                    if not pre_ok:
+                        return {
+                            "authorized": False,
+                            "status": UIAOperationStatus.FAILED.value,
+                            "reason": f"Pre-state mismatch: {pre_err}",
+                        }
+                    return {"authorized": True, "fingerprint": manifest_fp}
+                return _validate_step_at_prepared
+
+            is_step_consequential = (
+                canonical_step_risk(step.operation_type) in ("DANGEROUS", "CRITICAL")
+                or step.risk_level in ("DANGEROUS", "CRITICAL")
+            )
+            step_validator = _make_step_validator(step, step_locator) if is_step_consequential else None
+
+            try:
+                step_res: UIAOperationResult = self._engine.execute_action(
+                    step.operation_type,
+                    hwnd=step_hwnd,
+                    locator=step_locator,
+                    arguments=step_args,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=cancellation_token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                    confirmation_validator=step_validator,
+                )
+            except Exception as step_exc:
+                step_is_indet = isinstance(step_exc, UIAIndeterminateError)
+                final_stat = (
+                    UIAOperationStatus.INDETERMINATE
+                    if step_is_indet
+                    else UIAOperationStatus.FAILED
+                )
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=final_stat,
+                    may_have_mutated=any_prior_mutation or step_is_indet,
+                    requires_reinspection=any_prior_mutation or step_is_indet,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=str(step_exc),
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if step_res.may_have_mutated:
+                any_prior_mutation = True
+
+            if step_res.status != UIAOperationStatus.SUCCESS:
+                out_status = step_res.status
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=out_status,
+                    may_have_mutated=any_prior_mutation or step_res.may_have_mutated,
+                    requires_reinspection=(
+                        any_prior_mutation
+                        or step_res.requires_reinspection
+                        or out_status == UIAOperationStatus.INDETERMINATE
+                    ),
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=step_res.error_message or f"Step {step.step_index} failed ({out_status.value})",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            post_ok, post_err = _matches_expected_state(step_res.verified_state, step.expected_post_state)
+            if not post_ok:
+                return UIAManifestExecutionResult(
+                    manifest_id=manifest.manifest_id,
+                    plan_id=manifest.plan_id,
+                    manifest_fingerprint=manifest_fp,
+                    overall_status=UIAOperationStatus.FAILED,
+                    may_have_mutated=True,
+                    requires_reinspection=True,
+                    total_steps=len(manifest.steps),
+                    approved_sequence=approved_seq,
+                    completed_steps=tuple(completed_results),
+                    failed_step_index=step.step_index,
+                    partial_completion=len(completed_results) > 0,
+                    rollback_performed=False,
+                    error_message=f"Step {step.step_index} post-verification failed: {post_err}",
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            completed_results.append(
+                UIAManifestStepResult(
+                    step_index=step.step_index,
+                    step_id=step.step_id,
+                    operation_type=step.operation_type,
+                    status=step_res.status,
+                    may_have_mutated=step_res.may_have_mutated,
+                    requires_reinspection=step_res.requires_reinspection,
+                    verified_state=step_res.verified_state,
+                    execution_ms=step_res.execution_ms or 0.0,
+                )
+            )
+
+        if audit is not None:
+            try:
+                audit.log_exec_success(
+                    action="execute_manifest",
+                    outcome_summary=f"completed:{len(completed_results)}/{len(manifest.steps)}",
+                    fingerprint=manifest_fp,
+                )
+            except Exception:
+                pass
+
+        return UIAManifestExecutionResult(
+            manifest_id=manifest.manifest_id,
+            plan_id=manifest.plan_id,
+            manifest_fingerprint=manifest_fp,
+            overall_status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=any_prior_mutation,
+            requires_reinspection=False,
+            total_steps=len(manifest.steps),
+            approved_sequence=approved_seq,
+            completed_steps=tuple(completed_results),
+            failed_step_index=None,
+            partial_completion=False,
+            rollback_performed=False,
+            execution_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
 
 __all__ = [
     "BasePatternHandler",
@@ -1640,6 +2210,7 @@ __all__ = [
     "StateVerifier",
     "TogglePatternHandler",
     "UIAInteractionEngine",
+    "UIAManifestExecutor",
     "ValuePatternHandler",
     "get_operation_risk",
     "get_shared_worker_client",

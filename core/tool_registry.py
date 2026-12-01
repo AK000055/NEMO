@@ -1474,6 +1474,60 @@ def _build_registry() -> ToolRegistry:
             kwargs=kwargs,
         )
 
+    def _uia_execute_manifest_handler(manifest=None, **kwargs):
+        from core.uia_contracts import UIAOperationStatus
+        from core.uia_engine import ErrorMapper
+        from core.uia_adapter import UIASecurityError
+
+        if manifest is None:
+            raise ValueError("manifest is required for execute_manifest")
+        engine = _make_uia_engine(kwargs)
+        tok = kwargs.get("confirmation_token") or kwargs.get("binding_id")
+        mres = engine.execute_manifest(
+            manifest,
+            confirmation_token=str(tok) if tok else None,
+            binding_id=str(tok) if tok else None,
+            plan_id=kwargs.get("plan_id"),
+            step_id=kwargs.get("step_id"),
+            expected_fingerprint=kwargs.get("operation_fingerprint") or kwargs.get("manifest_fingerprint"),
+            confirmation_store=kwargs.get("confirmation_store"),
+            cancellation_token=kwargs.get("cancellation_token"),
+            emergency_stop=kwargs.get("emergency_stop") if kwargs.get("emergency_stop") is not None else r.emergency_stop,
+            confirmed_flag=bool(kwargs.get("confirmed") is True),
+            deadline_ms=int(kwargs.get("deadline_ms", 5000)),
+        )
+        if mres.overall_status == UIAOperationStatus.CONFIRMATION_REQUIRED:
+            raise PermissionError(mres.error_message or "UIA manifest requires durable confirmation")
+        if mres.overall_status == UIAOperationStatus.ACCESS_DENIED:
+            raise UIASecurityError(mres.error_message or "UIA manifest authorization denied")
+        if mres.overall_status == UIAOperationStatus.INDETERMINATE:
+            from core.uia_contracts import UIAIndeterminateError, UIAOperationResult
+
+            raise UIAIndeterminateError(
+                UIAOperationResult(
+                    request_id=mres.manifest_id,
+                    operation_id=f"manifest:{mres.manifest_id}",
+                    status=UIAOperationStatus.INDETERMINATE,
+                    may_have_mutated=True,
+                    requires_reinspection=True,
+                    error_message=mres.error_message,
+                    last_known_state="MUTATION_DISPATCHED",
+                )
+            )
+        if mres.overall_status != UIAOperationStatus.SUCCESS:
+            from core.uia_contracts import UIAOperationResult
+
+            fake = UIAOperationResult(
+                request_id=mres.manifest_id,
+                operation_id=f"manifest:{mres.manifest_id}",
+                status=mres.overall_status,
+                may_have_mutated=mres.may_have_mutated,
+                requires_reinspection=mres.requires_reinspection,
+                error_message=mres.error_message,
+            )
+            ErrorMapper.raise_for_result(fake, "execute_manifest")
+        return mres.to_dict()
+
     r.register_tool(ToolDefinition(
         name        = "uia::discover_windows",
         module      = "uia",
@@ -1784,6 +1838,26 @@ def _build_registry() -> ToolRegistry:
         aliases     = ["set toggle state", "set checkbox state", "uia set toggle state"],
         tags        = ["uia", "toggle", "checkbox", "state"],
         handler     = _uia_set_toggle_state_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::execute_manifest",
+        module      = "uia",
+        action      = "execute_manifest",
+        description = "Execute an immutable multi-step UIAOperationManifest bound to a single durable confirmation.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.DANGEROUS,
+        params      = [
+            ParamSpec("manifest", "dict", required=True, description="Serialized UIAOperationManifest or UIAOperationManifest instance"),
+            ParamSpec("confirmation_token", "str", required=False, description="Durable confirmation token/binding_id"),
+            ParamSpec("binding_id", "str", required=False, description="Durable confirmation binding_id"),
+            ParamSpec("plan_id", "str", required=False, description="Confirmation plan_id"),
+            ParamSpec("step_id", "str", required=False, description="Confirmation step_id"),
+            ParamSpec("operation_fingerprint", "str", required=False, description="Expected manifest SHA-256 fingerprint"),
+        ],
+        aliases     = ["execute manifest", "uia manifest", "uia execute manifest"],
+        tags        = ["uia", "manifest", "multi-step", "automation"],
+        handler     = _uia_execute_manifest_handler,
     ))
 
     return r
