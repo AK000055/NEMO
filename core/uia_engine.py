@@ -102,6 +102,14 @@ PHASE27B2_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B1_ALLOWED_OPERATIONS | fr
     }
 )
 
+# Phase 27B.3 operations: Phase 27B.2 + Virtualized Item Resolution (M2).
+PHASE27B3_ALLOWED_OPERATIONS: FrozenSet[str] = PHASE27B2_ALLOWED_OPERATIONS | frozenset(
+    {
+        "find_virtualized_item",
+        "realize_virtualized_item",
+    }
+)
+
 _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "discover_windows": UIAPatternType.NONE,
     "inspect_window": UIAPatternType.NONE,
@@ -121,6 +129,8 @@ _OPERATION_PATTERN_MAP: Dict[str, UIAPatternType] = {
     "set_toggle_state": UIAPatternType.TOGGLE,
     "toggle": UIAPatternType.TOGGLE,
     "get_toggle_state": UIAPatternType.TOGGLE,
+    "find_virtualized_item": UIAPatternType.ITEM_CONTAINER,
+    "realize_virtualized_item": UIAPatternType.VIRTUALIZED_ITEM,
 }
 
 _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
@@ -142,6 +152,8 @@ _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
     "set_toggle_state": "TogglePattern",
     "toggle": "TogglePattern",
     "get_toggle_state": "TogglePattern",
+    "find_virtualized_item": "ItemContainerPattern",
+    "realize_virtualized_item": "VirtualizedItemPattern",
 }
 
 # Authoritative UIA operation -> canonical RiskLevel string ("SAFE"|"LOW"|"DANGEROUS")
@@ -161,6 +173,8 @@ OPERATION_RISK_LEVEL: Dict[str, str] = {
     "expand": "LOW",
     "collapse": "LOW",
     "toggle_expand": "LOW",
+    "find_virtualized_item": "LOW",
+    "realize_virtualized_item": "LOW",
     "invoke_element": "DANGEROUS",
     "set_value": "DANGEROUS",
     "toggle": "DANGEROUS",
@@ -394,9 +408,9 @@ class RequestInterpreter:
         verify_state_after: bool = True,
     ) -> UIAOperationRequest:
         norm = str(action or "").replace("uia::", "").replace("uia.", "").strip().lower()
-        if norm not in PHASE27B2_ALLOWED_OPERATIONS:
+        if norm not in PHASE27B3_ALLOWED_OPERATIONS:
             raise UIAPatternNotSupportedError(
-                f"UIA operation {norm!r} is outside Phase 27B.2 supported operations"
+                f"UIA operation {norm!r} is outside Phase 27B.3 supported operations"
             )
 
         req_args = dict(arguments or {})
@@ -471,6 +485,27 @@ class RequestInterpreter:
 
         if norm == "discover_windows" and "max_count" in req_args:
             req_args["max_count"] = max(1, min(int(req_args["max_count"]), 50))
+
+        if norm in ("find_virtualized_item", "realize_virtualized_item"):
+            if "max_items" in req_args and req_args["max_items"] is not None:
+                mi = req_args["max_items"]
+                if isinstance(mi, bool) or not isinstance(mi, int) or mi < 1:
+                    raise UIAContractError(f"Invalid max_items for {norm}: {mi!r}")
+                req_args["max_items"] = min(int(mi), 200)
+            else:
+                req_args["max_items"] = 50
+            if "realize" in req_args and req_args["realize"] is not None:
+                if not isinstance(req_args["realize"], bool):
+                    raise UIAContractError(f"{norm} 'realize' parameter must be bool")
+            if "index" in req_args and req_args["index"] is not None:
+                ix = req_args["index"]
+                if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
+                    raise UIAContractError(f"Invalid index for {norm}: {ix!r}")
+            if "container_locator" in req_args and req_args["container_locator"] is not None:
+                cloc = to_contract_locator(req_args["container_locator"], hwnd_override=parsed_hwnd)
+                if not cloc.is_specific_enough():
+                    raise UIALocatorError(f"container_locator for {norm} is too vague")
+                req_args["container_locator"] = cloc.to_dict()
 
         return UIAOperationRequest.create(
             operation_type=norm,
@@ -1278,6 +1313,89 @@ class TogglePatternHandler(BasePatternHandler):
         )
 
 
+class VirtualizedItemHandler(BasePatternHandler):
+    """
+    Stateless handler for ItemContainerPattern & VirtualizedItemPattern (LOW risk).
+
+    Supports bounded virtualized item resolution within containers (`find_virtualized_item`)
+    and explicit item realization followed by fresh post-realization resolution
+    (`realize_virtualized_item`). Never performs consequential mutations.
+    """
+
+    pattern = UIAPatternType.ITEM_CONTAINER
+    operation_type = "find_virtualized_item"
+    required_pattern = None
+    risk_level = "LOW"
+    operations = ["find_virtualized_item", "realize_virtualized_item"]
+
+    def check_capability(self, elem_info: Dict[str, Any], request: UIAOperationRequest) -> None:
+        if bool(elem_info.get("is_password", False)):
+            raise UIASecurityError("Password control prohibited for virtualized UIA access")
+        req_pat = _REQUIRED_PATTERN_NAME.get(request.operation_type)
+        if req_pat is not None:
+            patterns = list(elem_info.get("supported_patterns") or [])
+            if req_pat not in patterns:
+                raise UIAPatternNotSupportedError(
+                    f"Element ({elem_info.get('control_type', '')}) does not support {req_pat}"
+                )
+
+    def validate_args(self, request: UIAOperationRequest) -> None:
+        args = request.arguments or {}
+        if "max_items" in args and args["max_items"] is not None:
+            mi = args["max_items"]
+            if isinstance(mi, bool) or not isinstance(mi, int) or not (1 <= mi <= 200):
+                raise UIAContractError(f"max_items must be an int in [1, 200], got {mi!r}")
+        if "realize" in args and args["realize"] is not None and not isinstance(args["realize"], bool):
+            raise UIAContractError("realize must be a bool")
+
+    def execute_mock(
+        self,
+        adapter: UIAAdapter,
+        request: UIAOperationRequest,
+        *,
+        cancellation_token: Optional[Any] = None,
+    ) -> UIAOperationResult:
+        t0 = time.perf_counter()
+        hwnd = int(request.locator.hwnd)  # type: ignore[arg-type]
+        leg_loc = to_legacy_locator(request.locator)
+        resolved = adapter.resolve_element(hwnd, leg_loc, cancellation_token=cancellation_token)
+        elem_d = dict(resolved.__dict__)
+        elem_d["is_untrusted"] = True
+        self.check_capability(elem_d, request)
+        self.validate_args(request)
+        if request.operation_type == "find_virtualized_item":
+            return UIAOperationResult(
+                request_id=request.request_id,
+                operation_id=request.operation_id,
+                status=UIAOperationStatus.SUCCESS,
+                may_have_mutated=False,
+                requires_reinspection=False,
+                element_info=elem_d,
+                verified_state={
+                    "operation": "find_virtualized_item",
+                    "found_via": "ItemContainerPattern",
+                    "realized": bool((request.arguments or {}).get("realize", True)),
+                    "runtime_id": list(elem_d.get("runtime_id") or []),
+                },
+                execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        return UIAOperationResult(
+            request_id=request.request_id,
+            operation_id=request.operation_id,
+            status=UIAOperationStatus.SUCCESS,
+            may_have_mutated=False,
+            requires_reinspection=False,
+            element_info=elem_d,
+            verified_state={
+                "operation": "realize_virtualized_item",
+                "realized": True,
+                "reread_fresh": True,
+                "runtime_id": list(elem_d.get("runtime_id") or []),
+            },
+            execution_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+
+
 _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "discover_windows": DiscoverWindowsHandler(),
     "inspect_window": InspectWindowHandler(),
@@ -1297,6 +1415,8 @@ _HANDLER_REGISTRY: Dict[str, BasePatternHandler] = {
     "set_toggle_state": TogglePatternHandler(),
     "toggle": TogglePatternHandler(),
     "get_toggle_state": TogglePatternHandler(),
+    "find_virtualized_item": VirtualizedItemHandler(),
+    "realize_virtualized_item": VirtualizedItemHandler(),
 }
 
 
@@ -1411,6 +1531,7 @@ class UIAInteractionEngine:
         self.scroll_handler = _HANDLER_REGISTRY["scroll_vertical"]
         self.expand_collapse_handler = _HANDLER_REGISTRY["expand"]
         self.toggle_handler = _HANDLER_REGISTRY["toggle"]
+        self.virtualized_handler = _HANDLER_REGISTRY["find_virtualized_item"]
         if approved_app_names is not None:
             self._approved_app_names: Set[str] = {
                 str(a).lower().strip() for a in approved_app_names if str(a).strip()
@@ -2205,6 +2326,8 @@ __all__ = [
     "OPERATION_RISK_LEVEL",
     "PHASE27B1_ALLOWED_OPERATIONS",
     "PHASE27B2_ALLOWED_OPERATIONS",
+    "PHASE27B3_ALLOWED_OPERATIONS",
+    "VirtualizedItemHandler",
     "RequestInterpreter",
     "ScrollPatternHandler",
     "StateVerifier",

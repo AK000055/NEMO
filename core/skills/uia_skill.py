@@ -66,6 +66,7 @@ from core.uia_contracts import (
 from core.uia_engine import (
     PHASE27B1_ALLOWED_OPERATIONS,
     PHASE27B2_ALLOWED_OPERATIONS,
+    PHASE27B3_ALLOWED_OPERATIONS,
     ErrorMapper,
     TogglePatternHandler,
     UIAInteractionEngine,
@@ -227,7 +228,7 @@ class UIASkill(Skill):
         action = request.action or ""
         if action.startswith("uia::") or action.startswith("uia."):
             return True
-        if action in PHASE27B2_ALLOWED_OPERATIONS or action == "execute_manifest":
+        if action in PHASE27B3_ALLOWED_OPERATIONS or action == "execute_manifest":
             return True
         return False
 
@@ -306,7 +307,7 @@ class UIASkill(Skill):
                     t_start=t_start,
                 )
 
-            if norm_action not in PHASE27B2_ALLOWED_OPERATIONS:
+            if norm_action not in PHASE27B3_ALLOWED_OPERATIONS:
                 return SkillResponse(
                     success=False,
                     message=f"Unknown UIA action: '{norm_action}'",
@@ -574,6 +575,67 @@ class UIASkill(Skill):
                     if vs.get("noop")
                     else f"{norm_action}:{vs.get('expand_collapse_state')}"
                 )
+                audit.log_exec_success(
+                    action=norm_action,
+                    outcome_summary=summary,
+                    hwnd=target_hwnd,
+                    process_id=elem_data.get("process_id"),
+                )
+                return SkillResponse(
+                    success=True,
+                    message=f"Executed {norm_action} in window {target_hwnd}",
+                    data=res,
+                    skill_name=self.name,
+                    latency_s=time.perf_counter() - t_start,
+                )
+
+            elif norm_action in ("find_virtualized_item", "realize_virtualized_item"):
+                hwnd = args.get("hwnd")
+                if hwnd is None:
+                    return SkillResponse(
+                        success=False,
+                        message=f"{norm_action} requires 'hwnd' parameter",
+                        data={"error": "missing_hwnd"},
+                        skill_name=self.name,
+                        latency_s=time.perf_counter() - t_start,
+                    )
+                target_hwnd = int(hwnd)
+                locator = self._parse_locator(args)
+                v_args: Dict[str, Any] = {}
+                for _vk in (
+                    "target_name",
+                    "item_name",
+                    "target_automation_id",
+                    "target_control_type",
+                    "container_locator",
+                    "max_items",
+                    "realize",
+                    "index",
+                ):
+                    if _vk in args and args[_vk] is not None:
+                        v_args[_vk] = args[_vk]
+                audit.log_exec_start(
+                    action=norm_action,
+                    hwnd=target_hwnd,
+                    automation_id=str(locator.automation_id or ""),
+                    control_type=str(locator.control_type or ""),
+                )
+                result = engine.execute_action(
+                    norm_action,
+                    hwnd=target_hwnd,
+                    locator=locator,
+                    arguments=v_args,
+                    deadline_ms=deadline_ms,
+                    cancellation_token=token,
+                    emergency_stop=estop,
+                    audit_logger=audit,
+                )
+                if result.status != UIAOperationStatus.SUCCESS:
+                    ErrorMapper.raise_for_result(result, norm_action)
+                res = ErrorMapper.to_legacy_payload(result, action=norm_action, hwnd=target_hwnd)
+                elem_data = res.get("element", {})
+                vs = res.get("verified_state") or {}
+                summary = f"{norm_action}:realized={bool(vs.get('realized', False))}"
                 audit.log_exec_success(
                     action=norm_action,
                     outcome_summary=summary,

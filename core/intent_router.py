@@ -127,6 +127,8 @@ INTENT_REGISTRY: Dict[str, str] = {
     "uia.toggle":           "Toggle a Windows UI checkbox or toggle control",
     "uia.set_toggle_state": "Set a Windows UI toggle control to a specific desired state",
     "uia.execute_manifest": "Execute an approved immutable multi-step UIA manifest",
+    "uia.find_virtualized_item": "Find a virtualized item inside a Windows UI container",
+    "uia.realize_virtualized_item": "Realize a virtualized Windows UI element into view",
     # Application Agent (Phase 18) — Universal Desktop Agent
     "application.task":     "Accomplish a computer task using the universal desktop agent",
     "application.create":   "Create a document, presentation, spreadsheet, or file",

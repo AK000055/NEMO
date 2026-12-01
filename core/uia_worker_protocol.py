@@ -68,11 +68,17 @@ TOGGLE_IPC_OPERATIONS = frozenset({
     "get_toggle_state",
 })
 
+VIRTUALIZED_IPC_OPERATIONS = frozenset({
+    "find_virtualized_item",
+    "realize_virtualized_item",
+})
+
 ALLOWED_IPC_OPERATIONS = (
     PHASE27B1_IPC_OPERATIONS
     | SCROLL_IPC_OPERATIONS
     | EXPAND_COLLAPSE_IPC_OPERATIONS
     | TOGGLE_IPC_OPERATIONS
+    | VIRTUALIZED_IPC_OPERATIONS
 )
 
 _VALID_SCROLL_AMOUNT_NAMES = frozenset({
@@ -173,6 +179,18 @@ def validate_execute_payload(payload: Dict[str, Any]) -> None:
                 raise ProtocolError(f"Invalid desired_state {ds!r}")
         else:
             raise ProtocolError(f"Invalid desired_state type: {type(ds).__name__}")
+    elif op in VIRTUALIZED_IPC_OPERATIONS:
+        if "max_items" in args and args["max_items"] is not None:
+            mi = args["max_items"]
+            if isinstance(mi, bool) or not isinstance(mi, int) or not (1 <= mi <= 200):
+                raise ProtocolError(f"Invalid max_items: {mi!r} (must be 1..200)")
+        if "realize" in args and args["realize"] is not None:
+            if not isinstance(args["realize"], bool):
+                raise ProtocolError("find_virtualized_item 'realize' must be bool")
+        if "index" in args and args["index"] is not None:
+            ix = args["index"]
+            if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
+                raise ProtocolError(f"Invalid virtualized index: {ix!r}")
 
 
 def _assert_no_forbidden_keys(obj: Any, path: str = "") -> None:

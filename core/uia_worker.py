@@ -258,6 +258,16 @@ def _is_password_element(
     return any(term in combined for term in ("password", "passwd", "pin"))
 
 
+def _is_password_info(info: Mapping[str, Any]) -> bool:
+    return _is_password_element(
+        str(info.get("control_type") or ""),
+        str(info.get("name") or ""),
+        str(info.get("class_name") or ""),
+        str(info.get("automation_id") or ""),
+        bool(info.get("is_password", False)),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Worker COM Executor (MTA thread only)
 # ---------------------------------------------------------------------------
@@ -526,6 +536,8 @@ class _MTACOMExecutor:
                 UIAPatternType.SCROLL_ITEM,
                 UIAPatternType.EXPAND_COLLAPSE,
                 UIAPatternType.TOGGLE,
+                UIAPatternType.ITEM_CONTAINER,
+                UIAPatternType.VIRTUALIZED_ITEM,
             ],
             verify_qi=False,
         )
@@ -542,6 +554,10 @@ class _MTACOMExecutor:
             patterns.append("ExpandCollapsePattern")
         if probed.get(UIAPatternType.TOGGLE):
             patterns.append("TogglePattern")
+        if probed.get(UIAPatternType.ITEM_CONTAINER):
+            patterns.append("ItemContainerPattern")
+        if probed.get(UIAPatternType.VIRTUALIZED_ITEM):
+            patterns.append("VirtualizedItemPattern")
 
         val_str: Optional[str] = None
         if probed.get(UIAPatternType.VALUE) and not is_password_val:
@@ -1415,6 +1431,466 @@ class _MTACOMExecutor:
         finally:
             com_defs.release_com(p_pat)
 
+    @staticmethod
+    def _match_virtual_probe(
+        probe: Dict[str, Any],
+        *,
+        target_name: Optional[str],
+        target_auto_id: Optional[str],
+        target_ctype: Optional[Union[int, str]],
+    ) -> bool:
+        if target_auto_id is not None and str(probe.get("automation_id") or "") != str(target_auto_id):
+            return False
+        if target_name is not None and str(probe.get("name") or "") != str(target_name):
+            return False
+        if target_ctype is not None:
+            want_ct = str(target_ctype).strip().lower()
+            actual_ct = str(probe.get("control_type") or "").strip().lower()
+            if isinstance(target_ctype, int):
+                want_name = UIA_CONTROL_TYPE_NAMES.get(target_ctype, "").lower()
+                if want_name and actual_ct != want_name:
+                    return False
+            elif actual_ct != want_ct:
+                return False
+        return True
+
+    def execute_realize_virtualized_item(
+        self,
+        p_elem: c_void_p,
+        elem_info: Dict[str, Any],
+        hwnd: int,
+        *,
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Realize a virtualized UIA element and perform fresh post-realization resolution."""
+        if _is_password_info(elem_info):
+            return (
+                UIAOperationStatus.ACCESS_DENIED,
+                com_defs.E_ACCESSDENIED,
+                "Password control prohibited for VirtualizedItemPattern",
+                None,
+                None,
+            )
+
+        p_pat, err = self._get_pattern(
+            p_elem,
+            com_defs.UIA_VirtualizedItemPatternId,
+            "VirtualizedItemPattern",
+        )
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None, None  # type: ignore[index]
+
+        pre_runtime_id = list(elem_info.get("runtime_id") or [])
+        pre_rect = list(elem_info.get("bounding_rect") or [])
+        pre_offscreen = bool(elem_info.get("is_offscreen", False))
+        depth = int(elem_info.get("depth", 1))
+
+        try:
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            realize_fn = ctypes.WINFUNCTYPE(c_long, c_void_p)(
+                pat_vtbl[com_defs.IUIAutomationVirtualizedItemPatternVtbl.Realize]
+            )
+            hr = realize_fn(p_pat)
+            if com_defs.hr_failed(hr):
+                u_hr = com_defs.hr_to_uint32(hr)
+                status = (
+                    UIAOperationStatus.STALE_ELEMENT
+                    if com_defs.is_stale_hresult(hr)
+                    else UIAOperationStatus.FAILED
+                )
+                return status, hr, f"VirtualizedItemPattern::Realize failed: hr={hex(u_hr)}", None, None
+        finally:
+            com_defs.release_com(p_pat)
+
+        abort = self.check_abort(cancel_handle, cancel_flag)
+        if abort:
+            return abort[0], com_defs.E_ABORT, abort[1], None, None
+
+        # Fresh post-realization resolution (never trust stale pre-realization properties)
+        re_resolved_in_tree = False
+        fresh_info: Optional[Dict[str, Any]] = None
+        proc_name = str(elem_info.get("process_name") or self.get_process_name(hwnd))
+
+        try:
+            fresh_probe = self._read_locator_probe_info(
+                p_elem, hwnd, depth, read_runtime_id=True
+            )
+            fresh_rid = list(fresh_probe.get("runtime_id") or pre_runtime_id)
+        except Exception:
+            fresh_probe = {}
+            fresh_rid = pre_runtime_id
+
+        # Attempt fresh tree resolution using RuntimeId / AutomationId / Name
+        fresh_loc: Optional[UIALocator] = None
+        if fresh_rid:
+            fresh_loc = UIALocator(
+                hwnd=hwnd,
+                runtime_id=fresh_rid,
+                automation_id=fresh_probe.get("automation_id") or elem_info.get("automation_id") or None,
+                element_name=fresh_probe.get("name") or elem_info.get("name") or None,
+                require_unique=True,
+            )
+        elif fresh_probe.get("automation_id") or elem_info.get("automation_id"):
+            fresh_loc = UIALocator(
+                hwnd=hwnd,
+                automation_id=str(fresh_probe.get("automation_id") or elem_info.get("automation_id")),
+                element_name=fresh_probe.get("name") or elem_info.get("name") or None,
+                require_unique=True,
+            )
+        elif fresh_probe.get("name") or elem_info.get("name"):
+            fresh_loc = UIALocator(
+                hwnd=hwnd,
+                element_name=str(fresh_probe.get("name") or elem_info.get("name")),
+                control_type=fresh_probe.get("control_type") or elem_info.get("control_type") or None,
+                require_unique=True,
+            )
+
+        if fresh_loc is not None:
+            p_fresh, tree_info, tree_err = self.resolve_element_once(
+                hwnd,
+                fresh_loc,
+                cancel_handle=cancel_handle,
+                cancel_flag=cancel_flag,
+            )
+            if p_fresh is not None and tree_info is not None and tree_err is None:
+                try:
+                    fresh_info = tree_info
+                    fresh_info.setdefault("process_name", proc_name)
+                    re_resolved_in_tree = True
+                finally:
+                    com_defs.release_com(p_fresh)
+
+        if fresh_info is None:
+            # Re-read live element state directly when item sits deeper than tree walk cap
+            try:
+                fresh_info = self._read_element_info_and_runtime_id(p_elem, hwnd, depth)
+                fresh_info["process_name"] = proc_name
+            except Exception as exc:
+                return (
+                    UIAOperationStatus.STALE_ELEMENT,
+                    com_defs.UIA_E_ELEMENTNOTAVAILABLE,
+                    f"Post-realization element read failed (stale item): {exc}",
+                    None,
+                    None,
+                )
+
+        if _is_password_info(fresh_info):
+            return (
+                UIAOperationStatus.ACCESS_DENIED,
+                com_defs.E_ACCESSDENIED,
+                "Realized control resolved to a password field (prohibited)",
+                None,
+                None,
+            )
+
+        post_rid = list(fresh_info.get("runtime_id") or [])
+        if not post_rid and not fresh_info.get("name") and not fresh_info.get("automation_id"):
+            return (
+                UIAOperationStatus.STALE_ELEMENT,
+                com_defs.UIA_E_ELEMENTNOTAVAILABLE,
+                "Post-realization element identity became unavailable",
+                None,
+                None,
+            )
+        if elem_info.get("automation_id") and str(fresh_info.get("automation_id") or "") != str(elem_info.get("automation_id")):
+            return (
+                UIAOperationStatus.STALE_ELEMENT,
+                com_defs.UIA_E_ELEMENTNOTAVAILABLE,
+                "Virtualized item recycled: post-realization automation_id drifted",
+                None,
+                None,
+            )
+        if elem_info.get("name") and str(fresh_info.get("name") or "") != str(elem_info.get("name")):
+            return (
+                UIAOperationStatus.STALE_ELEMENT,
+                com_defs.UIA_E_ELEMENTNOTAVAILABLE,
+                "Virtualized item recycled: post-realization name drifted",
+                None,
+                None,
+            )
+
+        verified = {
+            "operation": "realize_virtualized_item",
+            "realized": True,
+            "reread_fresh": True,
+            "re_resolved_in_tree": re_resolved_in_tree,
+            "pre_runtime_id": pre_runtime_id,
+            "runtime_id": post_rid,
+            "pre_is_offscreen": pre_offscreen,
+            "is_offscreen": bool(fresh_info.get("is_offscreen", False)),
+            "pre_bounding_rectangle": pre_rect,
+            "bounding_rectangle": list(fresh_info.get("bounding_rect") or []),
+            "supported_patterns": list(fresh_info.get("supported_patterns") or []),
+        }
+        return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, fresh_info, verified
+
+    def execute_find_virtualized_item(
+        self,
+        p_container: c_void_p,
+        container_info: Dict[str, Any],
+        hwnd: int,
+        *,
+        arguments: Dict[str, Any],
+        cancel_handle: Optional[int] = None,
+        cancel_flag: Optional[threading.Event] = None,
+    ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Bounded virtualized child resolution using ItemContainerPattern::FindItemByProperty."""
+        p_pat, err = self._get_pattern(
+            p_container,
+            com_defs.UIA_ItemContainerPatternId,
+            "ItemContainerPattern",
+        )
+        if err or p_pat is None:
+            return err[0], err[1], err[2], None, None  # type: ignore[index]
+
+        target_name = (
+            arguments.get("target_name")
+            if arguments.get("target_name") is not None
+            else (arguments.get("item_name") if arguments.get("item_name") is not None else arguments.get("name"))
+        )
+        target_auto_id = (
+            arguments.get("target_automation_id")
+            if arguments.get("target_automation_id") is not None
+            else arguments.get("automation_id")
+        )
+        target_ctype = (
+            arguments.get("target_control_type")
+            if arguments.get("target_control_type") is not None
+            else arguments.get("control_type")
+        )
+        raw_index = arguments.get("index")
+        index = int(raw_index) if raw_index is not None else None
+        realize = bool(arguments.get("realize", True))
+        max_items = min(max(1, int(arguments.get("max_items", 50) or 50)), 200)
+        has_filter = any(x is not None for x in (target_name, target_auto_id, target_ctype))
+
+        acquired: List[c_void_p] = []
+        proc_name = str(container_info.get("process_name") or self.get_process_name(hwnd))
+        base_depth = int(container_info.get("depth", 1))
+
+        try:
+            pat_vtbl = ctypes.cast(p_pat, POINTER(POINTER(c_void_p))).contents
+            find_fn = ctypes.WINFUNCTYPE(
+                c_long,
+                c_void_p,
+                c_void_p,
+                c_int,
+                com_defs.VARIANT,
+                POINTER(c_void_p),
+            )(pat_vtbl[com_defs.IUIAutomationItemContainerPatternVtbl.FindItemByProperty])
+
+            def _scan_with_property(prop_id: int, var_builder: Callable[[], com_defs.VARIANT]) -> Tuple[Optional[int], List[Tuple[c_void_p, Dict[str, Any]]], bool]:
+                found_items: List[Tuple[c_void_p, Dict[str, Any]]] = []
+                p_prev: Optional[c_void_p] = None
+                truncated = False
+                for _step_i in range(max_items + 1):
+                    abort = self.check_abort(cancel_handle, cancel_flag)
+                    if abort:
+                        return com_defs.E_ABORT, [], False
+                    var = var_builder()
+                    p_found = c_void_p()
+                    try:
+                        hr_f = find_fn(p_pat, p_prev, c_int(prop_id), var, byref(p_found))
+                    finally:
+                        com_defs.clear_variant(var)
+                    if com_defs.hr_failed(hr_f):
+                        return hr_f, found_items, False
+                    if not p_found.value:
+                        break
+                    if len(found_items) >= max_items:
+                        com_defs.release_com(p_found)
+                        truncated = True
+                        break
+                    acquired.append(p_found)
+                    try:
+                        probe = self._read_locator_probe_info(
+                            p_found, hwnd, base_depth + 1, read_runtime_id=True
+                        )
+                    except Exception:
+                        probe = {
+                            "name": "",
+                            "control_type": "",
+                            "automation_id": "",
+                            "class_name": "",
+                            "hwnd": int(hwnd),
+                            "process_id": int(container_info.get("process_id", 0)),
+                            "depth": base_depth + 1,
+                            "runtime_id": [],
+                        }
+                    probe["process_name"] = proc_name
+                    found_items.append((p_found, probe))
+                    p_prev = p_found
+                return None, found_items, truncated
+
+            hr_err: Optional[int] = None
+            raw_candidates: List[Tuple[c_void_p, Dict[str, Any]]] = []
+            truncated = False
+
+            # Fast provider-indexed lookup when querying single AutomationId or Name
+            used_indexed = False
+            if target_auto_id is not None and target_name is None and target_ctype is None:
+                used_indexed = True
+                hr_err, raw_candidates, truncated = _scan_with_property(
+                    com_defs.UIA_AutomationIdPropertyId,
+                    lambda: com_defs.make_bstr_variant(str(target_auto_id)),
+                )
+            elif target_name is not None and target_auto_id is None and target_ctype is None:
+                used_indexed = True
+                hr_err, raw_candidates, truncated = _scan_with_property(
+                    com_defs.UIA_NamePropertyId,
+                    lambda: com_defs.make_bstr_variant(str(target_name)),
+                )
+
+            # Fallback to bounded sequential enumeration if indexed property unsupported or empty
+            if not used_indexed or hr_err is not None or (has_filter and not raw_candidates):
+                if hr_err == com_defs.E_ABORT:
+                    return UIAOperationStatus.CANCELLED, com_defs.E_ABORT, "Aborted during virtualized item scan", None, None
+                raw_candidates = []
+                hr_err, raw_candidates, truncated = _scan_with_property(
+                    0,
+                    com_defs.make_empty_variant,
+                )
+
+            if hr_err == com_defs.E_ABORT:
+                return UIAOperationStatus.CANCELLED, com_defs.E_ABORT, "Aborted during virtualized item scan", None, None
+            if hr_err is not None and com_defs.hr_failed(hr_err) and not raw_candidates:
+                u_hr = com_defs.hr_to_uint32(hr_err)
+                st = UIAOperationStatus.STALE_ELEMENT if com_defs.is_stale_hresult(hr_err) else UIAOperationStatus.FAILED
+                return st, hr_err, f"FindItemByProperty failed: hr={hex(u_hr)}", None, None
+
+            scanned = len(raw_candidates)
+
+            if not has_filter:
+                items_out: List[Dict[str, Any]] = []
+                for p_it, pr in raw_candidates:
+                    if _is_password_info(pr):
+                        continue
+                    vpat = self._probe.probe_virtualized_item_pattern(p_it)
+                    items_out.append({
+                        "name": pr.get("name", "")[:MAX_PROPERTY_LENGTH],
+                        "automation_id": pr.get("automation_id", ""),
+                        "control_type": pr.get("control_type", ""),
+                        "class_name": pr.get("class_name", ""),
+                        "runtime_id": pr.get("runtime_id", []),
+                        "is_virtualized": bool(vpat.get("supported", False)),
+                    })
+                return (
+                    UIAOperationStatus.SUCCESS,
+                    com_defs.S_OK,
+                    None,
+                    container_info,
+                    {
+                        "operation": "find_virtualized_item",
+                        "pattern": "ItemContainerPattern",
+                        "count": len(items_out),
+                        "scanned": scanned,
+                        "truncated": truncated,
+                        "items": items_out,
+                    },
+                )
+
+            matches = [
+                (p_it, pr)
+                for (p_it, pr) in raw_candidates
+                if self._match_virtual_probe(
+                    pr,
+                    target_name=str(target_name) if target_name is not None else None,
+                    target_auto_id=str(target_auto_id) if target_auto_id is not None else None,
+                    target_ctype=target_ctype,
+                )
+            ]
+
+            if not matches:
+                return (
+                    UIAOperationStatus.ELEMENT_NOT_FOUND,
+                    com_defs.S_OK,
+                    f"Virtualized item not found within container (scanned={scanned}, truncated={truncated})",
+                    None,
+                    None,
+                )
+
+            if len(matches) > 1 and index is None:
+                return (
+                    UIAOperationStatus.AMBIGUOUS_ELEMENT,
+                    com_defs.S_OK,
+                    f"Ambiguous virtualized lookup: matched {len(matches)} items inside container without index",
+                    None,
+                    None,
+                )
+
+            if index is not None:
+                if index < 0 or index >= len(matches):
+                    return (
+                        UIAOperationStatus.ELEMENT_NOT_FOUND,
+                        com_defs.S_OK,
+                        f"Virtualized item index {index} out of range for {len(matches)} matches",
+                        None,
+                        None,
+                    )
+                chosen_elem, chosen_probe = matches[index]
+            else:
+                chosen_elem, chosen_probe = matches[0]
+
+            if _is_password_info(chosen_probe):
+                return (
+                    UIAOperationStatus.ACCESS_DENIED,
+                    com_defs.E_ACCESSDENIED,
+                    "Virtualized target resolved to a password field (prohibited)",
+                    None,
+                    None,
+                )
+
+            vpat_probe = self._probe.probe_virtualized_item_pattern(chosen_elem)
+            supports_vitem = bool(vpat_probe.get("supported", False))
+
+            if realize and supports_vitem:
+                st, hr_r, emsg, fresh_info, r_ver = self.execute_realize_virtualized_item(
+                    chosen_elem,
+                    chosen_probe,
+                    hwnd,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if st != UIAOperationStatus.SUCCESS or fresh_info is None:
+                    return st, hr_r, emsg, None, None
+                v_out = dict(r_ver or {})
+                v_out["operation"] = "find_virtualized_item"
+                v_out["found_via"] = "ItemContainerPattern"
+                v_out["scanned"] = scanned
+                return UIAOperationStatus.SUCCESS, com_defs.S_OK, None, fresh_info, v_out
+
+            # Either realize=False or provider returned an already-realized item
+            full_info = self._read_element_info_and_runtime_id(chosen_elem, hwnd, base_depth + 1)
+            full_info["process_name"] = proc_name
+            if _is_password_info(full_info):
+                return (
+                    UIAOperationStatus.ACCESS_DENIED,
+                    com_defs.E_ACCESSDENIED,
+                    "Virtualized target resolved to a password field (prohibited)",
+                    None,
+                    None,
+                )
+            return (
+                UIAOperationStatus.SUCCESS,
+                com_defs.S_OK,
+                None,
+                full_info,
+                {
+                    "operation": "find_virtualized_item",
+                    "found_via": "ItemContainerPattern",
+                    "realized": False,
+                    "supports_virtualized_item": supports_vitem,
+                    "already_realized": not supports_vitem,
+                    "scanned": scanned,
+                    "runtime_id": list(full_info.get("runtime_id") or []),
+                },
+            )
+        finally:
+            for ptr in acquired:
+                com_defs.release_com(ptr)
+            com_defs.release_com(p_pat)
+
 
 # ---------------------------------------------------------------------------
 # UIAWorkerProcess
@@ -1703,13 +2179,76 @@ class UIAWorkerProcess:
                 return
 
             # Single-walk resolution for element-targeted operations
+            target_resolve_locator = req.locator
+            extra_args = dict(args)
+            if op == "find_virtualized_item" and isinstance(args.get("container_locator"), dict):
+                target_resolve_locator = UIALocator.from_dict(args["container_locator"])
+                if extra_args.get("target_name") is None and extra_args.get("name") is None and req.locator.element_name:
+                    extra_args["target_name"] = req.locator.element_name
+                if extra_args.get("target_automation_id") is None and extra_args.get("automation_id") is None and req.locator.automation_id:
+                    extra_args["target_automation_id"] = req.locator.automation_id
+                if extra_args.get("target_control_type") is None and extra_args.get("control_type") is None and req.locator.control_type is not None:
+                    extra_args["target_control_type"] = req.locator.control_type
+                if extra_args.get("index") is None and req.locator.index is not None:
+                    extra_args["index"] = req.locator.index
+
             p_elem, elem_info, err = executor.resolve_element_once(
                 target_hwnd,
-                req.locator,
+                target_resolve_locator,
                 cancel_handle=cancel_handle,
                 cancel_flag=cancel_flag,
             )
             if err or p_elem is None or elem_info is None:
+                if (
+                    op == "realize_virtualized_item"
+                    and isinstance(args.get("container_locator"), dict)
+                    and err is not None
+                    and err[0] == UIAOperationStatus.ELEMENT_NOT_FOUND
+                ):
+                    c_loc = UIALocator.from_dict(args["container_locator"])
+                    p_cont, cont_info, c_err = executor.resolve_element_once(
+                        target_hwnd,
+                        c_loc,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                    if p_cont is not None and cont_info is not None and c_err is None:
+                        try:
+                            f_args = {
+                                "target_name": args.get("target_name") or req.locator.element_name,
+                                "target_automation_id": args.get("target_automation_id") or req.locator.automation_id,
+                                "target_control_type": args.get("target_control_type") or req.locator.control_type,
+                                "index": args.get("index") if args.get("index") is not None else req.locator.index,
+                                "max_items": args.get("max_items", 50),
+                                "realize": True,
+                            }
+                            st, hres, emsg, f_elem, f_ver = executor.execute_find_virtualized_item(
+                                p_cont,
+                                cont_info,
+                                target_hwnd,
+                                arguments=f_args,
+                                cancel_handle=cancel_handle,
+                                cancel_flag=cancel_flag,
+                            )
+                            if isinstance(f_ver, dict):
+                                f_ver = dict(f_ver)
+                                f_ver["operation"] = "realize_virtualized_item"
+                            self._send_result(
+                                request_id=req.request_id,
+                                operation_id=req.operation_id,
+                                status=st,
+                                may_have_mutated=False,
+                                element_info=f_elem,
+                                error_code=hres,
+                                error_message=emsg,
+                                last_known_state="COMPLETED" if st == UIAOperationStatus.SUCCESS else "PREPARED",
+                                verified_state=f_ver,
+                                execution_ms=(time.perf_counter() - t0) * 1000.0,
+                            )
+                            return
+                        finally:
+                            com_defs.release_com(p_cont)
+
                 status, msg = err if err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "Element not found")
                 self._send_result(
                     request_id=req.request_id,
@@ -1947,6 +2486,103 @@ class UIAWorkerProcess:
                     status=status,
                     may_have_mutated=False,
                     element_info=elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "find_virtualized_item":
+                if "ItemContainerPattern" not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message="Container element does not support ItemContainerPattern",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                abort = executor.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=abort[0],
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_message=abort[1],
+                        last_known_state="PREPARED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                status, hres, emsg, out_elem, verified = executor.execute_find_virtualized_item(
+                    p_elem,
+                    elem_info,
+                    target_hwnd,
+                    arguments=extra_args,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=out_elem or elem_info,
+                    error_code=hres,
+                    error_message=emsg,
+                    last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",
+                    verified_state=verified,
+                    execution_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return
+
+            if op == "realize_virtualized_item":
+                if "VirtualizedItemPattern" not in elem_info.get("supported_patterns", []):
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=UIAOperationStatus.UNSUPPORTED_PATTERN,
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_code=com_defs.E_NOTIMPL,
+                        error_message="Element does not support VirtualizedItemPattern",
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                abort = executor.check_abort(cancel_handle, cancel_flag)
+                if abort:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=abort[0],
+                        may_have_mutated=False,
+                        element_info=elem_info,
+                        error_message=abort[1],
+                        last_known_state="PREPARED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                status, hres, emsg, out_elem, verified = executor.execute_realize_virtualized_item(
+                    p_elem,
+                    elem_info,
+                    target_hwnd,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                self._send_result(
+                    request_id=req.request_id,
+                    operation_id=req.operation_id,
+                    status=status,
+                    may_have_mutated=False,
+                    element_info=out_elem or elem_info,
                     error_code=hres,
                     error_message=emsg,
                     last_known_state="COMPLETED" if status == UIAOperationStatus.SUCCESS else "PREPARED",

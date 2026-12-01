@@ -16,6 +16,7 @@ Prohibition:
 from __future__ import annotations
 
 import ctypes
+import sys
 from ctypes import POINTER, Structure, byref, c_double, c_int, c_long, c_ubyte, c_ulong, c_void_p, wintypes
 from enum import IntEnum
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -63,6 +64,7 @@ CLSID_CUIAutomation_STR = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
 IID_IUnknown_STR = "{00000000-0000-0000-C000-000000000046}"
 IID_IUIAutomation_STR = "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}"
 IID_IUIAutomationElement_STR = "{D22108AA-8AC5-49A5-837B-37BBB3D7591E}"
+IID_IUIAutomationElementArray_STR = "{14314595-B4BC-4055-95F2-58F2E42C9855}"
 IID_IUIAutomationTreeWalker_STR = "{4042C624-389C-4AFC-A630-9DF854A541FC}"
 
 IID_IUIAutomationInvokePattern_STR = "{FB377FBE-8EA6-46D5-9C73-6499642D3059}"
@@ -84,6 +86,7 @@ CLSID_CUIAutomation = guid_from_string(CLSID_CUIAutomation_STR)
 IID_IUnknown = guid_from_string(IID_IUnknown_STR)
 IID_IUIAutomation = guid_from_string(IID_IUIAutomation_STR)
 IID_IUIAutomationElement = guid_from_string(IID_IUIAutomationElement_STR)
+IID_IUIAutomationElementArray = guid_from_string(IID_IUIAutomationElementArray_STR)
 IID_IUIAutomationTreeWalker = guid_from_string(IID_IUIAutomationTreeWalker_STR)
 IID_IUIAutomationInvokePattern = guid_from_string(IID_IUIAutomationInvokePattern_STR)
 IID_IUIAutomationSelectionPattern = guid_from_string(IID_IUIAutomationSelectionPattern_STR)
@@ -208,6 +211,16 @@ UIA_ScrollVerticalScrollPercentPropertyId = 30055
 UIA_ScrollVerticalViewSizePropertyId = 30056
 UIA_ScrollHorizontallyScrollablePropertyId = 30057
 UIA_ScrollVerticallyScrollablePropertyId = 30058
+UIA_IsExpandCollapsePatternAvailablePropertyId = 30028
+UIA_IsSelectionItemPatternAvailablePropertyId = 30036
+UIA_IsSelectionPatternAvailablePropertyId = 30037
+UIA_SelectionSelectionPropertyId = 30059
+UIA_SelectionCanSelectMultiplePropertyId = 30060
+UIA_SelectionIsSelectionRequiredPropertyId = 30061
+UIA_SelectionItemIsSelectedPropertyId = 30079
+UIA_SelectionItemSelectionContainerPropertyId = 30080
+UIA_IsItemContainerPatternAvailablePropertyId = 30108
+UIA_IsVirtualizedItemPatternAvailablePropertyId = 30109
 
 # ScrollPattern sentinel when an axis is not scrolled (UIAutomationClient.h)
 UIA_ScrollPatternNoScroll = -1.0
@@ -482,6 +495,37 @@ class IUIAutomationTogglePatternVtbl:
     get_CachedToggleState = 5
 
 
+class IUIAutomationElementArrayVtbl:
+    """
+    COM vtable slot indices for IUIAutomationElementArray.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {14314595-B4BC-4055-95F2-58F2E42C9855}, inherits IUnknown 0..2).
+    """
+
+    get_Length = 3
+    GetElement = 4
+
+
+class IUIAutomationItemContainerPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationItemContainerPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {C690FDB2-27A8-423C-812D-429773C9084E}, inherits IUnknown 0..2).
+    """
+
+    FindItemByProperty = 3
+
+
+class IUIAutomationVirtualizedItemPatternVtbl:
+    """
+    COM vtable slot indices for IUIAutomationVirtualizedItemPattern.
+    Source: Windows SDK UIAutomationClient.h / UIAutomationCore.dll TypeLib v1.0
+    (IID {6BA3D7A6-04CF-4F11-8793-A8D1CDE9969F}, inherits IUnknown 0..2).
+    """
+
+    Realize = 3
+
+
 # ---------------------------------------------------------------------------
 # VARIANT & SAFEARRAY ctypes helpers (Windows 64-bit / 32-bit safe)
 # ---------------------------------------------------------------------------
@@ -549,6 +593,54 @@ def release_com(p_obj: Any) -> None:
         release_fn(p_obj)
     except Exception:
         pass
+
+
+def make_empty_variant() -> VARIANT:
+    """Allocate a VT_EMPTY COM VARIANT."""
+    var = VARIANT()
+    if sys.platform == "win32":
+        oleaut32 = ctypes.windll.oleaut32
+        oleaut32.VariantInit.argtypes = [POINTER(VARIANT)]
+        oleaut32.VariantInit(byref(var))
+    var.vt = VT_EMPTY
+    return var
+
+
+def make_bstr_variant(value: str) -> VARIANT:
+    """Allocate a VT_BSTR COM VARIANT; caller MUST call `clear_variant(var)`."""
+    var = make_empty_variant()
+    if sys.platform == "win32":
+        oleaut32 = ctypes.windll.oleaut32
+        oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+        oleaut32.SysAllocString.restype = c_void_p
+        bstr_ptr = oleaut32.SysAllocString(str(value))
+        var.vt = VT_BSTR
+        var.payload.bstrVal = bstr_ptr
+    else:
+        var.vt = VT_BSTR
+    return var
+
+
+def make_int32_variant(value: int) -> VARIANT:
+    """Allocate a VT_I4 COM VARIANT."""
+    var = make_empty_variant()
+    var.vt = VT_I4
+    var.payload.lVal = int(value)
+    return var
+
+
+def clear_variant(var: Optional[VARIANT]) -> None:
+    """Safely release any COM resources owned by a VARIANT."""
+    if var is None:
+        return
+    if sys.platform == "win32":
+        try:
+            oleaut32 = ctypes.windll.oleaut32
+            oleaut32.VariantClear.argtypes = [POINTER(VARIANT)]
+            oleaut32.VariantClear.restype = c_long
+            oleaut32.VariantClear(byref(var))
+        except Exception:
+            pass
 
 
 def read_bstr_call(com_getter: Any, p_obj: Any) -> str:
@@ -914,4 +1006,18 @@ class UIACapabilityProbe:
         return {
             "supported": supported,
             "toggle_state": int(state) if state is not None else None,
+        }
+
+    def probe_item_container_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe whether `element_ptr` supports ItemContainerPattern."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.ITEM_CONTAINER], verify_qi=True)
+        return {
+            "supported": bool(pats.get(UIAPatternType.ITEM_CONTAINER, False)),
+        }
+
+    def probe_virtualized_item_pattern(self, element_ptr: Any) -> Dict[str, Any]:
+        """Probe whether `element_ptr` supports VirtualizedItemPattern."""
+        pats = self.probe_patterns(element_ptr, [UIAPatternType.VIRTUALIZED_ITEM], verify_qi=True)
+        return {
+            "supported": bool(pats.get(UIAPatternType.VIRTUALIZED_ITEM, False)),
         }

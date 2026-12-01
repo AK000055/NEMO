@@ -181,6 +181,8 @@ INTENT_TO_ACTION: Dict[str, str] = {
     "uia.toggle":             "toggle",
     "uia.set_toggle_state":   "set_toggle_state",
     "uia.execute_manifest":   "execute_manifest",
+    "uia.find_virtualized_item": "find_virtualized_item",
+    "uia.realize_virtualized_item": "realize_virtualized_item",
 }
 
 # Intents that need Vision
@@ -917,6 +919,8 @@ class AgentController:
                 "class_name", "index", "desired_state", "state", "amount",
                 "direction", "steps", "horizontal_percent", "vertical_percent",
                 "manifest", "manifest_fingerprint", "execution_constraints",
+                "target_name", "item_name", "target_automation_id", "target_control_type",
+                "container_locator", "max_items", "realize",
                 "confirmation_token", "binding_id", "plan_id", "step_id",
                 "operation_fingerprint", "deadline_ms",
             )

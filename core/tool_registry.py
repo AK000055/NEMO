@@ -1453,6 +1453,60 @@ def _build_registry() -> ToolRegistry:
         target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
         return _run_uia_readonly("get_expand_state", hwnd=target_hwnd, locator=loc, **kwargs)
 
+    def _uia_find_virtualized_item_handler(
+        hwnd=None,
+        automation_id=None,
+        name=None,
+        control_type=None,
+        class_name=None,
+        index=None,
+        target_name=None,
+        item_name=None,
+        target_automation_id=None,
+        target_control_type=None,
+        container_locator=None,
+        max_items=50,
+        realize=True,
+        **kwargs,
+    ):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        v_args: Dict[str, Any] = {
+            "max_items": int(max_items) if max_items is not None else 50,
+            "realize": bool(realize),
+        }
+        if target_name is not None:
+            v_args["target_name"] = target_name
+        if item_name is not None:
+            v_args["item_name"] = item_name
+        if target_automation_id is not None:
+            v_args["target_automation_id"] = target_automation_id
+        if target_control_type is not None:
+            v_args["target_control_type"] = target_control_type
+        if container_locator is not None:
+            v_args["container_locator"] = container_locator
+        if index is not None:
+            v_args["index"] = int(index)
+        return _run_uia_readonly("find_virtualized_item", hwnd=target_hwnd, locator=loc, arguments=v_args, **kwargs)
+
+    def _uia_realize_virtualized_item_handler(
+        hwnd=None,
+        automation_id=None,
+        name=None,
+        control_type=None,
+        class_name=None,
+        index=None,
+        container_locator=None,
+        max_items=50,
+        **kwargs,
+    ):
+        target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
+        v_args: Dict[str, Any] = {"max_items": int(max_items) if max_items is not None else 50}
+        if container_locator is not None:
+            v_args["container_locator"] = container_locator
+        if index is not None:
+            v_args["index"] = int(index)
+        return _run_uia_readonly("realize_virtualized_item", hwnd=target_hwnd, locator=loc, arguments=v_args, **kwargs)
+
     def _uia_get_toggle_state_handler(hwnd=None, automation_id=None, name=None, control_type=None, class_name=None, index=None, **kwargs):
         target_hwnd, loc = _make_locator_from_args(hwnd, automation_id, name, control_type, class_name, index)
         return _run_uia_readonly("get_toggle_state", hwnd=target_hwnd, locator=loc, **kwargs)
@@ -1858,6 +1912,47 @@ def _build_registry() -> ToolRegistry:
         aliases     = ["execute manifest", "uia manifest", "uia execute manifest"],
         tags        = ["uia", "manifest", "multi-step", "automation"],
         handler     = _uia_execute_manifest_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::find_virtualized_item",
+        module      = "uia",
+        action      = "find_virtualized_item",
+        description = "Find (and optionally realize) a virtualized UI element inside an ItemContainerPattern container (bounded).",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.LOW,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="Container AutomationId (or item AutomationId with container_locator)"),
+            ParamSpec("name", "str", required=False, description="Container accessible name"),
+            ParamSpec("target_name", "str", required=False, description="Target item accessible name"),
+            ParamSpec("target_automation_id", "str", required=False, description="Target item AutomationId"),
+            ParamSpec("target_control_type", "str", required=False, description="Target item control type"),
+            ParamSpec("max_items", "int", required=False, default=50, description="Bounded max items to scan (1..200)"),
+            ParamSpec("realize", "bool", required=False, default=True, description="Call VirtualizedItemPattern::Realize and re-resolve"),
+        ],
+        aliases     = ["find virtualized item", "find offscreen item", "uia find virtualized item"],
+        tags        = ["uia", "virtualized", "item_container", "navigation"],
+        handler     = _uia_find_virtualized_item_handler,
+    ))
+
+    r.register_tool(ToolDefinition(
+        name        = "uia::realize_virtualized_item",
+        module      = "uia",
+        action      = "realize_virtualized_item",
+        description = "Realize a virtualized UIA element via VirtualizedItemPattern::Realize() and re-resolve fresh state.",
+        category    = Category.AUTOMATION,
+        risk        = RiskLevel.LOW,
+        params      = [
+            ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
+            ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
+            ParamSpec("name", "str", required=False, description="Exact accessible name"),
+            ParamSpec("container_locator", "dict", required=False, description="Optional parent ItemContainerPattern locator"),
+            ParamSpec("max_items", "int", required=False, default=50, description="Bounded max items when resolving via container_locator"),
+        ],
+        aliases     = ["realize virtualized item", "materialize uia item", "uia realize virtualized item"],
+        tags        = ["uia", "virtualized", "realize", "navigation"],
+        handler     = _uia_realize_virtualized_item_handler,
     ))
 
     return r
