@@ -107,13 +107,25 @@ INTENT_REGISTRY: Dict[str, str] = {
     "context.query":        "Ask about current context or activity",
     # Automation
     "automation.workflow":  "Multi-step workflow or macro",
-    # Windows UI Automation (Phase 27A)
+    # Windows UI Automation (Phase 27A / 27B.2 / 27B.3)
     "uia.discover_windows": "Discover eligible top-level Windows application windows",
     "uia.inspect_window":   "Inspect the bounded UI Automation element tree of a window",
     "uia.inspect_element":  "Inspect accessibility properties of a specific UI element",
     "uia.set_focus":        "Set focus to a Windows UI element",
     "uia.invoke_element":   "Invoke a Windows UI control via UI Automation",
     "uia.set_value":        "Set a text or value on a Windows UI control via UI Automation",
+    "uia.scroll_vertical":  "Scroll a scrollable Windows UI container vertically",
+    "uia.scroll_horizontal":"Scroll a scrollable Windows UI container horizontally",
+    "uia.set_scroll_percent":"Set explicit scroll percentage on a Windows UI container",
+    "uia.scroll_into_view": "Scroll a Windows UI element into its container viewport",
+    "uia.get_scroll_state": "Read scroll state and bounds of a Windows UI container",
+    "uia.expand":           "Expand a collapsible Windows UI element",
+    "uia.collapse":         "Collapse an expanded Windows UI element",
+    "uia.toggle_expand":    "Toggle expand/collapse state on a Windows UI element",
+    "uia.get_expand_state": "Read expand/collapse state of a Windows UI element",
+    "uia.get_toggle_state": "Read toggle state of a Windows UI control",
+    "uia.toggle":           "Toggle a Windows UI checkbox or toggle control",
+    "uia.set_toggle_state": "Set a Windows UI toggle control to a specific desired state",
     # Application Agent (Phase 18) — Universal Desktop Agent
     "application.task":     "Accomplish a computer task using the universal desktop agent",
     "application.create":   "Create a document, presentation, spreadsheet, or file",

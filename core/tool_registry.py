@@ -47,8 +47,9 @@ _val_log = logging.getLogger("orbit.tool_validation")
 # ══════════════════════════════════════════════════════════════════════════════
 
 class RiskLevel(str, Enum):
-    SAFE      = "SAFE"       # no side-effects or fully reversible
-    DANGEROUS = "DANGEROUS"  # irreversible local changes (delete, move)
+    SAFE      = "SAFE"       # read-only queries; no UI/system side-effects
+    LOW       = "LOW"        # bounded navigation / viewport realization; no consequential activation
+    DANGEROUS = "DANGEROUS"  # irreversible/state-mutating local actions or unmapped ops
     CRITICAL  = "CRITICAL"   # system-level (shutdown, restart)
 
 
@@ -1526,7 +1527,7 @@ def _build_registry() -> ToolRegistry:
         action      = "set_focus",
         description = "Set keyboard focus to a UI element.",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
@@ -1580,7 +1581,7 @@ def _build_registry() -> ToolRegistry:
         action      = "scroll_vertical",
         description = "Scroll a scrollable container vertically by a UIA ScrollAmount.",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("amount", "str", required=False, default="small_increment", description="ScrollAmount (large_decrement/small_decrement/no_amount/large_increment/small_increment)"),
@@ -1599,7 +1600,7 @@ def _build_registry() -> ToolRegistry:
         action      = "scroll_horizontal",
         description = "Scroll a scrollable container horizontally by a UIA ScrollAmount.",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("amount", "str", required=False, default="small_increment", description="ScrollAmount"),
@@ -1618,7 +1619,7 @@ def _build_registry() -> ToolRegistry:
         action      = "set_scroll_percent",
         description = "Set absolute horizontal/vertical scroll percentage (0-100 or -1 for NoScroll).",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("horizontal_percent", "float", required=False, default=-1.0, description="Horizontal percent (0-100 or -1)"),
@@ -1637,7 +1638,7 @@ def _build_registry() -> ToolRegistry:
         action      = "scroll_into_view",
         description = "Scroll an item into its container viewport via UIA ScrollItemPattern.",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
@@ -1671,7 +1672,7 @@ def _build_registry() -> ToolRegistry:
         action      = "expand",
         description = "Expand a collapsible UI control via UIA ExpandCollapsePattern (idempotent).",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
@@ -1688,7 +1689,7 @@ def _build_registry() -> ToolRegistry:
         action      = "collapse",
         description = "Collapse an expandable UI control via UIA ExpandCollapsePattern (idempotent).",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),
@@ -1705,7 +1706,7 @@ def _build_registry() -> ToolRegistry:
         action      = "toggle_expand",
         description = "Toggle expand/collapse state on a UI control via UIA ExpandCollapsePattern.",
         category    = Category.AUTOMATION,
-        risk        = RiskLevel.SAFE,
+        risk        = RiskLevel.LOW,
         params      = [
             ParamSpec("hwnd", "int", required=True, description="Window handle (HWND)"),
             ParamSpec("automation_id", "str", required=False, description="AutomationId of element"),

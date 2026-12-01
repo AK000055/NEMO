@@ -242,10 +242,16 @@ def test_expand_collapse_idempotent_noop_and_mock_parity(tmp_path):
     assert res_skill.success is True
     assert res_skill.data["is_untrusted"] is True
 
-    for tool_name in ("uia::expand", "uia::collapse", "uia::toggle_expand", "uia::get_expand_state"):
+    expected_risk = {
+        "uia::expand": RiskLevel.LOW,
+        "uia::collapse": RiskLevel.LOW,
+        "uia::toggle_expand": RiskLevel.LOW,
+        "uia::get_expand_state": RiskLevel.SAFE,
+    }
+    for tool_name, exp_r in expected_risk.items():
         td = ORBIT_REGISTRY.get_tool(tool_name)
         assert td is not None, f"Missing tool {tool_name}"
-        assert td.risk == RiskLevel.SAFE
+        assert td.risk == exp_r
         assert callable(td.handler)
 
     reg_res = ORBIT_REGISTRY.get_tool("uia::get_expand_state").handler(

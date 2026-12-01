@@ -413,17 +413,18 @@ def test_scroll_engine_skill_and_registry_mock_parity(tmp_path):
     assert skill_res.success is True
     assert skill_res.data["is_untrusted"] is True
 
-    # ToolRegistry registrations: all 5 scroll tools are SAFE and executable without tokens
-    for tool_name in (
-        "uia::scroll_vertical",
-        "uia::scroll_horizontal",
-        "uia::set_scroll_percent",
-        "uia::scroll_into_view",
-        "uia::get_scroll_state",
-    ):
+    # ToolRegistry registrations: navigation scroll ops are LOW, get_scroll_state is SAFE
+    expected_risk = {
+        "uia::scroll_vertical": RiskLevel.LOW,
+        "uia::scroll_horizontal": RiskLevel.LOW,
+        "uia::set_scroll_percent": RiskLevel.LOW,
+        "uia::scroll_into_view": RiskLevel.LOW,
+        "uia::get_scroll_state": RiskLevel.SAFE,
+    }
+    for tool_name, exp_r in expected_risk.items():
         td = ORBIT_REGISTRY.get_tool(tool_name)
         assert td is not None, f"Missing tool {tool_name}"
-        assert td.risk == RiskLevel.SAFE
+        assert td.risk == exp_r
         assert callable(td.handler)
 
     reg_out = ORBIT_REGISTRY.get_tool("uia::set_scroll_percent").handler(

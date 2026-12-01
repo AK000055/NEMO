@@ -49,28 +49,46 @@ MAX_WINDOWS_TO_DISCOVER: int = 50
 OPERATION_TIMEOUT_MS: int = 5000  # Expected max time per operation for responsive targets
 
 # Operation Risk Classification
+# Fail-closed invariant: any unknown/unmapped UIA operation defaults to "consequential" (DANGEROUS).
 UIA_OPERATION_RISK: Dict[str, str] = {
-    "discover_windows":   "read_only",
-    "inspect_window":     "read_only",
-    "inspect_element":    "read_only",
-    "get_scroll_state":   "read_only",
-    "get_expand_state":   "read_only",
-    "get_toggle_state":   "read_only",
-    "set_focus":          "low_risk",
-    "scroll_vertical":    "low_risk",
-    "scroll_horizontal":  "low_risk",
-    "set_scroll_percent": "low_risk",
-    "scroll_into_view":   "low_risk",
-    "expand":             "low_risk",
-    "collapse":           "low_risk",
-    "toggle_expand":      "low_risk",
-    "expand_collapse":    "low_risk",
-    "select_item":        "medium_risk",
-    "invoke_element":     "consequential",   # requires confirmation
-    "set_value":          "consequential",   # requires confirmation
-    "toggle":             "consequential",   # requires confirmation
-    "set_toggle_state":   "consequential",   # requires confirmation
+    "discover_windows":          "read_only",
+    "inspect_window":            "read_only",
+    "inspect_element":           "read_only",
+    "get_scroll_state":          "read_only",
+    "get_expand_state":          "read_only",
+    "get_toggle_state":          "read_only",
+    "get_selection":             "read_only",
+    "get_selection_capabilities":"read_only",
+    "find_menu_items":           "read_only",
+    "set_focus":                 "low_risk",
+    "scroll_vertical":           "low_risk",
+    "scroll_horizontal":         "low_risk",
+    "set_scroll_percent":        "low_risk",
+    "scroll_into_view":          "low_risk",
+    "expand":                    "low_risk",
+    "collapse":                  "low_risk",
+    "toggle_expand":             "low_risk",
+    "expand_collapse":           "low_risk",
+    "find_virtualized_item":     "low_risk",
+    "realize_virtualized_item":  "low_risk",
+    "navigate_menu_path":        "low_risk",
+    "select_item":               "consequential",   # requires confirmation (DANGEROUS)
+    "add_to_selection":          "consequential",   # requires confirmation (DANGEROUS)
+    "remove_from_selection":     "consequential",   # requires confirmation (DANGEROUS)
+    "select_combobox_item":      "consequential",   # requires confirmation (DANGEROUS)
+    "activate_menu_item":        "consequential",   # requires confirmation (DANGEROUS)
+    "execute_manifest":          "consequential",   # requires manifest confirmation if any step consequential
+    "invoke_element":            "consequential",   # requires confirmation
+    "set_value":                 "consequential",   # requires confirmation
+    "toggle":                    "consequential",   # requires confirmation
+    "set_toggle_state":          "consequential",   # requires confirmation
 }
+
+
+def get_uia_operation_risk(operation_type: str) -> str:
+    """Return canonical UIA risk tier, failing closed to 'consequential'."""
+    norm = str(operation_type or "").replace("uia::", "").replace("uia.", "").strip().lower()
+    return UIA_OPERATION_RISK.get(norm, "consequential")
 
 # Control Type IDs (UIA standard) -> String names
 UIA_CONTROL_TYPE_NAMES: Dict[int, str] = {

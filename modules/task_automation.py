@@ -77,10 +77,18 @@ _INTENT_TO_AUTHORIZED_ACTIONS: Dict[str, frozenset] = {
     "system.shutdown":    frozenset({"shutdown"}),
     "system.restart":     frozenset({"restart"}),
     "system.sleep":       frozenset({"sleep"}),
-    "uia.invoke":         frozenset({"invoke", "invoke_element"}),
-    "uia.invoke_element": frozenset({"invoke", "invoke_element"}),
-    "uia.set_value":      frozenset({"set_value"}),
-    "filesystem.delete":  frozenset({"delete_file"}),
+    "uia.invoke":             frozenset({"invoke", "invoke_element"}),
+    "uia.invoke_element":     frozenset({"invoke", "invoke_element"}),
+    "uia.set_value":          frozenset({"set_value"}),
+    "uia.toggle":             frozenset({"toggle"}),
+    "uia.set_toggle_state":   frozenset({"set_toggle_state"}),
+    "uia.select_item":        frozenset({"select_item"}),
+    "uia.add_to_selection":   frozenset({"add_to_selection"}),
+    "uia.remove_from_selection": frozenset({"remove_from_selection"}),
+    "uia.select_combobox_item": frozenset({"select_combobox_item"}),
+    "uia.activate_menu_item": frozenset({"activate_menu_item"}),
+    "uia.execute_manifest":   frozenset({"execute_manifest"}),
+    "filesystem.delete":      frozenset({"delete_file"}),
     "filesystem.write":   frozenset({"write_file"}),
     "filesystem.move":    frozenset({"move_file", "move"}),
     "vision.click":       frozenset({"click_text"}),
@@ -314,7 +322,11 @@ def _classify_and_guard_step(
         module=module,
         risk_value=resolved_risk.value,
         decision="ALLOW",
-        reason="safe_tool" if resolved_risk == RiskLevel.SAFE else "confirmed_bound_action",
+        reason=(
+            "safe_tool"
+            if resolved_risk == RiskLevel.SAFE
+            else ("low_risk_tool" if resolved_risk == RiskLevel.LOW else "confirmed_bound_action")
+        ),
         audit_log=audit_log,
     )
     return resolved_risk

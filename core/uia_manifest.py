@@ -22,6 +22,7 @@ from core.uia_contracts import UIAContractError
 
 _RISK_ORDER: Dict[str, int] = {
     "READ_ONLY": 0,
+    "SAFE": 0,
     "LOW": 1,
     "MEDIUM": 2,
     "DANGEROUS": 3,

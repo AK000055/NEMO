@@ -143,6 +143,35 @@ _REQUIRED_PATTERN_NAME: Dict[str, Optional[str]] = {
     "get_toggle_state": "TogglePattern",
 }
 
+# Authoritative UIA operation -> canonical RiskLevel string ("SAFE"|"LOW"|"DANGEROUS")
+# Any unknown or unmapped operation MUST fail closed to "DANGEROUS".
+OPERATION_RISK_LEVEL: Dict[str, str] = {
+    "discover_windows": "SAFE",
+    "inspect_window": "SAFE",
+    "inspect_element": "SAFE",
+    "get_scroll_state": "SAFE",
+    "get_expand_state": "SAFE",
+    "get_toggle_state": "SAFE",
+    "set_focus": "LOW",
+    "scroll_vertical": "LOW",
+    "scroll_horizontal": "LOW",
+    "set_scroll_percent": "LOW",
+    "scroll_into_view": "LOW",
+    "expand": "LOW",
+    "collapse": "LOW",
+    "toggle_expand": "LOW",
+    "invoke_element": "DANGEROUS",
+    "set_value": "DANGEROUS",
+    "toggle": "DANGEROUS",
+    "set_toggle_state": "DANGEROUS",
+}
+
+
+def get_operation_risk(action: str) -> str:
+    """Return canonical risk tier for UIA operation, failing closed to DANGEROUS."""
+    norm = str(action or "").replace("uia::", "").replace("uia.", "").strip().lower()
+    return OPERATION_RISK_LEVEL.get(norm, "DANGEROUS")
+
 _SCROLL_AMOUNT_ALIASES: Dict[str, ScrollAmount] = {
     "0": ScrollAmount.LARGE_DECREMENT,
     "large_decrement": ScrollAmount.LARGE_DECREMENT,
@@ -1603,6 +1632,7 @@ __all__ = [
     "InspectElementHandler",
     "InspectWindowHandler",
     "InvokePatternHandler",
+    "OPERATION_RISK_LEVEL",
     "PHASE27B1_ALLOWED_OPERATIONS",
     "PHASE27B2_ALLOWED_OPERATIONS",
     "RequestInterpreter",
@@ -1611,6 +1641,7 @@ __all__ = [
     "TogglePatternHandler",
     "UIAInteractionEngine",
     "ValuePatternHandler",
+    "get_operation_risk",
     "get_shared_worker_client",
     "legacy_element_from_dict",
     "parse_scroll_amount",

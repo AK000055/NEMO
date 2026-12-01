@@ -100,6 +100,8 @@ _DESTRUCTIVE_INTENTS = {
     "uia.invoke",          # UIA element invoke (alias)
     "uia.invoke_element",  # UIA element invoke
     "uia.set_value",       # UIA element set_value
+    "uia.toggle",          # UIA element toggle
+    "uia.set_toggle_state",# UIA element set_toggle_state
     # DEV-1: development operations requiring confirmation
     "coding.run_command",
     "coding.git_add",
@@ -156,15 +158,27 @@ INTENT_TO_ACTION: Dict[str, str] = {
     "system.shutdown":       "shutdown",
     "system.restart":        "restart",
     "system.sleep":          "sleep",
-    "uia.discover":          "discover_windows",
-    "uia.discover_windows":  "discover_windows",
-    "uia.inspect":           "inspect_window",
-    "uia.inspect_window":    "inspect_window",
-    "uia.inspect_element":   "inspect_element",
-    "uia.invoke":            "invoke_element",
-    "uia.invoke_element":    "invoke_element",
-    "uia.set_value":         "set_value",
-    "uia.set_focus":         "set_focus",
+    "uia.discover":           "discover_windows",
+    "uia.discover_windows":   "discover_windows",
+    "uia.inspect":            "inspect_window",
+    "uia.inspect_window":     "inspect_window",
+    "uia.inspect_element":    "inspect_element",
+    "uia.invoke":             "invoke_element",
+    "uia.invoke_element":     "invoke_element",
+    "uia.set_value":          "set_value",
+    "uia.set_focus":          "set_focus",
+    "uia.scroll_vertical":    "scroll_vertical",
+    "uia.scroll_horizontal":  "scroll_horizontal",
+    "uia.set_scroll_percent": "set_scroll_percent",
+    "uia.scroll_into_view":   "scroll_into_view",
+    "uia.get_scroll_state":   "get_scroll_state",
+    "uia.expand":             "expand",
+    "uia.collapse":           "collapse",
+    "uia.toggle_expand":      "toggle_expand",
+    "uia.get_expand_state":   "get_expand_state",
+    "uia.get_toggle_state":   "get_toggle_state",
+    "uia.toggle":             "toggle",
+    "uia.set_toggle_state":   "set_toggle_state",
 }
 
 # Intents that need Vision
@@ -897,6 +911,11 @@ class AgentController:
                 "destination", "content", "url", "website", "target", "query",
                 "q", "search_query", "key", "value", "app_name", "app", "name",
                 "application", "hwnd", "max_depth", "delay_s", "delay", "limit",
+                "locator", "automation_id", "control_type", "element_name",
+                "class_name", "index", "desired_state", "state", "amount",
+                "direction", "steps", "horizontal_percent", "vertical_percent",
+                "confirmation_token", "binding_id", "plan_id", "step_id",
+                "operation_fingerprint", "deadline_ms",
             )
             for k in _PARAM_KEYS:
                 if k in meta and meta[k] is not None:
@@ -1799,7 +1818,13 @@ class AgentController:
         # element-bound SHA-256 operation_fingerprint & DurableConfirmationStore
         # tokens are enforced on both Turn 1 and Turn 2 (no Path B boolean bypass).
         _defer_uia_to_stage75 = (
-            intent_result.intent in ("uia.invoke", "uia.invoke_element", "uia.set_value")
+            intent_result.intent in (
+                "uia.invoke",
+                "uia.invoke_element",
+                "uia.set_value",
+                "uia.toggle",
+                "uia.set_toggle_state",
+            )
             and self._skill_manager is not None
             and runtime is not None
             and self._skill_manager.registry.get("uia") is not None

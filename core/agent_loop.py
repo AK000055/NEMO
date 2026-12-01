@@ -75,8 +75,13 @@ _DANGEROUS_ACTIONS: frozenset = frozenset({
     "power_off",         "kill_process",     "terminate_process",
     "overwrite_file",    "truncate_file",    "drop_database",
     "drop_table",        "purge_files",
-    "invoke_element",    "set_value",
+    "invoke_element",    "set_value",        "toggle",          "set_toggle_state",
+    "select_item",       "add_to_selection", "remove_from_selection",
+    "select_combobox_item", "activate_menu_item", "execute_manifest",
     "uia.invoke_element","uia.set_value",    "uia.invoke",
+    "uia.toggle",        "uia.set_toggle_state",
+    "uia.select_item",   "uia.add_to_selection", "uia.remove_from_selection",
+    "uia.select_combobox_item", "uia.activate_menu_item", "uia.execute_manifest",
 })
 
 # Regex fallback -- only fires when action name does not signal danger
