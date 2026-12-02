@@ -3194,6 +3194,12 @@ class _MTACOMExecutor:
                     return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, f"Process PID mismatch: expected {root_loc.pid}, window has {target_pid_w}"), None, target_info, owned_ptrs
                 if root_loc.process_name and proc_name_w and root_loc.process_name.lower() != proc_name_w.lower():
                     return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, f"Process name mismatch: expected {root_loc.process_name!r}, window has {proc_name_w!r}"), None, target_info, owned_ptrs
+                if (
+                    root_loc.process_name
+                    and bounds_loc.process_name
+                    and root_loc.process_name.lower() != bounds_loc.process_name.lower()
+                ):
+                    return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, "root_locator process_name mismatch"), None, target_info, owned_ptrs
 
                 p_root_scope, r_info, r_err = self.resolve_element_once(
                     hwnd,

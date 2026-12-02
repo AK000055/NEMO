@@ -23,6 +23,10 @@ import uuid
 from enum import Enum
 from typing import Any, Dict, Optional
 
+# core.uia_contracts only imports stdlib modules, so importing UIALocator here
+# introduces no circular dependency while keeping EXECUTE frame validation strict.
+from core.uia_contracts import UIALocator
+
 PROTOCOL_VERSION: str = "27b1"
 MAX_FRAME_SIZE: int = 1024 * 1024  # 1 MiB
 _HEADER_STRUCT = struct.Struct(">I")
@@ -251,9 +255,25 @@ def validate_execute_payload(payload: Dict[str, Any]) -> None:
             if not isinstance(rl, dict):
                 raise ProtocolError("Menu 'root_locator' must be a dict")
             try:
-                UIALocator.from_dict(rl)
+                root_loc = UIALocator.from_dict(rl)
             except Exception as exc:
                 raise ProtocolError(f"Invalid menu 'root_locator': {exc}") from exc
+            raw_loc = req.get("locator")
+            if isinstance(raw_loc, dict):
+                try:
+                    req_loc = UIALocator.from_dict(raw_loc)
+                except Exception as exc:
+                    raise ProtocolError(f"Invalid menu request 'locator': {exc}") from exc
+                if req_loc.hwnd is not None and root_loc.hwnd is not None and req_loc.hwnd != root_loc.hwnd:
+                    raise ProtocolError("Menu 'root_locator' hwnd mismatch against request locator")
+                if req_loc.pid is not None and root_loc.pid is not None and req_loc.pid != root_loc.pid:
+                    raise ProtocolError("Menu 'root_locator' pid mismatch against request locator")
+                if (
+                    req_loc.process_name
+                    and root_loc.process_name
+                    and req_loc.process_name.lower() != root_loc.process_name.lower()
+                ):
+                    raise ProtocolError("Menu 'root_locator' process_name mismatch against request locator")
 
 
 def _assert_no_forbidden_keys(obj: Any, path: str = "") -> None:

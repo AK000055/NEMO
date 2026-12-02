@@ -38,7 +38,7 @@ from core.intent_router import IntentResult
 from core.skills.manager import SkillManager
 from core.skills.uia_skill import UIASkill
 from core.tool_registry import ORBIT_REGISTRY, RiskLevel
-from core.uia_adapter import UIAAdapter
+from core.uia_adapter import UIAAdapter, UIASecurityError
 from core.uia_audit import UIAAuditLogger
 from core.uia_contracts import (
     UIAContractError,
@@ -66,6 +66,9 @@ from core.uia_worker_protocol import (
     MessageType,
     ProtocolError,
     build_message,
+    decode_frame,
+    encode_frame,
+    validate_execute_payload,
 )
 
 
@@ -739,10 +742,16 @@ def _build_branching_menu_harness(monkeypatch, *, add_duplicate_in_same_submenu:
                     ev.set()
 
         monkeypatch.setattr(proc, "_send", _fake_send)
+        wire = encode_frame(
+            MessageType.EXECUTE,
+            {"request": req.to_dict(), "requires_permit": True},
+            msg_id="msg-1",
+        )
+        decoded = decode_frame(wire[4:])
         proc._execute_single_request(
             executor,
-            "msg-1",
-            {"request": req.to_dict(), "requires_permit": True},
+            str(decoded["msg_id"]),
+            dict(decoded["payload"]),
         )
         res_frames = [p for mt, p in frames if mt == MessageType.RESULT.value]
         assert len(res_frames) == 1
@@ -1206,3 +1215,205 @@ def test_m5_durable_confirmation_no_bypass_and_indeterminate_loop_halt(tmp_path:
     assert loop_res["requires_reinspection"] is True
     assert loop_calls["n"] == 1
     assert audit.verify_chain() == (True, [])
+
+
+def test_m5_protocol_and_manifest_root_locator_validation_no_nameerror(tmp_path: Path, monkeypatch):
+    """
+    Explicit regression test proving `UIALocator` is imported & available in
+    `core/uia_worker_protocol.py` (no NameError in `validate_execute_payload`),
+    and verifying valid/missing/malformed/cross-HWND/cross-PID/cross-process
+    `root_locator` paths plus fail-closed no-activation/no-mutation behavior.
+    """
+    import core.uia_worker_protocol as proto
+
+    assert hasattr(proto, "UIALocator")
+    assert proto.UIALocator is UIALocator
+
+    h = _build_branching_menu_harness(monkeypatch, add_duplicate_in_same_submenu=False)
+
+    # 1 & 6. Valid root_locator (including process_id alias) + identity propagation through full IPC framing
+    mf_valid = build_menu_manifest(
+        hwnd=700,
+        menu_path=["File", "Export", "CSV"],
+        root_locator={
+            "hwnd": 700,
+            "automation_id": "main_menu",
+            "process_id": 9100,
+            "process_name": "menuapp.exe",
+            "expected_window_title": "TestApp",
+        },
+        activate_leaf=True,
+    )
+    step_nav, step_act = mf_valid.steps
+    assert step_nav.operation_type == "navigate_menu_path"
+    assert step_act.operation_type == "activate_menu_item"
+
+    act_loc = step_act.get_locator()
+    assert act_loc is not None
+    assert act_loc.hwnd == 700
+    assert act_loc.pid == 9100
+    assert act_loc.process_name == "menuapp.exe"
+    assert act_loc.expected_window_title == "TestApp"
+    assert step_act.get_arguments()["root_locator"]["automation_id"] == "main_menu"
+    assert step_act.get_arguments()["root_locator"]["process_id"] == 9100
+
+    req_act = RequestInterpreter.interpret(
+        "activate_menu_item",
+        hwnd=700,
+        locator=act_loc,
+        arguments=step_act.get_arguments(),
+    )
+    # Must encode, decode, and validate cleanly WITHOUT NameError
+    wire = encode_frame(MessageType.EXECUTE, {"request": req_act.to_dict(), "requires_permit": True})
+    decoded = decode_frame(wire[4:])
+    validate_execute_payload(decoded["payload"])
+    # Also verify un-normalized raw IPC frame using 'process_id' directly in root_locator
+    raw_exec_payload = {
+        "request": {
+            "operation_type": "activate_menu_item",
+            "locator": {"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem", "pid": 9100},
+            "arguments": {
+                "menu_path": ["File", "Export", "CSV"],
+                "root_locator": {"hwnd": 700, "automation_id": "main_menu", "process_id": 9100},
+            },
+        }
+    }
+    validate_execute_payload(raw_exec_payload)
+    build_message(MessageType.EXECUTE, raw_exec_payload)
+
+    # 7. Full framed execution resolves File -> Export -> CSV despite Help/Tools CSV siblings
+    frames_ok, res_ok = h["run_worker"](req_act, grant_permit=True)
+    assert [mt for mt, _ in frames_ok] == [MessageType.PREPARED.value, MessageType.RESULT.value]
+    assert res_ok["status"] == UIAOperationStatus.SUCCESS.value
+    assert res_ok["may_have_mutated"] is True
+    assert h["invoked_ids"] == ["m_file_export_csv"]
+
+    # 2. Missing / omitted root_locator still validates and executes cleanly
+    h["invoked_ids"].clear()
+    mf_no_root = build_menu_manifest(
+        hwnd=700,
+        menu_path=["File", "Export", "CSV"],
+        root_locator=None,
+        activate_leaf=True,
+    )
+    assert "root_locator" not in mf_no_root.steps[1].get_arguments()
+    req_no_root = RequestInterpreter.interpret(
+        "activate_menu_item",
+        hwnd=700,
+        locator=mf_no_root.steps[1].get_locator(),
+        arguments=mf_no_root.steps[1].get_arguments(),
+    )
+    _, res_no_root = h["run_worker"](req_no_root, grant_permit=True)
+    assert res_no_root["status"] == UIAOperationStatus.SUCCESS.value
+    assert h["invoked_ids"] == ["m_file_export_csv"]
+
+    # 3. Invalid root_locator structure fails closed (no NameError masking, raises ProtocolError / UIAContractError)
+    h["invoked_ids"].clear()
+    for bad_rl in ("not_a_dict", 123, {"unknown_key": "x"}, {"index": -1}, {"hwnd": True}, {"runtime_id": ["bad"]}):
+        with pytest.raises(ProtocolError) as exc_info:
+            encode_frame(
+                MessageType.EXECUTE,
+                {
+                    "request": {
+                        "operation_type": "activate_menu_item",
+                        "locator": {"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem"},
+                        "arguments": {"menu_path": ["File", "Export", "CSV"], "root_locator": bad_rl},
+                    }
+                },
+            )
+        assert "UIALocator" not in str(exc_info.value) or "Unknown UIALocator" in str(exc_info.value)
+        assert "is not defined" not in str(exc_info.value)
+
+        with pytest.raises(UIAContractError):
+            build_menu_manifest(hwnd=700, menu_path=["File", "Export", "CSV"], root_locator=bad_rl)  # type: ignore[arg-type]
+
+        with pytest.raises(UIAContractError):
+            RequestInterpreter.interpret(
+                "activate_menu_item",
+                hwnd=700,
+                locator={"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem"},
+                arguments={"menu_path": ["File", "Export", "CSV"], "root_locator": bad_rl},
+            )
+    assert h["invoked_ids"] == []
+
+    # 4. Cross-HWND mismatch rejected at manifest, interpreter, protocol, and worker layers
+    with pytest.raises(UIAContractError, match="hwnd"):
+        build_menu_manifest(hwnd=700, menu_path=["File", "Export", "CSV"], root_locator={"hwnd": 999, "automation_id": "main_menu"})
+    with pytest.raises(UIASecurityError, match="hwnd"):
+        RequestInterpreter.interpret(
+            "activate_menu_item",
+            hwnd=700,
+            locator={"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem"},
+            arguments={"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 999, "automation_id": "main_menu"}},
+        )
+    with pytest.raises(ProtocolError, match="hwnd"):
+        encode_frame(
+            MessageType.EXECUTE,
+            {
+                "request": {
+                    "operation_type": "activate_menu_item",
+                    "locator": {"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem"},
+                    "arguments": {"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 999, "automation_id": "main_menu"}},
+                }
+            },
+        )
+    err_w_hwnd, _, _, _ = h["executor"].prepare_menu_activation(
+        700,
+        UIALocator(hwnd=700, element_name="CSV", control_type="MenuItem"),
+        {"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 999, "automation_id": "main_menu"}},
+    )
+    assert err_w_hwnd is not None and err_w_hwnd[0] == UIAOperationStatus.ACCESS_DENIED
+    assert h["invoked_ids"] == []
+
+    # 5 & 9 & 10. Cross-PID and cross-process_name mismatches fail closed with zero activation and may_have_mutated=False
+    with pytest.raises(UIASecurityError, match="pid"):
+        RequestInterpreter.interpret(
+            "activate_menu_item",
+            hwnd=700,
+            locator={"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem", "pid": 9100},
+            arguments={"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 700, "automation_id": "main_menu", "process_id": 1234}},
+        )
+    with pytest.raises(ProtocolError, match="pid"):
+        encode_frame(
+            MessageType.EXECUTE,
+            {
+                "request": {
+                    "operation_type": "activate_menu_item",
+                    "locator": {"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem", "pid": 9100},
+                    "arguments": {"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 700, "automation_id": "main_menu", "process_id": 1234}},
+                }
+            },
+        )
+    with pytest.raises(ProtocolError, match="process_name"):
+        encode_frame(
+            MessageType.EXECUTE,
+            {
+                "request": {
+                    "operation_type": "activate_menu_item",
+                    "locator": {"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem", "process_name": "menuapp.exe"},
+                    "arguments": {"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 700, "automation_id": "main_menu", "process_name": "evil.exe"}},
+                }
+            },
+        )
+    req_bad_root_pid = RequestInterpreter.interpret(
+        "activate_menu_item",
+        hwnd=700,
+        locator={"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem"},
+        arguments={"menu_path": ["File", "Export", "CSV"], "root_locator": {"hwnd": 700, "automation_id": "main_menu", "pid": 1234}},
+    )
+    _, res_bad_pid = h["run_worker"](req_bad_root_pid, grant_permit=True)
+    assert res_bad_pid["status"] == UIAOperationStatus.TARGET_UNAVAILABLE.value
+    assert res_bad_pid["may_have_mutated"] is False
+    assert h["invoked_ids"] == []
+
+    # 8. Duplicate CSV inside the same submenu (Edit -> DupSub -> CSV) stays AMBIGUOUS_ELEMENT
+    req_dup = RequestInterpreter.interpret(
+        "activate_menu_item",
+        hwnd=700,
+        locator={"hwnd": 700, "element_name": "CSV", "control_type": "MenuItem", "pid": 9100},
+        arguments={"menu_path": ["Edit", "DupSub", "CSV"], "root_locator": {"hwnd": 700, "automation_id": "main_menu", "pid": 9100}},
+    )
+    _, res_dup = h["run_worker"](req_dup, grant_permit=True)
+    assert res_dup["status"] == UIAOperationStatus.AMBIGUOUS_ELEMENT.value
+    assert res_dup["may_have_mutated"] is False
+    assert h["invoked_ids"] == []

@@ -349,8 +349,8 @@ class UIALocator:
         if unknown:
             raise UIAContractError(f"Unknown UIALocator fields: {sorted(unknown)}")
 
-        pid = data.get("pid") if "pid" in data else data.get("process_id")
-        elem_name = data.get("element_name") if "element_name" in data else data.get("name")
+        pid = data.get("pid") if data.get("pid") is not None else data.get("process_id")
+        elem_name = data.get("element_name") if data.get("element_name") is not None else data.get("name")
         parent_raw = data.get("parent_scope")
         parent = cls.from_dict(parent_raw, _depth=_depth + 1) if parent_raw is not None else None
 

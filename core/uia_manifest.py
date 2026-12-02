@@ -622,8 +622,18 @@ def build_menu_manifest(
 
     mid = manifest_id or f"mf-menu-{uuid.uuid4().hex[:12]}"
     pid = plan_id or f"plan-menu-{uuid.uuid4().hex[:12]}"
-    base_loc = dict(root_locator) if root_locator is not None else {}
-    base_loc["hwnd"] = int(hwnd)
+    if root_locator is not None:
+        if not isinstance(root_locator, Mapping):
+            raise UIAContractError("root_locator must be a mapping")
+        base_loc = dict(root_locator)
+        if base_loc.get("hwnd") is not None:
+            rl_hwnd = base_loc["hwnd"]
+            if isinstance(rl_hwnd, bool) or not isinstance(rl_hwnd, int) or int(rl_hwnd) != int(hwnd):
+                raise UIAContractError("root_locator hwnd mismatch against manifest hwnd")
+        base_loc["hwnd"] = int(hwnd)
+        UIALocator.from_dict(base_loc)
+    else:
+        base_loc = {"hwnd": int(hwnd)}
     if not any(base_loc.get(k) for k in ("automation_id", "element_name", "name", "control_type", "runtime_id")):
         base_loc["control_type"] = "MenuBar"
         base_loc.setdefault("element_name", segs[0] if len(segs) == 1 else "Application")

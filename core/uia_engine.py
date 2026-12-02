@@ -623,6 +623,12 @@ class RequestInterpreter:
                     raise UIASecurityError("Menu root_locator hwnd mismatch against request hwnd")
                 if root_loc_obj.pid is not None and contract_loc.pid is not None and root_loc_obj.pid != contract_loc.pid:
                     raise UIASecurityError("Menu root_locator pid mismatch against request pid")
+                if (
+                    root_loc_obj.process_name
+                    and contract_loc.process_name
+                    and root_loc_obj.process_name.lower() != contract_loc.process_name.lower()
+                ):
+                    raise UIASecurityError("Menu root_locator process_name mismatch against request process_name")
                 req_args["root_locator"] = root_loc_obj.to_dict()
 
         return UIAOperationRequest.create(
