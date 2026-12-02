@@ -246,6 +246,14 @@ def validate_execute_payload(payload: Dict[str, Any]) -> None:
             ix = args["index"]
             if isinstance(ix, bool) or not isinstance(ix, int) or ix < 0:
                 raise ProtocolError(f"Invalid menu index: {ix!r}")
+        if "root_locator" in args and args["root_locator"] is not None:
+            rl = args["root_locator"]
+            if not isinstance(rl, dict):
+                raise ProtocolError("Menu 'root_locator' must be a dict")
+            try:
+                UIALocator.from_dict(rl)
+            except Exception as exc:
+                raise ProtocolError(f"Invalid menu 'root_locator': {exc}") from exc
 
 
 def _assert_no_forbidden_keys(obj: Any, path: str = "") -> None:

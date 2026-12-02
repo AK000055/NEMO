@@ -2602,6 +2602,11 @@ class _MTACOMExecutor:
                     UIAOperationStatus.TARGET_UNAVAILABLE,
                     f"Process PID mismatch: expected {locator.pid}, window has {target_pid}",
                 )
+            if locator.process_name and proc_name and proc_name.lower() != locator.process_name.lower():
+                return None, 0, (
+                    UIAOperationStatus.TARGET_UNAVAILABLE,
+                    f"Process name mismatch: expected {locator.process_name!r}, window has {proc_name!r}",
+                )
             if locator.expected_window_title and locator.expected_window_title not in title:
                 return None, 0, (
                     UIAOperationStatus.TARGET_UNAVAILABLE,
@@ -2657,6 +2662,7 @@ class _MTACOMExecutor:
         cap_depth = min(max(1, int(max_depth)), 6)
         acquired: List[c_void_p] = []
         retained_vals: Set[int] = set()
+        seen_runtime_ids: Set[Tuple[int, ...]] = set()
         results: List[Tuple[c_void_p, Dict[str, Any]]] = []
         truncated = False
         visited = 0
@@ -2685,13 +2691,18 @@ class _MTACOMExecutor:
                     is_menu_ct = ctype in ("MenuItem", "Menu", "MenuBar")
                     if is_menu_ct or not skip_non_menu:
                         if ctype == "MenuItem" or (not skip_non_menu and is_menu_ct):
-                            if len(results) < cap_items:
-                                results.append((p_child, pr))
-                                if p_child.value:
-                                    retained_vals.add(int(p_child.value))
-                            else:
-                                truncated = True
-                                break
+                            rid_key = tuple(int(x) for x in (pr.get("runtime_id") or []))
+                            # Deduplicate identical COM runtime_id projections without collapsing distinct duplicate items
+                            if not rid_key or rid_key not in seen_runtime_ids:
+                                if rid_key:
+                                    seen_runtime_ids.add(rid_key)
+                                if len(results) < cap_items:
+                                    results.append((p_child, pr))
+                                    if p_child.value:
+                                        retained_vals.add(int(p_child.value))
+                                else:
+                                    truncated = True
+                                    break
                     # Descend into MenuBar/Menu/Pane/Group, or into MenuItem only when max_depth > 1
                     if ctype in ("MenuBar", "Menu", "Pane", "Group", "Custom", "Window") or (d == 0 and ctype != "MenuItem"):
                         q.append((p_child, d + 1))
@@ -2711,8 +2722,8 @@ class _MTACOMExecutor:
             if abort_err:
                 return [], False, abort_err
 
-            # Inspect transient same-PID popup menus (Win32 #32768 / WPF Popup Menu) cleanly
-            if include_transient_popups and target_pid > 0 and len(results) < cap_items:
+            # Inspect detached same-PID popup menus (#32768 / WPF Popup Menu) ONLY when p_scope_root itself yielded no menu items
+            if include_transient_popups and target_pid > 0 and len(results) == 0 and len(results) < cap_items:
                 uia_vtbl = ctypes.cast(p_uia, POINTER(POINTER(c_void_p))).contents
                 get_root_fn = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
                     uia_vtbl[com_defs.IUIAutomationVtbl.GetRootElement]
@@ -2741,9 +2752,12 @@ class _MTACOMExecutor:
                                 or w_pr.get("class_name") in ("#32768", "Popup")
                             )
                         ):
+                            pre_cnt = len(results)
                             abort_err2 = _walk_subtree(p_win, 3, skip_non_menu=True)
                             if abort_err2:
                                 return [], False, abort_err2
+                            if len(results) > pre_cnt:
+                                break
                         p_wnext = c_void_p()
                         hr_w = next_sibling(p_walker, p_win, byref(p_wnext))
                         p_win = p_wnext
@@ -2995,7 +3009,7 @@ class _MTACOMExecutor:
                 if abort:
                     return abort[0], com_defs.E_ABORT, abort[1], None, None
 
-                walk_depth = 3 if seg_idx == 0 else 2
+                walk_depth = (4 if p_resolved_scope is None else 3) if seg_idx == 0 else 3
                 cands, _trunc, c_err = self._collect_menu_children(
                     cur_scope,
                     hwnd,
@@ -3022,7 +3036,11 @@ class _MTACOMExecutor:
 
                 owned_ptrs.append(chosen_ptr)
                 traversed.append(seg_name)
-                fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                try:
+                    fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                except Exception as exc_r:
+                    st_r = UIAOperationStatus.STALE_ELEMENT if "STALE:" in str(exc_r) else UIAOperationStatus.TARGET_UNAVAILABLE
+                    return st_r, com_defs.E_FAIL, f"Failed reading menu item {seg_name!r}: {exc_r}", None, None
                 fresh_info["process_name"] = proc_name
                 if _is_password_info(fresh_info):
                     return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Menu item is password/PIN restricted", None, None
@@ -3075,7 +3093,11 @@ class _MTACOMExecutor:
                                 com_defs.release_com(p_sc)
 
                         # Refresh info after expansion
-                        fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                        try:
+                            fresh_info = self._read_element_info_and_runtime_id(chosen_ptr, hwnd, seg_idx + 1)
+                        except Exception as exc_r:
+                            st_r = UIAOperationStatus.STALE_ELEMENT if "STALE:" in str(exc_r) else UIAOperationStatus.TARGET_UNAVAILABLE
+                            return st_r, com_defs.E_FAIL, f"Failed refreshing submenu {seg_name!r}: {exc_r}", None, None
                         fresh_info["process_name"] = proc_name
 
                 if is_last:
@@ -3122,6 +3144,7 @@ class _MTACOMExecutor:
         *,
         p_resolved_elem: Optional[c_void_p] = None,
         resolved_elem_info: Optional[Dict[str, Any]] = None,
+        leaf_locator: Optional[UIALocator] = None,
         cancel_handle: Optional[int] = None,
         cancel_flag: Optional[threading.Event] = None,
     ) -> Tuple[
@@ -3132,7 +3155,9 @@ class _MTACOMExecutor:
     ]:
         """
         Navigate prerequisite submenus using LOW-risk Expand() ONLY (never Invoke)
-        to resolve the exact target MenuItem BEFORE sending PREPARED / MUTATION_PERMIT.
+        along `menu_path` starting at the scoped menu root (`root_locator` or
+        `locator` when it identifies a menu container, otherwise window root) to
+        resolve the exact target MenuItem BEFORE sending PREPARED / MUTATION_PERMIT.
         """
         owned_ptrs: List[c_void_p] = []
         raw_path = args.get("menu_path")
@@ -3142,9 +3167,74 @@ class _MTACOMExecutor:
         target_info = dict(resolved_elem_info or {})
 
         if menu_path:
+            bounds_loc = leaf_locator or locator
+            proc_name_w, target_pid_w, w_err = self._check_window_menu_safety(hwnd, bounds_loc)
+            if w_err or proc_name_w is None:
+                st_w, msg_w = w_err if w_err else (UIAOperationStatus.TARGET_UNAVAILABLE, "Window check failed")
+                return (st_w, com_defs.E_FAIL, msg_w), None, target_info, owned_ptrs
+
+            scope_ptr = p_resolved_elem
+            scope_info = resolved_elem_info
+            scope_loc = locator
+
+            raw_root = args.get("root_locator")
+            if scope_ptr is None and isinstance(raw_root, dict):
+                try:
+                    rl_dict = dict(raw_root)
+                    if rl_dict.get("hwnd") is None:
+                        rl_dict["hwnd"] = int(hwnd)
+                    root_loc = UIALocator.from_dict(rl_dict)
+                except Exception as exc:
+                    return (UIAOperationStatus.FAILED, com_defs.E_INVALIDARG, f"Invalid root_locator: {exc}"), None, target_info, owned_ptrs
+                if root_loc.hwnd is not None and root_loc.hwnd != hwnd:
+                    return (UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Cross-window root_locator hwnd mismatch"), None, target_info, owned_ptrs
+                if root_loc.pid is not None and bounds_loc.pid is not None and root_loc.pid != bounds_loc.pid:
+                    return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, "root_locator pid mismatch"), None, target_info, owned_ptrs
+                if root_loc.pid is not None and root_loc.pid != target_pid_w:
+                    return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, f"Process PID mismatch: expected {root_loc.pid}, window has {target_pid_w}"), None, target_info, owned_ptrs
+                if root_loc.process_name and proc_name_w and root_loc.process_name.lower() != proc_name_w.lower():
+                    return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, f"Process name mismatch: expected {root_loc.process_name!r}, window has {proc_name_w!r}"), None, target_info, owned_ptrs
+
+                p_root_scope, r_info, r_err = self.resolve_element_once(
+                    hwnd,
+                    root_loc,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+                if r_err or p_root_scope is None or r_info is None:
+                    st_r, msg_r = r_err if r_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "Menu root_locator not found")
+                    return (st_r, com_defs.E_FAIL, msg_r), None, target_info, owned_ptrs
+                owned_ptrs.append(p_root_scope)
+                scope_ptr = p_root_scope
+                scope_info = r_info
+                scope_loc = root_loc
+            elif scope_ptr is None:
+                is_container_loc = (
+                    bool(locator.automation_id)
+                    and str(locator.element_name or "").strip() != menu_path[-1]
+                    and (
+                        str(locator.control_type or "").lower() in ("menubar", "menu")
+                        or locator.element_name is None
+                    )
+                )
+                if is_container_loc and locator.is_specific_enough():
+                    p_root_scope, r_info, r_err = self.resolve_element_once(
+                        hwnd,
+                        locator,
+                        cancel_handle=cancel_handle,
+                        cancel_flag=cancel_flag,
+                    )
+                    if r_err or p_root_scope is None or r_info is None:
+                        st_r, msg_r = r_err if r_err else (UIAOperationStatus.ELEMENT_NOT_FOUND, "Menu root not found")
+                        return (st_r, com_defs.E_FAIL, msg_r), None, target_info, owned_ptrs
+                    owned_ptrs.append(p_root_scope)
+                    scope_ptr = p_root_scope
+                    scope_info = r_info
+                    scope_loc = locator
+
             st_n, hr_n, msg_n, nav_info, nav_ver = self.execute_navigate_menu_path(
                 hwnd,
-                locator,
+                scope_loc,
                 {
                     "menu_path": menu_path,
                     "max_items": int(args.get("max_items", 100) or 100),
@@ -3152,8 +3242,8 @@ class _MTACOMExecutor:
                     "expand_last": False,
                     "collapse_after": False,
                 },
-                p_resolved_scope=p_resolved_elem,
-                resolved_info=resolved_elem_info,
+                p_resolved_scope=scope_ptr,
+                resolved_info=scope_info,
                 cancel_handle=cancel_handle,
                 cancel_flag=cancel_flag,
                 return_leaf_ptr=True,
@@ -3167,6 +3257,37 @@ class _MTACOMExecutor:
             target_ptr = leaf_ptr
             target_info = dict(nav_info)
             target_info["menu_path"] = list(menu_path)
+
+            if leaf_locator is not None:
+                leaf_is_container = (scope_loc is locator and scope_ptr is not None)
+                if leaf_locator.hwnd is not None and int(target_info.get("hwnd") or 0) != int(leaf_locator.hwnd):
+                    return (UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Resolved leaf HWND mismatch"), target_ptr, target_info, owned_ptrs
+                if leaf_locator.pid is not None and int(target_info.get("process_id") or 0) != int(leaf_locator.pid):
+                    return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, "Resolved leaf PID mismatch"), target_ptr, target_info, owned_ptrs
+                if leaf_locator.process_name:
+                    actual_pn = str(target_info.get("process_name") or "").lower()
+                    if actual_pn and actual_pn != leaf_locator.process_name.lower():
+                        return (UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, "Resolved leaf process_name mismatch"), target_ptr, target_info, owned_ptrs
+                if not leaf_is_container:
+                    if leaf_locator.control_type is not None:
+                        if isinstance(leaf_locator.control_type, int):
+                            if target_info.get("control_type_id") != leaf_locator.control_type:
+                                return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "Resolved menu leaf control_type_id mismatch"), target_ptr, target_info, owned_ptrs
+                        elif str(target_info.get("control_type") or "").lower() != str(leaf_locator.control_type).lower():
+                            return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "Resolved menu leaf control_type mismatch"), target_ptr, target_info, owned_ptrs
+                    if leaf_locator.element_name is not None:
+                        want_n = str(leaf_locator.element_name).strip()
+                        got_raw = str(target_info.get("name") or "").strip()
+                        got_clean = got_raw.replace("&", "").strip()
+                        if want_n != got_raw and want_n != got_clean:
+                            return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, f"Resolved menu leaf {got_raw!r} did not match requested {want_n!r}"), target_ptr, target_info, owned_ptrs
+                    if leaf_locator.automation_id is not None and (not isinstance(raw_root, dict) or leaf_locator.automation_id != raw_root.get("automation_id")):
+                        if str(target_info.get("automation_id") or "") != leaf_locator.automation_id:
+                            return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "Resolved menu leaf automation_id mismatch"), target_ptr, target_info, owned_ptrs
+                    if leaf_locator.class_name is not None and str(target_info.get("class_name") or "") != leaf_locator.class_name:
+                        return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "Resolved menu leaf class_name mismatch"), target_ptr, target_info, owned_ptrs
+                    if leaf_locator.runtime_id is not None and list(target_info.get("runtime_id") or []) != list(leaf_locator.runtime_id):
+                        return (UIAOperationStatus.STALE_ELEMENT, com_defs.E_FAIL, "Resolved menu leaf runtime_id mismatch"), target_ptr, target_info, owned_ptrs
 
         if target_ptr is None:
             return (UIAOperationStatus.ELEMENT_NOT_FOUND, com_defs.E_FAIL, "MenuItem not resolved"), None, target_info, owned_ptrs
@@ -3190,13 +3311,38 @@ class _MTACOMExecutor:
         target_info: Dict[str, Any],
         args: Dict[str, Any],
     ) -> Tuple[UIAOperationStatus, Optional[int], Optional[str], Optional[Dict[str, Any]]]:
-        """Activate a resolved leaf MenuItem via InvokePattern or TogglePattern after MUTATION_PERMIT."""
-        pats = list(target_info.get("supported_patterns") or [])
+        """Revalidate leaf target identity/state after MUTATION_PERMIT and activate via InvokePattern or TogglePattern."""
+        exp_hwnd = int(target_info.get("hwnd") or 0)
+        exp_depth = int(target_info.get("depth") or 1)
+        try:
+            fresh = self._read_element_info_and_runtime_id(p_target, exp_hwnd, exp_depth)
+        except Exception as exc:
+            err_s = str(exc)
+            if "STALE:" in err_s:
+                return UIAOperationStatus.STALE_ELEMENT, com_defs.E_FAIL, f"Menu target became stale before activation: {err_s}", None
+            return UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, f"Menu target validation failed before activation: {err_s}", None
+
+        if _is_password_info(fresh):
+            return UIAOperationStatus.ACCESS_DENIED, com_defs.E_ACCESSDENIED, "Menu item is password/PIN restricted", None
+        exp_pid = target_info.get("process_id")
+        if exp_pid and fresh.get("process_id") and int(fresh["process_id"]) != int(exp_pid):
+            return UIAOperationStatus.TARGET_UNAVAILABLE, com_defs.E_FAIL, "Menu target PID drifted before activation", None
+        exp_rid = list(target_info.get("runtime_id") or [])
+        fresh_rid = list(fresh.get("runtime_id") or [])
+        if exp_rid and fresh_rid and fresh_rid != exp_rid:
+            return UIAOperationStatus.STALE_ELEMENT, com_defs.E_FAIL, "Menu target runtime_id drifted before activation", None
+        exp_name = target_info.get("name")
+        if exp_name is not None and str(fresh.get("name") or "") != str(exp_name):
+            return UIAOperationStatus.STALE_ELEMENT, com_defs.E_FAIL, "Menu target label changed before activation", None
+        if fresh.get("is_enabled") is False:
+            return UIAOperationStatus.FAILED, com_defs.E_FAIL, f"Menu item {exp_name!r} is disabled before activation", None
+
+        pats = list(fresh.get("supported_patterns") or target_info.get("supported_patterns") or [])
         if "InvokePattern" in pats:
-            st, hr, msg, ver = self.execute_invoke(p_target, target_info)
+            st, hr, msg, ver = self.execute_invoke(p_target, fresh)
             act_pat = "InvokePattern"
         elif "TogglePattern" in pats:
-            st, hr, msg, ver = self.execute_toggle(p_target, target_info, "toggle")
+            st, hr, msg, ver = self.execute_toggle(p_target, fresh, "toggle")
             act_pat = "TogglePattern"
         else:
             return UIAOperationStatus.UNSUPPORTED_PATTERN, com_defs.E_NOTIMPL, "No activation pattern supported", None
@@ -3208,7 +3354,7 @@ class _MTACOMExecutor:
         out_v["activated"] = True
         out_v["activation_pattern"] = act_pat
         out_v["menu_path"] = list(args.get("menu_path") or target_info.get("menu_path") or [])
-        out_v["runtime_id"] = list(target_info.get("runtime_id") or [])
+        out_v["runtime_id"] = list(fresh_rid or exp_rid)
         return UIAOperationStatus.SUCCESS, hr, msg, out_v
 
 
@@ -3570,29 +3716,43 @@ class UIAWorkerProcess:
                 if extra_args.get("index") is None and req.locator.index is not None:
                     extra_args["index"] = req.locator.index
 
-            p_elem, elem_info, err = executor.resolve_element_once(
-                target_hwnd,
-                target_resolve_locator,
-                cancel_handle=cancel_handle,
-                cancel_flag=cancel_flag,
+            is_hierarchical_menu_activate = (
+                op == "activate_menu_item"
+                and isinstance(args.get("menu_path"), list)
+                and len(args["menu_path"]) >= 1
             )
-            if err or p_elem is None or elem_info is None:
+            if is_hierarchical_menu_activate:
+                # Hierarchical path resolution MUST take precedence over unrestricted global leaf-name lookup.
+                proc_n, t_pid, m_w_err = executor._check_window_menu_safety(target_hwnd, req.locator)
+                if m_w_err is not None:
+                    self._send_result(
+                        request_id=req.request_id,
+                        operation_id=req.operation_id,
+                        status=m_w_err[0],
+                        may_have_mutated=False,
+                        error_message=m_w_err[1],
+                        last_known_state="VALIDATED",
+                        execution_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return
+                p_elem = None
+                elem_info = {
+                    "hwnd": int(target_hwnd),
+                    "process_id": int(t_pid or 0),
+                    "process_name": str(proc_n or ""),
+                    "control_type": "MenuBar",
+                    "is_password": False,
+                }
+                err = None
+            else:
+                p_elem, elem_info, err = executor.resolve_element_once(
+                    target_hwnd,
+                    target_resolve_locator,
+                    cancel_handle=cancel_handle,
+                    cancel_flag=cancel_flag,
+                )
+            if err or (p_elem is None and not is_hierarchical_menu_activate) or elem_info is None:
                 if (
-                    op == "activate_menu_item"
-                    and isinstance(args.get("menu_path"), list)
-                    and len(args["menu_path"]) >= 1
-                    and err is not None
-                    and err[0] == UIAOperationStatus.ELEMENT_NOT_FOUND
-                ):
-                    # Submenu leaf isn't revealed yet — let prepare_menu_activation expand path dynamically
-                    p_elem = None
-                    elem_info = {
-                        "hwnd": int(target_hwnd),
-                        "control_type": "MenuBar",
-                        "is_password": False,
-                    }
-                    err = None
-                elif (
                     op == "realize_virtualized_item"
                     and isinstance(args.get("container_locator"), dict)
                     and err is not None
@@ -4030,12 +4190,14 @@ class UIAWorkerProcess:
                 # Pre-check password, pattern support, and capability checks BEFORE PREPARED
                 sel_ctx: Dict[str, Any] = {}
                 if op == "activate_menu_item":
+                    has_menu_path = isinstance(args.get("menu_path"), list) and len(args["menu_path"]) >= 1
                     m_err, p_m_target, m_elem_info, m_owned = executor.prepare_menu_activation(
                         target_hwnd,
                         req.locator,
                         args,
                         p_resolved_elem=p_elem,
                         resolved_elem_info=elem_info,
+                        leaf_locator=req.locator if has_menu_path else None,
                         cancel_handle=cancel_handle,
                         cancel_flag=cancel_flag,
                     )

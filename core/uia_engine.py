@@ -611,6 +611,19 @@ class RequestInterpreter:
                 req_args["max_depth"] = min(int(md), 6)
             if "collapse_after" in req_args and req_args["collapse_after"] is not None and not isinstance(req_args["collapse_after"], bool):
                 raise UIAContractError(f"{norm} 'collapse_after' must be bool")
+            if "root_locator" in req_args and req_args["root_locator"] is not None:
+                raw_rl = req_args["root_locator"]
+                if not isinstance(raw_rl, dict):
+                    raise UIAContractError(f"{norm} 'root_locator' must be a dict")
+                rl_dict = dict(raw_rl)
+                if rl_dict.get("hwnd") is None:
+                    rl_dict["hwnd"] = contract_loc.hwnd
+                root_loc_obj = UIALocator.from_dict(rl_dict)
+                if root_loc_obj.hwnd is not None and contract_loc.hwnd is not None and root_loc_obj.hwnd != contract_loc.hwnd:
+                    raise UIASecurityError("Menu root_locator hwnd mismatch against request hwnd")
+                if root_loc_obj.pid is not None and contract_loc.pid is not None and root_loc_obj.pid != contract_loc.pid:
+                    raise UIASecurityError("Menu root_locator pid mismatch against request pid")
+                req_args["root_locator"] = root_loc_obj.to_dict()
 
         return UIAOperationRequest.create(
             operation_type=norm,
@@ -2634,8 +2647,12 @@ class UIAManifestExecutor:
                             leaf_want = menu_path_arg[-1]
                             leaf_raw_name = str(elem_info.get("name") or "").strip()
                             leaf_clean_name = leaf_raw_name.replace("&", "").strip()
-                            if resolved_path != menu_path_arg or (
-                                leaf_want != leaf_raw_name and leaf_want != leaf_clean_name and leaf_want != resolved_aid
+                            if (
+                                str(elem_info.get("control_type") or "").lower() != "menuitem"
+                                or resolved_path != menu_path_arg
+                                or (
+                                    leaf_want != leaf_raw_name and leaf_want != leaf_clean_name and leaf_want != resolved_aid
+                                )
                             ):
                                 return {
                                     "authorized": False,

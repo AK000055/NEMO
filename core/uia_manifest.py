@@ -682,8 +682,18 @@ def build_menu_manifest(
         "element_name": leaf,
         "control_type": "MenuItem",
     }
-    if base_loc.get("pid") is not None:
-        leaf_loc["pid"] = int(base_loc["pid"])
+    eff_pid = base_loc.get("pid") if base_loc.get("pid") is not None else base_loc.get("process_id")
+    if eff_pid is not None:
+        leaf_loc["pid"] = int(eff_pid)
+    if base_loc.get("process_name"):
+        leaf_loc["process_name"] = str(base_loc["process_name"])
+    if base_loc.get("expected_window_title"):
+        leaf_loc["expected_window_title"] = str(base_loc["expected_window_title"])
+
+    act_args: Dict[str, Any] = {"menu_path": list(segs)}
+    if root_locator is not None:
+        act_args["root_locator"] = dict(base_loc)
+
     steps_list.append(
         UIAManifestStep(
             step_index=idx,
@@ -695,7 +705,7 @@ def build_menu_manifest(
             risk_level="DANGEROUS",
             boundary="menu_activate",
             locator=leaf_loc,
-            arguments={"menu_path": list(segs)},
+            arguments=act_args,
         )
     )
     manifest = UIAOperationManifest(
