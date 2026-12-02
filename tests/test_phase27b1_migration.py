@@ -548,14 +548,15 @@ def test_m4_security_parity_password_ban_ambiguity_and_out_of_scope(tmp_path):
             r_denied = restricted_engine.execute_action("inspect_window", hwnd=hwnd)
             assert r_denied.status == UIAOperationStatus.ACCESS_DENIED
 
-            # 4. Out-of-scope Phase 27B.3 - 27B.5 ops rejected cleanly; implemented 27B.2 toggle rejects unsupported control
-            for future_op in ("scroll", "get_grid_item", "expand_collapse", "select_item"):
+            # 4. Out-of-scope Phase 27B.4+ ops rejected cleanly; implemented 27B.2/27B.3 ops reject unsupported control
+            for future_op in ("scroll", "get_grid_item", "expand_collapse", "set_grid_value"):
                 with pytest.raises(UIAPatternNotSupportedError):
                     engine.execute_action(future_op, hwnd=hwnd, locator=UIALocator(hwnd=hwnd, automation_id="101"))
-            r_toggle_unsup = engine.execute_action(
-                "toggle", hwnd=hwnd, locator=UIALocator(hwnd=hwnd, automation_id="101")
-            )
-            assert r_toggle_unsup.status == UIAOperationStatus.UNSUPPORTED_PATTERN
+            for unsup_op in ("toggle", "select_item"):
+                r_unsup = engine.execute_action(
+                    unsup_op, hwnd=hwnd, locator=UIALocator(hwnd=hwnd, automation_id="101")
+                )
+                assert r_unsup.status == UIAOperationStatus.UNSUPPORTED_PATTERN
     finally:
         client.shutdown(graceful=True)
 

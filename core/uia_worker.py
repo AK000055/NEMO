@@ -309,6 +309,21 @@ class _MTACOMExecutor:
         except Exception:
             pass
 
+    def _ensure_automation(self) -> Tuple[c_void_p, c_void_p]:
+        """Ensure COM MTA UIAutomation instance and return `(p_uia, p_walker)`; caller must Release `p_walker`."""
+        if self._p_uia is None:
+            self.init_com()
+        assert self._p_uia is not None
+        uia_vtbl = ctypes.cast(self._p_uia, POINTER(POINTER(c_void_p))).contents
+        get_walker = ctypes.WINFUNCTYPE(c_long, c_void_p, POINTER(c_void_p))(
+            uia_vtbl[com_defs.IUIAutomationVtbl.get_ControlViewWalker]
+        )
+        p_walker = c_void_p()
+        hr_w = get_walker(self._p_uia, byref(p_walker))
+        if com_defs.hr_failed(hr_w) or not p_walker.value:
+            raise RuntimeError(f"get_ControlViewWalker failed: hr={hex(com_defs.hr_to_uint32(hr_w))}")
+        return self._p_uia, p_walker
+
     @staticmethod
     def is_event_signalled(handle: Optional[int]) -> bool:
         if not handle:
@@ -2015,6 +2030,7 @@ class _MTACOMExecutor:
         target_name: Optional[str] = None,
         target_auto_id: Optional[str] = None,
         target_ctype: Optional[Union[int, str]] = None,
+        require_pattern: Optional[UIAPatternType] = None,
         index: Optional[int] = None,
         max_nodes: int = 200,
         cancel_handle: Optional[int] = None,
@@ -2063,7 +2079,12 @@ class _MTACOMExecutor:
                         target_auto_id=target_auto_id,
                         target_ctype=target_ctype,
                     ):
-                        matches.append((p_child, pr))
+                        if require_pattern is not None:
+                            pat_map = self._probe.probe_patterns(p_child, [require_pattern], verify_qi=False)
+                            if pat_map.get(require_pattern):
+                                matches.append((p_child, pr))
+                        else:
+                            matches.append((p_child, pr))
                     q.append((p_child, rel_d + 1))
                     p_next = c_void_p()
                     hr_c = next_sibling(p_walker, p_child, byref(p_next))
@@ -2101,6 +2122,7 @@ class _MTACOMExecutor:
             chosen_ptr_val = chosen_el.value
             return chosen_el, full_info, None
         finally:
+            com_defs.release_com(p_walker)
             for ptr in acquired:
                 if ptr.value and ptr.value != chosen_ptr_val:
                     com_defs.release_com(ptr)
@@ -2253,6 +2275,7 @@ class _MTACOMExecutor:
                     hwnd,
                     target_name=str(t_name) if t_name is not None else None,
                     target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                    require_pattern=UIAPatternType.SELECTION_ITEM,
                     index=index_val,
                     cancel_handle=cancel_handle,
                     cancel_flag=cancel_flag,
@@ -2271,6 +2294,7 @@ class _MTACOMExecutor:
                                     hwnd,
                                     target_name=str(t_name) if t_name is not None else None,
                                     target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                                    require_pattern=UIAPatternType.SELECTION_ITEM,
                                     index=index_val,
                                     cancel_handle=cancel_handle,
                                     cancel_flag=cancel_flag,
@@ -2324,6 +2348,7 @@ class _MTACOMExecutor:
                         hwnd,
                         target_name=str(t_name) if t_name is not None else None,
                         target_auto_id=str(t_auto_id) if t_auto_id is not None else None,
+                        require_pattern=UIAPatternType.SELECTION_ITEM,
                         index=index_val,
                         cancel_handle=cancel_handle,
                         cancel_flag=cancel_flag,
@@ -2585,7 +2610,10 @@ class _MTACOMExecutor:
         return proc_name, int(target_pid), None
 
     def _get_window_element(self, hwnd: int) -> Tuple[Optional[c_void_p], Optional[str]]:
-        p_uia, _ = self._ensure_automation()
+        if self._p_uia is None:
+            self.init_com()
+        assert self._p_uia is not None
+        p_uia = self._p_uia
         uia_vtbl = ctypes.cast(p_uia, POINTER(POINTER(c_void_p))).contents
         elem_from_hwnd = ctypes.WINFUNCTYPE(c_long, c_void_p, c_void_p, POINTER(c_void_p))(
             uia_vtbl[com_defs.IUIAutomationVtbl.ElementFromHandle]
@@ -2701,13 +2729,19 @@ class _MTACOMExecutor:
                         acquired.append(p_win)
                         try:
                             w_pr = self._read_locator_probe_info(p_win, hwnd, 0, read_runtime_id=False)
+                            w_hwnd = self._probe.probe_property(p_win, com_defs.UIA_NativeWindowHandlePropertyId)
                         except Exception:
                             w_pr = {}
+                            w_hwnd = 0
                         if (
                             int(w_pr.get("process_id") or 0) == target_pid
-                            and (w_pr.get("control_type") == "Menu" or w_pr.get("class_name") == "#32768")
+                            and int(w_hwnd or 0) != int(hwnd)
+                            and (
+                                w_pr.get("control_type") in ("Menu", "Window", "Pane")
+                                or w_pr.get("class_name") in ("#32768", "Popup")
+                            )
                         ):
-                            abort_err2 = _walk_subtree(p_win, 2, skip_non_menu=True)
+                            abort_err2 = _walk_subtree(p_win, 3, skip_non_menu=True)
                             if abort_err2:
                                 return [], False, abort_err2
                         p_wnext = c_void_p()
@@ -2723,6 +2757,7 @@ class _MTACOMExecutor:
             retained_vals.clear()
             return [], False, (UIAOperationStatus.FAILED, f"Menu discovery error: {exc}")
         finally:
+            com_defs.release_com(p_walker)
             for ptr in acquired:
                 if ptr.value and int(ptr.value) not in retained_vals:
                     com_defs.release_com(ptr)

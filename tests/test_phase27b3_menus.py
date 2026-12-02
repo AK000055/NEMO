@@ -446,17 +446,20 @@ def test_m4_agent_controller_two_turn_menu_manifest(tmp_path: Path):
     class _FakeMenuWorkerClient:
         def execute(self, request, *, auth_context=None, confirmation_store=None, cancellation_token=None, emergency_stop=None, audit_logger=None, confirmation_validator=None):
             dispatched.append((request.operation_type, dict(request.arguments or {})))
+            mp = (request.arguments or {}).get("menu_path")
             elem = {
                 "hwnd": 700,
                 "process_id": 9100,
                 "process_name": "menuapp.exe",
                 "automation_id": request.locator.automation_id or "m_csv",
-                "name": request.locator.element_name or "CSV",
+                "name": str(mp[-1]) if mp else (request.locator.element_name or "CSV"),
                 "control_type": "MenuItem",
                 "is_password": False,
                 "runtime_id": [42, 700, 12],
                 "supported_patterns": ["InvokePattern"],
             }
+            if mp:
+                elem["menu_path"] = list(mp)
             if request.operation_type in _CONSEQUENTIAL_OPS and confirmation_validator is not None:
                 verdict = confirmation_validator(elem, request)
                 if not verdict.get("authorized"):

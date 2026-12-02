@@ -2588,7 +2588,7 @@ class UIAManifestExecutor:
                     execution_ms=(time.perf_counter() - t0) * 1000.0,
                 )
 
-            def _make_step_validator(bound_step: Any, bound_loc: Optional[UIALocator]):
+            def _make_step_validator(bound_step: Any, bound_loc: Optional[UIALocator], bound_args: Dict[str, Any]):
                 def _validate_step_at_prepared(elem_info: Dict[str, Any], _req_obj: Any) -> Dict[str, Any]:
                     if _is_emergency_stop_active(estop):
                         return {
@@ -2608,6 +2608,19 @@ class UIAManifestExecutor:
                             "status": UIAOperationStatus.ACCESS_DENIED.value,
                             "reason": "Password control prohibited by manifest security boundary",
                         }
+                    op_low = str(bound_step.operation_type or "").lower()
+                    args_dict = bound_args or {}
+                    is_scoped_selection = (
+                        op_low in ("select_combobox_item", "select_item", "add_to_selection", "remove_from_selection")
+                        and any(args_dict.get(k) is not None for k in ("item_name", "target_name", "target_automation_id", "index"))
+                        and isinstance(elem_info.get("selection_container"), dict)
+                    )
+                    menu_path_arg = (
+                        [str(s).strip() for s in (args_dict.get("menu_path") or []) if str(s).strip()]
+                        if isinstance(args_dict.get("menu_path"), list)
+                        else []
+                    )
+                    is_scoped_menu = op_low == "activate_menu_item" and bool(menu_path_arg)
                     if bound_loc is not None:
                         if bound_loc.hwnd is not None and int(elem_info.get("hwnd") or 0) != int(bound_loc.hwnd):
                             return {
@@ -2615,12 +2628,42 @@ class UIAManifestExecutor:
                                 "status": UIAOperationStatus.ACCESS_DENIED.value,
                                 "reason": "Resolved element HWND mismatch against approved manifest step",
                             }
-                        if bound_loc.automation_id and str(elem_info.get("automation_id") or "") != bound_loc.automation_id:
-                            return {
-                                "authorized": False,
-                                "status": UIAOperationStatus.ACCESS_DENIED.value,
-                                "reason": "Resolved automation_id drifted from approved manifest step",
-                            }
+                        resolved_aid = str(elem_info.get("automation_id") or "")
+                        if is_scoped_menu:
+                            resolved_path = elem_info.get("menu_path")
+                            leaf_want = menu_path_arg[-1]
+                            leaf_raw_name = str(elem_info.get("name") or "").strip()
+                            leaf_clean_name = leaf_raw_name.replace("&", "").strip()
+                            if resolved_path != menu_path_arg or (
+                                leaf_want != leaf_raw_name and leaf_want != leaf_clean_name and leaf_want != resolved_aid
+                            ):
+                                return {
+                                    "authorized": False,
+                                    "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                    "reason": "Resolved menu leaf drifted from approved menu_path",
+                                }
+                        elif bound_loc.automation_id:
+                            container_aid = str((elem_info.get("selection_container") or {}).get("automation_id") or "")
+                            if is_scoped_selection:
+                                target_aid_arg = args_dict.get("target_automation_id")
+                                if target_aid_arg and resolved_aid != str(target_aid_arg):
+                                    return {
+                                        "authorized": False,
+                                        "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                        "reason": "Resolved selection item automation_id drifted from target_automation_id",
+                                    }
+                                if resolved_aid != bound_loc.automation_id and container_aid != bound_loc.automation_id:
+                                    return {
+                                        "authorized": False,
+                                        "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                        "reason": "Resolved automation_id drifted from approved manifest step",
+                                    }
+                            elif resolved_aid != bound_loc.automation_id:
+                                return {
+                                    "authorized": False,
+                                    "status": UIAOperationStatus.ACCESS_DENIED.value,
+                                    "reason": "Resolved automation_id drifted from approved manifest step",
+                                }
                         if bound_loc.pid is not None and int(elem_info.get("process_id") or 0) != int(bound_loc.pid):
                             return {
                                 "authorized": False,
@@ -2635,7 +2678,12 @@ class UIAManifestExecutor:
                                     "status": UIAOperationStatus.TARGET_UNAVAILABLE.value,
                                     "reason": "Target process_name changed since manifest approval",
                                 }
-                        if bound_loc.runtime_id and elem_info.get("runtime_id") is not None:
+                        if (
+                            not is_scoped_selection
+                            and not is_scoped_menu
+                            and bound_loc.runtime_id
+                            and elem_info.get("runtime_id") is not None
+                        ):
                             if list(elem_info.get("runtime_id") or []) != list(bound_loc.runtime_id):
                                 return {
                                     "authorized": False,
@@ -2656,7 +2704,7 @@ class UIAManifestExecutor:
                 canonical_step_risk(step.operation_type) in ("DANGEROUS", "CRITICAL")
                 or step.risk_level in ("DANGEROUS", "CRITICAL")
             )
-            step_validator = _make_step_validator(step, step_locator) if is_step_consequential else None
+            step_validator = _make_step_validator(step, step_locator, step_args) if is_step_consequential else None
 
             try:
                 step_res: UIAOperationResult = self._engine.execute_action(
