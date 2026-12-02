@@ -7,7 +7,7 @@
 **Post-Code/Test Commit (M5):** `9f5720bc30621646c123b2128eb510140e1924b1`  
 **Platform:** Windows 11 (`win32`), Python `3.13.14`, `ctypes` (`UIAutomationCore.dll`) + `pywin32`  
 **Local Pre-Work Backup Bundle:** `C:\Users\LENOVO\nemo_post_cleanup_27b3_backup_20261201.bundle`  
-**Overall Acceptance Verdict:** **PASS (with documented non-foreground desktop OS constraint on transient menu popups)**
+**Overall Acceptance Verdict:** **PASS** *(final interactive Windows PowerShell acceptance verified 2026-12-02; post-M5 commits `a7219c4` and `996e659`; see Section 14)*
 
 ---
 
@@ -178,3 +178,39 @@ The following future capabilities remain cleanly deferred and unimplemented in c
 - All Phase 27B.3 core architecture, security invariants, multi-step manifest execution, virtualized containers, single/multi-select & ComboBox governance, menu discovery/navigation/activation, integration scenarios, and non-popup live Windows 11 WPF acceptance criteria are **verified and passing**.
 - Working tree contains zero uncommitted edits once this report is committed, leaving only the user-designated local untracked files (`.agents/`, `reports/NEMO_Git_*.md`) and runtime `data/` state outside Git history.
 - Validated commits `M0..M5` + `docs` are ready to fast-forward push cleanly to `https://github.com/AK000055/NEMO.git` (`origin/vision-v2`).
+
+---
+
+## 14. Final Interactive Acceptance Closure (December 2, 2026)
+
+### 14.1 Post-M5 Hierarchical Menu & Root-Locator Fixes
+Interactive desktop testing of `test_live_07_interactive_submenu_popup_navigation` surfaced two menu-path defects that were resolved and covered with IPC-framed regression tests prior to final closure:
+
+| Commit SHA | Message | Root Cause Addressed & Security Controls Preserved |
+| :--- | :--- | :--- |
+| `a7219c4` | `fix(uia-27b3): resolve menu activation within hierarchical path` | Fixed `build_menu_manifest` dropping `root_locator` / `process_id` pins on Step 1 (`activate_menu_item`) and fixed `UIAWorkerProcess._execute_single_request` running window-wide `resolve_element_once` (producing `AMBIGUOUS_ELEMENT` across open WPF submenus) before hierarchical `menu_path` traversal. Preserved `require_unique=True`, durable confirmation, `PREPARED -> MUTATION_PERMIT`, and added post-permit target revalidation in `execute_activate_menu_item` plus non-empty `runtime_id` deduplication in `_collect_menu_children`. |
+| `996e659` | `fix(uia-27b3): validate hierarchical menu root locator` | Fixed `NameError: name 'UIALocator' is not defined` inside `core/uia_worker_protocol.py:validate_execute_payload` by adding a clean top-level import from stdlib-only `core/uia_contracts.py` (no circular dependencies). Added explicit cross-HWND, cross-PID, and cross-`process_name` rejection across manifest construction, request interpretation, protocol framing, and worker execution, and upgraded `tests/test_phase27b3_menus.py` to round-trip through real `encode_frame` / `decode_frame` wire frames. |
+
+### 14.2 Operator-Run Interactive Windows Verification (`WinSta0\Default`)
+Evidence reported directly from standalone interactive Windows PowerShell execution on the interactive desktop (outside the non-foreground agent sandbox) on **December 2, 2026**:
+
+- **Targeted Interactive Submenu Test (`tests/test_phase27b3_live.py::test_live_07_interactive_submenu_popup_navigation`):** **1 passed**.
+- **Complete Phase 27B.3 Live Windows Suite (`tests/test_phase27b3_live.py`):** **7 passed, 0 failed, 0 skipped**.
+- **Interactive End-to-End Flows Confirmed:**
+  1. `File -> DynamicSub` transient popup expansion (`ExpandCollapsePattern::Expand()` only) and live discovery of `DynActionA` without activating consequential items.
+  2. Hierarchical `File -> Export -> CSV` resolution across open menu branches (`navigate_menu_path` followed by scoped leaf `activate_menu_item`) using the corrected `root_locator` protocol and worker validation path.
+  3. Durable confirmation (`DurableConfirmationStore` two-turn approval + `PREPARED -> MUTATION_PERMIT`) enforced prior to consequential menu activation.
+  4. Final WPF target state verified on the live application (`status == "menu:CSV"`, `completed_count == 2`).
+
+### 14.3 Antigravity Execution Sandbox Verification (`996e659`)
+Executed inside the Antigravity sandbox environment against commit `996e659`:
+
+- **Targeted Regression & Protocol Suite:**
+  `python -m pytest tests/test_phase27b3_menus.py tests/test_phase27b3_manifest_runtime.py tests/test_phase27b3_integration.py tests/test_phase27b1_worker.py -v --tb=short`
+  **Result:** **35 passed** in `2.15s` (`0` failed, `0` skipped). Covers menu path disambiguation, `root_locator` protocol/schema/cross-HWND/cross-PID/cross-process validation (`No NameError`), manifest immutability/tamper/replay/drift gates, cross-pattern integration, audit hash chains, and worker framing. *(Targeted suite run; not a claim of a full repository-wide test pass.)*
+- **Non-Foreground Sandbox Live Execution Note:** Inside the non-foreground execution desktop (`GetForegroundWindow() == 0`), `tests/test_phase27b3_live.py` passes `6/7` live WPF scenarios (`test_live_01`..`06`) while `test_live_07_interactive_submenu_popup_navigation` deterministically detects transient popup auto-collapse as `FAILED` and skips interactive popup steps (`tests/test_phase27b3_live.py:643`), confirming the distinction between sandbox OS desktop constraints and full interactive desktop acceptance.
+
+### 14.4 Retained Limitations, Unrelated Debt & Final Verdict
+- All previously documented Phase 27B.3 architectural scope boundaries (Section 12), non-foreground sandbox desktop OS constraints (Sections 8 and 11), and pre-existing unrelated regression debt (Section 11: `tests/test_decision_router.py` 18 pre-existing non-UIA `application.*`/`presence.*` failures present at `8bab180b`, and `tests/test_phase7_atmost_once.py` 1 pre-existing Phase 26I fallback mock mismatch) remain explicitly retained and unchanged.
+- All local repository backups and local-only untracked artifacts remain excluded from version control and preserved locally.
+- **Final Phase 27B.3 Acceptance Verdict (December 2, 2026):** **PASS**.
